@@ -1,0 +1,18 @@
+[package]
+name = "vecjs"
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "vecjs"
+module = "vecjs"
+archive = "vecjs"
+
+[usage]
+options = ["-Wall", "-Wextra", "-Werror=return-type"]
+
+[dependencies]
+rstd-std = { workspace = true, pub = true }
+rstd-parse = { workspace = true, pub = true }
+rstd-json = { workspace = true }
+rstd-nostd = { workspace = true, usage = "link" }

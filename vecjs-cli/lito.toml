@@ -1,0 +1,18 @@
+[package]
+name = "vecjs-cli"
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vecjs"
+sources = ["src/main.cpp"]
+link-stdlib = false
+
+[usage]
+options = ["-Wall", "-Wextra", "-Werror=return-type"]
+
+[dependencies]
+vecjs = { workspace = true }
+vecjs-host = { workspace = true }
+rstd-argparse = { workspace = true }
+rstd-nostd = { workspace = true, usage = "link" }

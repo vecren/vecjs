@@ -1,0 +1,91 @@
+module;
+#include <rstd/macro.hpp>
+
+export module vecjs:execution.context.rooted;
+export import :execution.context.data;
+export import :core.heap.core;
+import rstd;
+
+using namespace rstd::prelude;
+
+export namespace vecjs {
+class RootedExecutionContext {
+    EnvironmentRoot lexical_;
+    Option<EnvironmentRoot> variable_;
+    PrivateEnvironment private_;
+    bool strict_{};
+    GeneratorKind generator_kind_{GeneratorKind::None};
+    Option<ScriptOrModule> active_script_;
+    Option<RealmId> realm_;
+
+  public:
+    explicit RootedExecutionContext(EnvironmentRoot lexical, Option<RealmId> realm = None())
+        : lexical_(rstd::move(lexical)), realm_(realm) {
+        rstd_assert(realm.is_none() || realm->heap == lexical_.value().heap);
+    }
+    static auto retain(Heap &heap, const ExecutionContext &context)
+        -> Result<RootedExecutionContext, HeapError> {
+        auto lexical = rstd_try(heap.root(context.lexical));
+        if (context.realm.is_some() && context.realm->heap != context.lexical.heap)
+            return Err(HeapError::ForeignRealm);
+        if (context.active_script.is_some() &&
+            context.active_script->realm_id().heap != context.lexical.heap)
+            return Err(HeapError::ForeignRealm);
+        Option<EnvironmentRoot> variable;
+        if (context.variable.is_some())
+            variable = Some(rstd_try(heap.root(*context.variable)));
+        RootedExecutionContext result(rstd::move(lexical), context.realm);
+        result.variable_ = rstd::move(variable);
+        result.private_ = context.private_environment;
+        result.strict_ = context.strict;
+        result.generator_kind_ = context.generator_kind;
+        if (context.active_script.is_some())
+            result.active_script_ = Some(ScriptOrModule(*context.active_script));
+        return Ok(rstd::move(result));
+    }
+    auto snapshot() const -> ExecutionContext {
+        return {lexical_.value(),
+                variable_.is_some() ? Some(variable_->value()) : None<EnvironmentId>(),
+                private_,
+                strict_,
+                generator_kind_,
+                active_script_.is_some() ? Some(ScriptOrModule(*active_script_))
+                                         : None<ScriptOrModule>(),
+                realm_};
+    }
+    auto realm() const -> const Option<RealmId> & { return realm_; }
+    auto set_realm(RealmId realm) -> Result<rstd::empty, HeapError> {
+        if (realm.heap != lexical_.value().heap)
+            return Err(HeapError::ForeignRealm);
+        realm_ = Some(realm);
+        return Ok(rstd::empty{});
+    }
+    auto lexical() const -> const EnvironmentRoot & { return lexical_; }
+    auto variable() const -> const Option<EnvironmentRoot> & { return variable_; }
+    auto private_environment() const -> const PrivateEnvironment & { return private_; }
+    auto strict() const -> bool { return strict_; }
+    auto generator_kind() const -> GeneratorKind { return generator_kind_; }
+    auto active_script() const -> const Option<ScriptOrModule> & { return active_script_; }
+    auto set_lexical(EnvironmentRoot lexical) -> Result<rstd::empty, HeapError> {
+        if (lexical.value().heap != lexical_.value().heap)
+            return Err(HeapError::ForeignEnvironment);
+        lexical_ = rstd::move(lexical);
+        return Ok(rstd::empty{});
+    }
+    auto set_variable(Option<EnvironmentRoot> variable) -> Result<rstd::empty, HeapError> {
+        if (variable.is_some() && variable->value().heap != lexical_.value().heap)
+            return Err(HeapError::ForeignEnvironment);
+        variable_ = rstd::move(variable);
+        return Ok(rstd::empty{});
+    }
+    void set_private_environment(PrivateEnvironment value) { private_ = rstd::move(value); }
+    void set_strict(bool value) { strict_ = value; }
+    void set_generator_kind(GeneratorKind value) { generator_kind_ = value; }
+    auto set_active_script(Option<ScriptOrModule> value) -> Result<rstd::empty, HeapError> {
+        if (value.is_some() && value->realm_id().heap != lexical_.value().heap)
+            return Err(HeapError::ForeignRealm);
+        active_script_ = rstd::move(value);
+        return Ok(rstd::empty{});
+    }
+};
+} // namespace vecjs

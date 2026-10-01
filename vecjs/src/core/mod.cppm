@@ -1,0 +1,12 @@
+export module vecjs:core;
+export import :core.array;
+export import :core.collection;
+export import :core.date;
+export import :core.function;
+export import :core.heap;
+export import :core.object;
+export import :core.promise;
+export import :core.regexp;
+export import :core.unicode;
+export import :core.uri;
+export import :core.value;

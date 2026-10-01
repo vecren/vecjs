@@ -1,0 +1,15 @@
+[package]
+name = "vecjs-host"
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "vecjs-host"
+module = "vecjs.host"
+archive = "vecjs.host"
+
+[usage]
+options = ["-Wall", "-Wextra", "-Werror=return-type"]
+
+[dependencies]
+vecjs = { workspace = true, pub = true }

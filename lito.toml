@@ -1,0 +1,21 @@
+[workspace]
+name = "vecjs"
+members = ["vecjs", "vecjs-host", "vecjs-cli"]
+default-members = ["vecjs-cli"]
+
+[workspace.package]
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+vecjs = { path = "vecjs" }
+vecjs-host = { path = "vecjs-host" }
+rstd-std = "0.1.5"
+rstd-parse = "0.1.5"
+rstd-json = "0.1.5"
+rstd-argparse = "0.1.5"
+rstd-nostd = "0.1.5"
+
+[profile.base]
+exceptions = false
+rtti = false

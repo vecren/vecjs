@@ -1,0 +1,13 @@
+export module vecjs:execution;
+export import :execution.agent;
+export import :execution.coercion;
+export import :execution.completion;
+export import :execution.context;
+export import :execution.enumeration;
+export import :execution.environment;
+export import :execution.interpreter;
+export import :execution.modules;
+export import :execution.object;
+export import :execution.operators;
+export import :execution.realm;
+export import :execution.runtime;

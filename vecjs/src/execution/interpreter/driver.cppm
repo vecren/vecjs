@@ -1,0 +1,285 @@
+module;
+#include <rstd/enum.hpp>
+#include <rstd/macro.hpp>
+
+export module vecjs:execution.interpreter.driver;
+export import :execution.interpreter.statement;
+export import :execution.interpreter.expression;
+export import :execution.interpreter.binding;
+export import :execution.interpreter.class_;
+import rstd;
+using namespace rstd::prelude;
+using namespace rstd::literals;
+
+export namespace vecjs {
+class InterpreterExecution {
+    class State {
+        RSTD_ENUM(State, (Statement, (StatementExecution value;)),
+                  (Expression, (ExpressionExecution value;)), (Binding, (BindingExecution value;)),
+                  (Class, (ClassExecution value;)))
+    };
+    struct Frame {
+        State state;
+        unsigned outer_depth{};
+    };
+    Vec<Frame> frames_;
+    Completion completion_{Completion::normal()};
+    OperandResult operand_{OperandResult::Value(Value{})};
+    Option<CallRequest> tail_call_;
+    Option<Diagnostic> failure_;
+    bool statements_{};
+    bool consumed_{};
+    bool running_{};
+
+    void push_expression(ExpressionRequest request, unsigned depth) {
+        frames_.push(Frame{
+            State::Expression(ExpressionExecution(rstd::move(request.script), request.expression,
+                                                  rstd::move(request.context), request.mode,
+                                                  rstd::move(request.name), request.function)),
+            depth});
+    }
+    void push_binding(BindingRequest request, unsigned depth) {
+        frames_.push(Frame{State::Binding(BindingExecution(rstd::move(request))), depth});
+    }
+    void push_class(ClassRequest request, unsigned depth) {
+        frames_.push(Frame{State::Class(ClassExecution(rstd::move(request))), depth});
+    }
+    template <class Context> auto advance(Context &context) -> Result<rstd::empty, Diagnostic> {
+        auto &frame = frames_[frames_.len() - usize(1)];
+        if (frame.state.is_Statement()) {
+            auto &state = frame.state.as_Statement().value;
+            if (rstd_try(state.step(context, frame.outer_depth))) {
+                completion_ = rstd::move(state).take_completion();
+                rstd_assert(frames_.len() == usize(1));
+                (void)frames_.pop().unwrap();
+            } else if (state.has_expression()) {
+                auto depth = frame.outer_depth + state.logical_depth();
+                push_expression(state.take_expression(), depth);
+            } else if (state.has_binding()) {
+                auto depth = frame.outer_depth + state.logical_depth();
+                push_binding(state.take_binding(), depth);
+            } else if (state.has_class()) {
+                auto depth = frame.outer_depth + state.logical_depth();
+                push_class(state.take_class(), depth);
+            }
+        } else if (frame.state.is_Expression()) {
+            auto &state = frame.state.as_Expression().value;
+            if (rstd_try(state.step(context, frame.outer_depth))) {
+                if (state.has_tail_call()) {
+                    tail_call_ = Some(state.take_tail_call());
+                    frames_ = Vec<Frame>{};
+                    completion_ = Completion::normal();
+                    operand_ = OperandResult::Value(Value{});
+                    return Ok(rstd::empty{});
+                }
+                auto result = rstd::move(state).take_result();
+                (void)frames_.pop().unwrap();
+                if (frames_.is_empty())
+                    operand_ = rstd::move(result);
+                else {
+                    auto &parent = frames_[frames_.len() - usize(1)].state;
+                    if (parent.is_Statement())
+                        parent.as_Statement().value.resume_expression(rstd::move(result));
+                    else if (parent.is_Binding())
+                        parent.as_Binding().value.resume_expression(rstd::move(result));
+                    else
+                        parent.as_Class().value.resume_expression(rstd::move(result));
+                }
+            } else if (state.has_binding()) {
+                auto depth = frame.outer_depth + state.logical_depth();
+                push_binding(state.take_binding(), depth);
+            } else if (state.has_class()) {
+                auto depth = frame.outer_depth + state.logical_depth();
+                push_class(state.take_class(), depth);
+            }
+        } else if (frame.state.is_Binding()) {
+            auto &state = frame.state.as_Binding().value;
+            if (rstd_try(state.step(context, frame.outer_depth))) {
+                auto result = rstd::move(state).take_completion();
+                (void)frames_.pop().unwrap();
+                if (frames_.is_empty())
+                    completion_ = rstd::move(result);
+                else {
+                    auto &parent = frames_[frames_.len() - usize(1)].state;
+                    if (parent.is_Statement())
+                        parent.as_Statement().value.resume_binding(rstd::move(result));
+                    else
+                        parent.as_Expression().value.resume_binding(rstd::move(result));
+                }
+            } else if (state.has_expression()) {
+                auto depth = frame.outer_depth + state.logical_depth();
+                push_expression(state.take_expression(), depth);
+            }
+        } else {
+            auto &state = frame.state.as_Class().value;
+            if (rstd_try(state.step(context, frame.outer_depth))) {
+                auto result = rstd::move(state).take_completion();
+                (void)frames_.pop().unwrap();
+                if (frames_.is_empty())
+                    completion_ = rstd::move(result);
+                else {
+                    auto &parent = frames_[frames_.len() - usize(1)].state;
+                    if (parent.is_Statement())
+                        parent.as_Statement().value.resume_class(rstd::move(result));
+                    else
+                        parent.as_Expression().value.resume_class(rstd::move(result));
+                }
+            } else if (state.has_expression()) {
+                auto depth = frame.outer_depth + state.logical_depth();
+                push_expression(state.take_expression(), depth);
+            }
+        }
+        return Ok(rstd::empty{});
+    }
+
+  public:
+    explicit InterpreterExecution(ClassExecution state) : statements_(true) {
+        frames_.push(Frame{State::Class(rstd::move(state))});
+    }
+    explicit InterpreterExecution(StatementExecution state) : statements_(true) {
+        frames_.push(Frame{State::Statement(rstd::move(state))});
+    }
+    explicit InterpreterExecution(BindingExecution state) : statements_(true) {
+        frames_.push(Frame{State::Binding(rstd::move(state))});
+    }
+    explicit InterpreterExecution(ExpressionExecution state) {
+        frames_.push(Frame{State::Expression(rstd::move(state))});
+    }
+    InterpreterExecution(InterpreterExecution &&other)
+        : frames_(rstd::move(other.frames_)), completion_(rstd::move(other.completion_)),
+          operand_(rstd::move(other.operand_)), tail_call_(rstd::move(other.tail_call_)),
+          failure_(rstd::move(other.failure_)), statements_(other.statements_),
+          consumed_(other.consumed_) {
+        rstd_assert(!other.running_);
+        other.tail_call_ = None();
+        other.completion_ = Completion::normal();
+        other.operand_ = OperandResult::Value(Value{});
+        other.failure_ = None();
+        other.consumed_ = true;
+    }
+    auto operator=(InterpreterExecution &&other) -> InterpreterExecution & {
+        rstd_assert(!running_ && !other.running_);
+        if (this != &other) {
+            frames_ = rstd::move(other.frames_);
+            completion_ = rstd::move(other.completion_);
+            operand_ = rstd::move(other.operand_);
+            tail_call_ = rstd::move(other.tail_call_);
+            other.tail_call_ = None();
+            failure_ = rstd::move(other.failure_);
+            statements_ = other.statements_;
+            consumed_ = other.consumed_;
+            other.completion_ = Completion::normal();
+            other.operand_ = OperandResult::Value(Value{});
+            other.failure_ = None();
+            other.consumed_ = true;
+        }
+        return *this;
+    }
+    auto returns_completion() const -> bool { return statements_; }
+    auto suspended() const -> bool {
+        if (frames_.is_empty())
+            return false;
+        const auto &state = frames_[frames_.len() - usize(1)].state;
+        return state.is_Expression()
+                   ? state.as_Expression().value.suspended()
+                   : state.is_Statement() && state.as_Statement().value.suspended();
+    }
+    auto suspension() const -> ExecutionSuspension {
+        rstd_assert(suspended() && !running_);
+        const auto &state = frames_[frames_.len() - usize(1)].state;
+        return state.is_Expression() ? state.as_Expression().value.suspension()
+                                     : state.as_Statement().value.suspension();
+    }
+    void resume(Completion received) {
+        rstd_assert(suspended() && !running_);
+        auto &state = frames_[frames_.len() - usize(1)].state;
+        if (state.is_Expression())
+            state.as_Expression().value.resume(rstd::move(received));
+        else
+            state.as_Statement().value.resume(rstd::move(received));
+    }
+    auto has_tail_call() const -> bool { return tail_call_.is_some(); }
+    auto take_tail_call() -> CallRequest {
+        rstd_assert(has_tail_call() && !running_);
+        auto request = rstd::move(*tail_call_);
+        tail_call_ = None();
+        consumed_ = true;
+        return request;
+    }
+    auto completed() const -> bool {
+        return frames_.is_empty() && failure_.is_none() && !has_tail_call();
+    }
+    auto failed() const -> bool { return failure_.is_some(); }
+    auto completion() const -> const Completion & {
+        rstd_assert(statements_ && completed() && !consumed_);
+        return completion_;
+    }
+    auto operand() const -> const OperandResult & {
+        rstd_assert(!statements_ && completed() && !consumed_);
+        return operand_;
+    }
+    auto take_completion() && -> Completion {
+        rstd_assert(statements_ && completed() && !consumed_);
+        consumed_ = true;
+        auto result = rstd::move(completion_);
+        completion_ = Completion::normal();
+        return result;
+    }
+    auto take_operand() && -> OperandResult {
+        rstd_assert(!statements_ && completed() && !consumed_);
+        consumed_ = true;
+        auto result = rstd::move(operand_);
+        operand_ = OperandResult::Value(Value{});
+        return result;
+    }
+    template <class Visit> void visit_owned_symbols(Visit &visit) const {
+        auto value = [&](const Value &edge) {
+            if (edge.is_Symbol())
+                visit(edge.as_Symbol().value);
+        };
+        auto environment = [](EnvironmentId) {};
+        trace(value, environment);
+    }
+    template <class V, class E> void trace(V &value, E &environment) const {
+        if (tail_call_.is_some())
+            tail_call_->trace(value);
+        completion_.trace(value);
+        operand_.trace(value, environment);
+        for (const auto &frame : frames_) {
+            if (frame.state.is_Statement())
+                frame.state.as_Statement().value.trace(value, environment);
+            else if (frame.state.is_Expression())
+                frame.state.as_Expression().value.trace(value, environment);
+            else if (frame.state.is_Binding())
+                frame.state.as_Binding().value.trace(value, environment);
+            else
+                frame.state.as_Class().value.trace(value, environment);
+        }
+    }
+    template <class Context> auto step(Context &context) -> Result<bool, Diagnostic> {
+        if (failure_.is_some())
+            return Err(Diagnostic(*failure_));
+        if (frames_.is_empty())
+            return Ok(true);
+        if (running_)
+            return Err(Diagnostic{
+                DiagnosticKind::ResourceLimit, {}, "interpreter execution is already running"_str});
+        if (suspended())
+            return Ok(false);
+        running_ = true;
+        auto roots = context.retain(*this);
+        auto result = advance(context);
+        running_ = false;
+        if (result.is_err()) {
+            auto error = result.unwrap_err();
+            failure_ = Some(Diagnostic(error));
+            frames_ = Vec<Frame>{};
+            completion_ = Completion::normal();
+            operand_ = OperandResult::Value(Value{});
+            return Err(rstd::move(error));
+        }
+        roots = context.retain(*this);
+        return Ok(frames_.is_empty());
+    }
+};
+} // namespace vecjs

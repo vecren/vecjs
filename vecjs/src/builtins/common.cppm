@@ -1,0 +1,235 @@
+module;
+#include <rstd/macro.hpp>
+
+export module vecjs:builtins.common;
+export import :core.heap.core;
+export import :execution.coercion;
+import rstd;
+using namespace rstd::prelude;
+using namespace rstd::literals;
+
+export namespace vecjs::builtins {
+enum class PrototypeIntrinsic {
+    Object,
+    Function,
+    GeneratorFunction,
+    AsyncFunction,
+    AsyncGeneratorFunction,
+    Array,
+    ArrayBuffer,
+    SharedArrayBuffer,
+    DataView,
+    Boolean,
+    Number,
+    Date,
+    String,
+    Iterator,
+    Promise,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+    WeakRef,
+    FinalizationRegistry,
+    RegExp,
+    Error,
+    EvalError,
+    RangeError,
+    ReferenceError,
+    SyntaxError,
+    TypeError,
+    URIError,
+    AggregateError,
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float16Array,
+    Float32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array
+};
+struct Intrinsics {
+    ObjectId object_prototype;
+    ObjectId function_prototype;
+    ObjectId array_prototype;
+    ObjectId array_buffer_prototype;
+    ObjectId array_buffer_constructor;
+    ObjectId shared_array_buffer_prototype;
+    ObjectId shared_array_buffer_constructor;
+    ObjectId data_view_prototype;
+    ObjectId typed_array_prototype;
+    ObjectId typed_array_prototypes[12];
+    ObjectId typed_array_constructors[12];
+    ObjectId boolean_prototype;
+    ObjectId number_prototype;
+    ObjectId bigint_prototype;
+    ObjectId date_prototype;
+    ObjectId string_prototype;
+    ObjectId symbol_prototype;
+    ObjectId iterator_prototype;
+    ObjectId array_iterator_prototype;
+    ObjectId string_iterator_prototype;
+    ObjectId regexp_string_iterator_prototype;
+    ObjectId iterator_wrapper_prototype;
+    ObjectId iterator_helper_prototype;
+    ObjectId array_values;
+    ObjectId iterator_constructor;
+    ObjectId promise_constructor;
+    ObjectId promise_prototype;
+    ObjectId error_prototypes[8];
+    ObjectId async_from_sync_prototype;
+    ObjectId map_prototype;
+    ObjectId map_iterator_prototype;
+    ObjectId set_prototype;
+    ObjectId set_iterator_prototype;
+    ObjectId weak_map_prototype;
+    ObjectId weak_set_prototype;
+    ObjectId weak_ref_prototype;
+    ObjectId finalization_prototype;
+    ObjectId regexp_prototype;
+    ObjectId regexp_constructor;
+    ObjectId array_constructor;
+};
+inline auto text(ref<str> value) -> JsString { return JsString::from_utf8(value); }
+inline auto normal(Value value) -> Result<Completion, Diagnostic> {
+    return Ok(Completion::normal(rstd::move(value)));
+}
+inline auto argument(slice<Value> values, unsigned index) -> Value {
+    return usize(index) < values.len() ? values[usize(index)] : Value{};
+}
+inline void data(Heap &heap, ObjectId object, ref<str> key, Value value, bool enumerable = false) {
+    (void)heap.define_data_property(object, {text(key), rstd::move(value), true, enumerable, true})
+        .unwrap();
+}
+template <class Context>
+auto define(Context &context, ObjectId object, const PropertyKey &key,
+            const PropertyDescriptor &desc, Span span) -> Result<Completion, Diagnostic> {
+    auto result = rstd_try(context.define(object, key, desc, span));
+    if (result.abrupt())
+        return Ok(rstd::move(result));
+    if (!result.value()->as_Boolean().value)
+        return Ok(context.type_error("cannot define property"_str));
+    return normal(Value::Object(object));
+}
+template <class Context>
+void method(Context &context, ObjectId owner, NativeFunction function, ref<str> name,
+            unsigned length) {
+    auto value = context.make_function(function, name, length);
+    data(context.heap(), owner, name, value.value());
+}
+template <class Context>
+auto prototype_from_constructor(Context &context, Value target, PrototypeIntrinsic fallback,
+                                Span span) -> Result<Completion, Diagnostic> {
+    auto result = rstd_try(context.get(target, text("prototype"_str), span));
+    if (result.abrupt() || result.value()->is_Object())
+        return Ok(rstd::move(result));
+    return context.constructor_intrinsic(target, fallback, span);
+}
+template <class Context>
+auto species_constructor(Context &context, Value object, Value fallback, Span span)
+    -> Result<Completion, Diagnostic> {
+    auto constructor = rstd_try(context.get(object, text("constructor"_str), span));
+    if (constructor.abrupt())
+        return Ok(rstd::move(constructor));
+    if (constructor.value()->is_Undefined())
+        return normal(fallback);
+    if (!constructor.value()->is_Object())
+        return Ok(context.type_error("constructor is not an object"_str));
+    auto root = context.heap().root(*constructor.value()).unwrap();
+    auto species =
+        rstd_try(context.get(root.value(), JsSymbol::well_known(WellKnownSymbol::Species), span));
+    if (species.abrupt())
+        return Ok(rstd::move(species));
+    if (species.value()->is_Undefined() || species.value()->is_Null())
+        return normal(fallback);
+    if (!context.is_constructor(*species.value()))
+        return Ok(context.type_error("species is not a constructor"_str));
+    return Ok(rstd::move(species));
+}
+template <class Context>
+auto get_substitution(Context &context, const JsString &matched, const JsString &input,
+                      usize position, slice<Option<JsString>> captures, Value named_captures,
+                      const JsString &replacement, Span span) -> Result<Completion, Diagnostic> {
+    auto named_root = context.heap().root(named_captures).unwrap();
+    Vec<u16> output;
+    auto append = [&](const JsString &part) {
+        for (auto unit : part.units())
+            output.push(u16(unit.to_primitive()));
+    };
+    auto units = replacement.units();
+    for (usize index{}; index < units.len(); ++index) {
+        unsigned current = units[index].to_primitive();
+        if (current != '$' || index + usize(1) == units.len()) {
+            output.push(u16(units[index].to_primitive()));
+            continue;
+        }
+        unsigned next = units[index + usize(1)].to_primitive();
+        if (next == '$') {
+            output.push(u16('$'));
+            ++index;
+        } else if (next == '&') {
+            append(matched);
+            ++index;
+        } else if (next == '`') {
+            append(input.substring(usize(), position));
+            ++index;
+        } else if (next == '\'') {
+            auto tail = position + matched.length();
+            if (tail > input.length())
+                tail = input.length();
+            append(input.substring(tail, input.length()));
+            ++index;
+        } else if (next >= '0' && next <= '9') {
+            unsigned number = next - '0';
+            unsigned digits = 1;
+            if (index + usize(2) < units.len()) {
+                unsigned second = units[index + usize(2)].to_primitive();
+                if (second >= '0' && second <= '9') {
+                    number = number * 10 + second - '0';
+                    digits = 2;
+                }
+            }
+            if (number > captures.len().to_primitive() && digits == 2) {
+                number = next - '0';
+                digits = 1;
+            }
+            if (number != 0 && number <= captures.len().to_primitive()) {
+                const auto &capture = captures[usize(number - 1)];
+                if (capture.is_some())
+                    append(*capture);
+                index += usize(digits);
+            } else {
+                output.push(u16('$'));
+            }
+        } else if (next == '<' && !named_root.value().is_Undefined()) {
+            auto end = index + usize(2);
+            while (end < units.len() && units[end].to_primitive() != '>')
+                ++end;
+            if (end == units.len()) {
+                output.push(u16('$'));
+                continue;
+            }
+            auto name = replacement.substring(index + usize(2), end);
+            auto capture = rstd_try(context.get(named_root.value(), name, span));
+            if (capture.abrupt())
+                return Ok(rstd::move(capture));
+            if (!capture.value()->is_Undefined()) {
+                auto capture_root = context.heap().root(*capture.value()).unwrap();
+                auto converted = rstd_try(coercion::to_string(context, capture_root.value(), span));
+                if (converted.abrupt())
+                    return Ok(rstd::move(converted));
+                append(converted.value()->as_String().value);
+            }
+            index = end;
+        } else {
+            output.push(u16('$'));
+        }
+    }
+    return normal(Value::String(JsString::from_units(rstd::move(output))));
+}
+} // namespace vecjs::builtins

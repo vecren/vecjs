@@ -1,0 +1,16 @@
+export module vecjs:builtins;
+export import :builtins.array;
+export import :builtins.bigint;
+export import :builtins.collection;
+export import :builtins.common;
+export import :builtins.date;
+export import :builtins.dispatch;
+export import :builtins.error;
+export import :builtins.global;
+export import :builtins.json;
+export import :builtins.math;
+export import :builtins.object;
+export import :builtins.promise;
+export import :builtins.regexp;
+export import :builtins.string;
+export import :builtins.symbol;

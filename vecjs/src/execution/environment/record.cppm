@@ -1,0 +1,201 @@
+module;
+#include <rstd/enum.hpp>
+
+export module vecjs:execution.environment.record;
+export import :core.value.core;
+import rstd;
+
+using namespace rstd::prelude;
+
+export namespace vecjs {
+
+enum class BindingError {
+    Duplicate,
+    Missing,
+    Uninitialized,
+    Immutable,
+    AlreadyInitialized,
+    CyclicImport
+};
+
+struct ImportTarget {
+    EnvironmentId environment;
+    JsString name;
+};
+class BindingValue {
+    RSTD_ENUM(BindingValue, (Direct, (Value value;)), (Indirect, (ImportTarget target;)))
+};
+
+struct FunctionBindings {
+    Value this_value;
+    Value new_target;
+    Option<ObjectId> home_object;
+    bool this_initialized{true};
+    Option<ObjectId> function_object{};
+    bool super_call_allowed{};
+};
+class DeclarativeRecord {
+    struct Binding {
+        JsString name;
+        Value value;
+        bool initialized{};
+        bool mutable_{};
+        bool strict{};
+        bool deletable{};
+        Option<ImportTarget> import_target;
+    };
+    Option<EnvironmentId> outer_;
+    Vec<Binding> bindings_;
+    Option<FunctionBindings> function_;
+    bool module_{};
+    Option<ObjectId> import_meta_;
+
+    auto index(const JsString &name) const -> Option<usize> {
+        for (usize i{}; i < bindings_.len(); ++i)
+            if (bindings_[i].name == name)
+                return Some(usize(i));
+        return None();
+    }
+
+  public:
+    explicit DeclarativeRecord(Option<EnvironmentId> outer,
+                               Option<FunctionBindings> function = None(), bool module = false)
+        : outer_(outer), function_(rstd::move(function)), module_(module) {}
+    auto is_module() const -> bool { return module_; }
+    auto import_meta() const -> Option<ObjectId> { return import_meta_; }
+    void set_import_meta(ObjectId object) {
+        rstd_assert(module_ && import_meta_.is_none());
+        import_meta_ = Some(object);
+    }
+    auto function_bindings() const -> const Option<FunctionBindings> & { return function_; }
+    auto get_this_binding() const -> Result<Value, BindingError> {
+        if (function_.is_none())
+            return Err(BindingError::Missing);
+        if (!function_->this_initialized)
+            return Err(BindingError::Uninitialized);
+        return Ok(Value(function_->this_value));
+    }
+    auto bind_this_value(Value value) -> Result<Value, BindingError> {
+        if (function_.is_none())
+            return Err(BindingError::Missing);
+        if (function_->this_initialized)
+            return Err(BindingError::AlreadyInitialized);
+        function_->this_value = rstd::move(value);
+        function_->this_initialized = true;
+        return Ok(Value(function_->this_value));
+    }
+    auto outer() const -> Option<EnvironmentId> { return outer_; }
+    auto has(const JsString &name) const -> bool { return index(name).is_some(); }
+    auto create(JsString name, bool mutable_, bool strict, bool deletable)
+        -> Result<rstd::empty, BindingError> {
+        if (has(name))
+            return Err(BindingError::Duplicate);
+        bindings_.push(Binding{rstd::move(name), {}, false, mutable_, strict, deletable, None()});
+        return Ok(rstd::empty{});
+    }
+    auto create_import(JsString name, ImportTarget target) -> Result<rstd::empty, BindingError> {
+        if (has(name))
+            return Err(BindingError::Duplicate);
+        bindings_.push(
+            Binding{rstd::move(name), {}, true, false, true, false, Some(rstd::move(target))});
+        return Ok(rstd::empty{});
+    }
+    auto initialize(const JsString &name, Value value) -> Result<rstd::empty, BindingError> {
+        auto found = index(name);
+        if (found.is_none())
+            return Err(BindingError::Missing);
+        auto &binding = bindings_[*found];
+        if (binding.initialized)
+            return Err(BindingError::AlreadyInitialized);
+        binding.value = rstd::move(value);
+        binding.initialized = true;
+        return Ok(rstd::empty{});
+    }
+    auto get(const JsString &name) const -> Result<BindingValue, BindingError> {
+        auto found = index(name);
+        if (found.is_none())
+            return Err(BindingError::Missing);
+        const auto &binding = bindings_[*found];
+        if (!binding.initialized)
+            return Err(BindingError::Uninitialized);
+        if (binding.import_target.is_some())
+            return Ok(BindingValue::Indirect(ImportTarget(*binding.import_target)));
+        return Ok(BindingValue::Direct(Value(binding.value)));
+    }
+    auto set(const JsString &name, Value value, bool strict) -> Result<rstd::empty, BindingError> {
+        auto found = index(name);
+        if (found.is_none()) {
+            if (strict)
+                return Err(BindingError::Missing);
+            (void)create(name, true, false, true).unwrap();
+            return initialize(name, rstd::move(value));
+        }
+        auto &binding = bindings_[*found];
+        if (!binding.initialized)
+            return Err(BindingError::Uninitialized);
+        if (!binding.mutable_) {
+            if (strict || binding.strict)
+                return Err(BindingError::Immutable);
+        } else
+            binding.value = rstd::move(value);
+        return Ok(rstd::empty{});
+    }
+    auto delete_binding(const JsString &name) -> bool {
+        auto found = index(name);
+        if (found.is_none())
+            return true;
+        if (!bindings_[*found].deletable)
+            return false;
+        (void)bindings_.remove(*found);
+        return true;
+    }
+    template <typename Visitor, typename EnvironmentVisitor>
+    void trace(Visitor &&visitor, EnvironmentVisitor &&environment) const {
+        if (import_meta_.is_some())
+            visitor(Value::Object(*import_meta_));
+        if (function_.is_some()) {
+            visitor(function_->this_value);
+            visitor(function_->new_target);
+            if (function_->function_object.is_some())
+                visitor(Value::Object(*function_->function_object));
+            if (function_->home_object.is_some())
+                visitor(Value::Object(*function_->home_object));
+        }
+        for (const auto &binding : bindings_)
+            if (binding.import_target.is_some())
+                environment(binding.import_target->environment);
+            else if (binding.initialized)
+                visitor(binding.value);
+    }
+};
+
+struct ObjectEnvironmentRecord {
+    ObjectId object;
+    bool with_environment;
+    Option<EnvironmentId> outer;
+};
+class EnvironmentRecord {
+    RSTD_ENUM(EnvironmentRecord, (Declarative, (DeclarativeRecord record;)),
+              (Object, (ObjectEnvironmentRecord record;)))
+  public:
+    auto outer() const -> Option<EnvironmentId> {
+        return is_Declarative() ? as_Declarative().record.outer() : as_Object().record.outer;
+    }
+    template <class Visit> void visit_owned_symbols(Visit &visit) const {
+        auto value = [&](const Value &edge) {
+            if (edge.is_Symbol())
+                visit(edge.as_Symbol().value);
+        };
+        auto environment = [](EnvironmentId) {};
+        trace(value, environment);
+    }
+    template <typename Visitor, typename EnvironmentVisitor>
+    void trace(Visitor &&visitor, EnvironmentVisitor &&environment) const {
+        if (is_Declarative())
+            as_Declarative().record.trace(visitor, environment);
+        else
+            visitor(Value::Object(as_Object().record.object));
+    }
+};
+
+} // namespace vecjs

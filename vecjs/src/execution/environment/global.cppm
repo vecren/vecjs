@@ -1,0 +1,396 @@
+module;
+#include <rstd/enum.hpp>
+#include <rstd/macro.hpp>
+
+export module vecjs:execution.environment.global;
+export import :execution.environment.private_scope;
+export import :core.heap.core;
+export import :parse.ast;
+export import :execution.environment.reference;
+import rstd;
+
+using namespace rstd::prelude;
+using namespace rstd::literals;
+
+export namespace vecjs {
+
+enum class BindingFailureKind { ReferenceError, TypeError, SyntaxError, RangeError };
+struct BindingFailure {
+    BindingFailureKind kind;
+    JsString name;
+    ref<str> message;
+};
+class GlobalEnvironment {
+    Heap &heap_;
+    Root object_;
+
+    auto object_id() const -> ObjectId { return object_.value().as_Object().id; }
+    EnvironmentRoot lexical_;
+    Vec<JsString> var_names_;
+
+    auto has_var(const JsString &name) const -> bool {
+        for (const auto &declared : var_names_)
+            if (declared == name)
+                return true;
+        return false;
+    }
+    static auto failure(const EnvironmentError &error, const JsString &name) -> BindingFailure {
+        if (error.is_Storage())
+            rstd::panic("invalid environment reference");
+        auto kind = error.as_Binding().value;
+        if (kind == BindingError::Immutable)
+            return {BindingFailureKind::TypeError, name, "assignment to a constant binding"_str};
+        if (kind == BindingError::Uninitialized || kind == BindingError::Missing)
+            return {BindingFailureKind::ReferenceError, name, "is not initialized"_str};
+        if (kind == BindingError::CyclicImport)
+            return {BindingFailureKind::SyntaxError, name, "has a cyclic import binding"_str};
+        rstd::panic("invalid binding transition");
+    }
+    void create_lexical(EnvironmentId environment, const ScopeInfo &scope) {
+        for (const auto &decl : scope.lexical_names) {
+            bool mutable_ =
+                decl.kind != DeclarationKind::Const && decl.kind != DeclarationKind::Import;
+            heap_.create_binding(environment, JsString(decl.name), mutable_, !mutable_).unwrap();
+        }
+    }
+
+    auto validate_global_variables(const ScopeInfo &scope) -> Result<rstd::empty, BindingFailure> {
+        for (const auto &decl : scope.functions) {
+            auto own = heap_.own_property(object_id(), decl.name).unwrap();
+            bool allowed = own.is_none() ? heap_.extensible(object_id()).unwrap()
+                                         : own->configurable ||
+                                               (!own->accessor && own->writable && own->enumerable);
+            if (!allowed)
+                return Err(BindingFailure{BindingFailureKind::TypeError, decl.name,
+                                          "cannot declare global function"_str});
+        }
+        for (const auto &decl : scope.var_names) {
+            if (heap_.own_property(object_id(), decl.name).unwrap().is_none() &&
+                !heap_.extensible(object_id()).unwrap())
+                return Err(BindingFailure{BindingFailureKind::TypeError, decl.name,
+                                          "global object is not extensible"_str});
+        }
+        return Ok(rstd::empty{});
+    }
+
+    void forget_var_name(const JsString &name) {
+        for (usize i; i < var_names_.len(); ++i)
+            if (var_names_[i] == name) {
+                var_names_.remove(i);
+                break;
+            }
+    }
+
+  public:
+    GlobalEnvironment(Heap &heap, ObjectId object)
+        : heap_(heap), object_(heap.root(Value::Object(object)).unwrap()),
+          lexical_(heap.make_environment().unwrap()) {}
+    auto lexical() const -> EnvironmentId { return lexical_.value(); }
+    template <class Context>
+    auto resolve(Context &context, EnvironmentId start, const JsString &name, bool strict,
+                 Span span) -> Result<ReferenceResult, Diagnostic> {
+        auto root = heap_.root(start).unwrap();
+        for (auto current = Some(start); current.is_some();
+             current = heap_.outer_environment(*current).unwrap()) {
+            rstd_try(context.tick(span));
+            auto object = heap_.object_environment(*current).unwrap();
+            if (object.is_none()) {
+                if (heap_.has_binding(*current, name).unwrap())
+                    return Ok(ReferenceResult::Reference(
+                        Reference{ReferenceBase::Declarative(*current), name, strict}));
+                continue;
+            }
+            auto value = Value::Object(object->object);
+            auto binding = heap_.root(value).unwrap();
+            auto found = rstd_try(context.has(value, PropertyKey(name), span));
+            if (found.abrupt())
+                return Ok(ReferenceResult::Abrupt(rstd::move(found)));
+            if (!found.value()->to_boolean())
+                continue;
+            if (object->with_environment) {
+                auto excluded = rstd_try(context.get(
+                    value, PropertyKey(context.symbols().well_known(WellKnownSymbol::Unscopables)),
+                    span));
+                if (excluded.abrupt())
+                    return Ok(ReferenceResult::Abrupt(rstd::move(excluded)));
+                if (excluded.value()->is_Object()) {
+                    auto excluded_root = heap_.root(*excluded.value()).unwrap();
+                    auto blocked =
+                        rstd_try(context.get(excluded_root.value(), PropertyKey(name), span));
+                    if (blocked.abrupt())
+                        return Ok(ReferenceResult::Abrupt(rstd::move(blocked)));
+                    if (blocked.value()->to_boolean())
+                        continue;
+                }
+            }
+            return Ok(ReferenceResult::Reference(Reference{
+                ReferenceBase::ObjectEnvironment(object->object, object->with_environment), name,
+                strict}));
+        }
+        auto global_found =
+            rstd_try(context.has(Value::Object(object_id()), PropertyKey(name), span));
+        if (global_found.abrupt())
+            return Ok(ReferenceResult::Abrupt(rstd::move(global_found)));
+        if (global_found.value()->to_boolean())
+            return Ok(ReferenceResult::Reference(
+                Reference{ReferenceBase::ObjectEnvironment(object_id()), name, strict}));
+        return Ok(
+            ReferenceResult::Reference(Reference{ReferenceBase::Unresolvable(), name, strict}));
+    }
+    auto get(const Reference &reference) const -> Result<PropertyRead, BindingFailure> {
+        if (reference.base.is_Unresolvable())
+            return Err(BindingFailure{BindingFailureKind::ReferenceError, reference.name,
+                                      "is not defined"_str});
+        if (reference.base.is_ObjectEnvironment()) {
+            auto object = reference.base.as_ObjectEnvironment().object;
+            if (!heap_.has(object, reference.name).unwrap()) {
+                if (reference.strict)
+                    return Err(BindingFailure{BindingFailureKind::ReferenceError, reference.name,
+                                              "is not defined"_str});
+                return Ok(PropertyRead::Value(Value{}));
+            }
+            return Ok(heap_.get_access(object, reference.name).unwrap());
+        }
+        return heap_.get_binding(reference.base.as_Declarative().environment, reference.name)
+            .map([](Value value) { return PropertyRead::Value(rstd::move(value)); })
+            .map_err([&](const EnvironmentError &error) { return failure(error, reference.name); });
+    }
+    auto put(const Reference &reference, Value value) -> Result<PropertyWrite, BindingFailure> {
+        if (reference.base.is_Declarative())
+            return heap_
+                .set_binding(reference.base.as_Declarative().environment, reference.name,
+                             rstd::move(value), reference.strict)
+                .map([](rstd::empty) { return PropertyWrite::Stored(true); })
+                .map_err(
+                    [&](const EnvironmentError &error) { return failure(error, reference.name); });
+        if (reference.base.is_Unresolvable() && reference.strict)
+            return Err(BindingFailure{BindingFailureKind::ReferenceError, reference.name,
+                                      "is not defined"_str});
+        auto object = reference.base.is_Unresolvable()
+                          ? object_id()
+                          : reference.base.as_ObjectEnvironment().object;
+        if (reference.strict && !heap_.has(object, reference.name).unwrap())
+            return Err(BindingFailure{BindingFailureKind::ReferenceError, reference.name,
+                                      "is not defined"_str});
+        auto access = heap_.set_access(object, reference.name, rstd::move(value)).unwrap();
+        if (access.is_Stored() && !access.as_Stored().success && reference.strict)
+            return Err(BindingFailure{BindingFailureKind::TypeError, reference.name,
+                                      "is not writable"_str});
+        return Ok(rstd::move(access));
+    }
+
+    template <class Context>
+    auto get(Context &context, const Reference &reference, Span span)
+        -> Result<Completion, Diagnostic> {
+        if (!reference.base.is_ObjectEnvironment()) {
+            auto result = get(reference);
+            if (result.is_err())
+                return Ok(context.binding_error(result.unwrap_err()));
+            return Ok(Completion::normal(result.unwrap().as_Value().value));
+        }
+        auto object = Value::Object(reference.base.as_ObjectEnvironment().object);
+        auto found = rstd_try(context.has(object, PropertyKey(reference.name), span));
+        if (found.abrupt())
+            return Ok(rstd::move(found));
+        if (!found.value()->to_boolean()) {
+            if (reference.strict)
+                return Ok(context.binding_error(
+                    {BindingFailureKind::ReferenceError, reference.name, "is not defined"_str}));
+            return Ok(Completion::normal(Value{}));
+        }
+        return context.get(object, PropertyKey(reference.name), span);
+    }
+    template <class Context>
+    auto put(Context &context, const Reference &reference, Value value, Span span)
+        -> Result<Completion, Diagnostic> {
+        if (reference.base.is_Declarative() ||
+            (reference.base.is_Unresolvable() && reference.strict)) {
+            auto result = put(reference, value);
+            if (result.is_err())
+                return Ok(context.binding_error(result.unwrap_err()));
+            return Ok(Completion::normal(Value::Boolean(result.unwrap().as_Stored().success)));
+        }
+        auto object = Value::Object(reference.base.is_Unresolvable()
+                                        ? object_id()
+                                        : reference.base.as_ObjectEnvironment().object);
+        if (reference.base.is_ObjectEnvironment()) {
+            auto found = rstd_try(context.has(object, PropertyKey(reference.name), span));
+            if (found.abrupt())
+                return Ok(rstd::move(found));
+            if (!found.value()->to_boolean() && reference.strict)
+                return Ok(context.binding_error(
+                    {BindingFailureKind::ReferenceError, reference.name, "is not defined"_str}));
+        }
+        return context.set(object, PropertyKey(reference.name), value, object, span);
+    }
+    template <class Context>
+    auto delete_reference(Context &context, const Reference &reference, Span span)
+        -> Result<Completion, Diagnostic> {
+        if (!reference.base.is_ObjectEnvironment())
+            return Ok(Completion::normal(Value::Boolean(delete_reference(reference))));
+        auto result = rstd_try(
+            context.delete_property(Value::Object(reference.base.as_ObjectEnvironment().object),
+                                    PropertyKey(reference.name), span));
+        if (!result.abrupt() && result.value()->as_Boolean().value)
+            forget_var_name(reference.name);
+        return Ok(rstd::move(result));
+    }
+    auto initialize(EnvironmentId environment, const JsString &name, Value value)
+        -> Result<rstd::empty, BindingFailure> {
+        return heap_.initialize_binding(environment, name, rstd::move(value))
+            .map_err([&](const EnvironmentError &error) { return failure(error, name); });
+    }
+    auto delete_reference(const Reference &reference) -> bool {
+        if (reference.base.is_Unresolvable())
+            return true;
+        if (reference.base.is_Declarative())
+            return heap_.delete_binding(reference.base.as_Declarative().environment, reference.name)
+                .unwrap();
+        bool removed =
+            heap_.delete_property(reference.base.as_ObjectEnvironment().object, reference.name)
+                .unwrap();
+        if (removed)
+            forget_var_name(reference.name);
+        return removed;
+    }
+    auto instantiate(const ScopeInfo &scope) -> Result<rstd::empty, BindingFailure> {
+        for (const auto &decl : scope.lexical_names) {
+            auto own = heap_.own_property(object_id(), decl.name).unwrap();
+            if (heap_.has_binding(lexical(), decl.name).unwrap() ||
+                (own.is_some() && !own->configurable))
+                return Err(BindingFailure{BindingFailureKind::SyntaxError, decl.name,
+                                          "conflicting global declaration"_str});
+        }
+        for (const auto &decl : scope.var_names) {
+            if (heap_.has_binding(lexical(), decl.name).unwrap())
+                return Err(BindingFailure{BindingFailureKind::SyntaxError, decl.name,
+                                          "conflicting global declaration"_str});
+        }
+        auto validated = validate_global_variables(scope);
+        if (validated.is_err())
+            return Err(validated.unwrap_err());
+        create_lexical(lexical(), scope);
+        return Ok(rstd::empty{});
+    }
+    void instantiate_variables(const ScopeInfo &scope, bool deletable = false) {
+        for (const auto &decl : scope.var_names) {
+            if (heap_.own_property(object_id(), decl.name).unwrap().is_none())
+                (void)heap_
+                    .define_data_property(object_id(), {decl.name, Value{}, true, true, deletable})
+                    .unwrap();
+            if (!has_var(decl.name))
+                var_names_.push(JsString(decl.name));
+        }
+    }
+    void bind_function(const JsString &name, Value value, bool deletable = false) {
+        auto property = heap_.own_property(object_id(), name).unwrap();
+        if (property.is_none() || property->configurable)
+            (void)heap_
+                .define_data_property(object_id(), {name, rstd::move(value), true, true, deletable})
+                .unwrap();
+        else
+            (void)heap_
+                .define_data_property(object_id(), {name, rstd::move(value), property->writable,
+                                                    property->enumerable, property->configurable})
+                .unwrap();
+    }
+    auto instantiate_eval(const ScopeInfo &scope, EnvironmentId lexical,
+                          Option<EnvironmentId> variable, bool strict)
+        -> Result<rstd::empty, BindingFailure> {
+        if (!strict) {
+            auto stop = variable.is_some() ? *variable : this->lexical();
+            if (variable.is_none()) {
+                for (const auto &decl : scope.var_names)
+                    if (heap_.has_binding(stop, decl.name).unwrap())
+                        return Err(BindingFailure{BindingFailureKind::SyntaxError, decl.name,
+                                                  "conflicting eval declaration"_str});
+            }
+            for (auto current = lexical; current != stop;
+                 current = heap_.outer_environment(current).unwrap().unwrap()) {
+                if (heap_.object_environment(current).unwrap().is_some())
+                    continue;
+                for (const auto &decl : scope.var_names)
+                    if (heap_.has_binding(current, decl.name).unwrap())
+                        return Err(BindingFailure{BindingFailureKind::SyntaxError, decl.name,
+                                                  "conflicting eval declaration"_str});
+            }
+        }
+        if (variable.is_none()) {
+            auto checked = validate_global_variables(scope);
+            if (checked.is_err())
+                return Err(checked.unwrap_err());
+        }
+        create_lexical(lexical, scope);
+        return Ok(rstd::empty{});
+    }
+    auto bind_eval_function(Option<EnvironmentId> variable, const JsString &name, Value value)
+        -> Result<rstd::empty, BindingFailure> {
+        if (variable.is_none()) {
+            bind_function(name, rstd::move(value), true);
+            return Ok(rstd::empty{});
+        }
+        if (!heap_.has_binding(*variable, name).unwrap()) {
+            heap_.create_binding(*variable, JsString(name), true, false, true).unwrap();
+            return initialize(*variable, name, rstd::move(value));
+        }
+        return heap_.set_binding(*variable, name, rstd::move(value), false)
+            .map_err([&](const EnvironmentError &error) { return failure(error, name); });
+    }
+    void instantiate_eval_variables(const ScopeInfo &scope, Option<EnvironmentId> variable) {
+        if (variable.is_none()) {
+            instantiate_variables(scope, true);
+            return;
+        }
+        for (const auto &decl : scope.var_names) {
+            if (heap_.has_binding(*variable, decl.name).unwrap())
+                continue;
+            heap_.create_binding(*variable, JsString(decl.name), true, false, true).unwrap();
+            heap_.initialize_binding(*variable, decl.name, Value{}).unwrap();
+        }
+    }
+    void create_lexical_bindings(EnvironmentId environment, const ScopeInfo &scope) {
+        create_lexical(environment, scope);
+    }
+    void instantiate_module(const ScopeInfo &scope, EnvironmentId environment) {
+        for (const auto &decl : scope.var_names) {
+            if (heap_.has_binding(environment, decl.name).unwrap())
+                continue;
+            heap_.create_binding(environment, JsString(decl.name), true).unwrap();
+            heap_.initialize_binding(environment, decl.name, Value{}).unwrap();
+        }
+        for (const auto &decl : scope.lexical_names) {
+            if (decl.kind == DeclarationKind::Import)
+                continue;
+            bool mutable_ = decl.kind != DeclarationKind::Const;
+            heap_.create_binding(environment, JsString(decl.name), mutable_, !mutable_).unwrap();
+        }
+    }
+    auto enter(const ScopeInfo &scope, EnvironmentId outer) -> EnvironmentRoot {
+        auto root = heap_.make_environment(Some(outer)).unwrap();
+        create_lexical(root.value(), scope);
+        return root;
+    }
+    auto enter_uninitialized(const ScopeInfo &scope, EnvironmentId outer) -> EnvironmentRoot {
+        auto root = heap_.make_environment(Some(outer)).unwrap();
+        for (const auto &declaration : scope.lexical_names)
+            heap_.create_binding(root.value(), JsString(declaration.name), true).unwrap();
+        return root;
+    }
+    auto enter_catch(EnvironmentId outer, slice<BoundName> names) -> EnvironmentRoot {
+        auto root = heap_.make_environment(Some(outer)).unwrap();
+        for (const auto &name : names)
+            heap_.create_binding(root.value(), JsString(name.name), true).unwrap();
+        return root;
+    }
+    auto next_iteration(const ScopeInfo &scope, EnvironmentId previous) -> EnvironmentRoot {
+        auto outer = heap_.outer_environment(previous).unwrap().unwrap();
+        auto next = enter(scope, outer);
+        for (const auto &decl : scope.lexical_names)
+            heap_
+                .initialize_binding(next.value(), decl.name,
+                                    heap_.get_binding(previous, decl.name).unwrap())
+                .unwrap();
+        return next;
+    }
+};
+} // namespace vecjs

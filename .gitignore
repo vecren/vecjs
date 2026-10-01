@@ -1,0 +1,11 @@
+/build/
+/.lito/
+/plan.md
+/AGENTS.md
+/.vscode/
+__pycache__/
+/record/
+/AGETNS.md
+/tools/
+/docs/
+/tests/

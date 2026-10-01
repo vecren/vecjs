@@ -1,0 +1,9 @@
+export module vecjs:execution.interpreter;
+export import :execution.interpreter.driver;
+export import :execution.interpreter.request;
+export import :execution.interpreter.statement;
+export import :execution.interpreter.expression;
+export import :execution.interpreter.binding;
+export import :execution.interpreter.class_;
+export import :execution.interpreter.elements;
+export import :execution.interpreter.suspension;
