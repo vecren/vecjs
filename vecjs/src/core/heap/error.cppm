@@ -14,6 +14,7 @@ enum class HeapError {
     InvalidArrayBufferLength,
     InvalidDataView,
     InvalidTypedArray,
+    ByteLimit,
     NotCallable,
     InvalidProxy,
     NotRegExp,

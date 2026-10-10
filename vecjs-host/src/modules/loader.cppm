@@ -44,6 +44,11 @@ class FileModuleLoader {
     Vec<RealmRequest> realm_requests_;
     ModuleGraph graph_;
     Vec<File> files_;
+    struct Builtin {
+        JsString specifier;
+        ModuleId module;
+    };
+    Vec<Builtin> builtins_;
     JsString root_;
     Option<Script> script_root_;
     JsString script_path_;
@@ -136,6 +141,13 @@ class FileModuleLoader {
     }
     auto load_at_path(const JsString &referrer_path, const JsString &specifier,
                       slice<ModuleAttribute> attributes) -> Result<ModuleId, ModuleLoadFailure> {
+        if (auto known = builtin(specifier); known.is_some()) {
+            if (!attributes.is_empty())
+                return Err(ModuleLoadFailure{host_error("builtin module attributes are not supported"_str)});
+            return Ok(*known);
+        }
+        if (builtin(referrer_path).is_some())
+            return Err(ModuleLoadFailure{host_error("builtin modules may only import registered modules"_str)});
         auto json = request_is_json(attributes);
         if (json.is_err())
             return Err(ModuleLoadFailure{json.unwrap_err()});
@@ -143,6 +155,24 @@ class FileModuleLoader {
         if (path.is_err())
             return Err(ModuleLoadFailure{path.unwrap_err()});
         return load_file(path.unwrap(), json.unwrap());
+    }
+    auto builtin(const JsString &specifier) const -> Option<ModuleId> {
+        for (const auto &entry : builtins_)
+            if (entry.specifier == specifier)
+                return Some(ModuleId(entry.module));
+        return None<ModuleId>();
+    }
+    auto validate_builtin(const JsString &specifier) const -> Result<rstd::empty, Diagnostic> {
+        auto name = specifier.to_utf8_lossy();
+        if (!specifier.is_well_formed() || name.as_str().is_empty() ||
+            name.as_str().starts_with("."_str) || name.as_str().starts_with("/"_str))
+            return Err(host_error("invalid builtin module specifier"_str));
+        for (auto unit : specifier.units())
+            if (unit == u16())
+                return Err(host_error("builtin module specifier contains NUL"_str));
+        if (builtin(specifier).is_some())
+            return Err(host_error("builtin module is already registered"_str));
+        return Ok(rstd::empty{});
     }
     static auto own_request(const JsString &specifier, slice<ModuleAttribute> attributes)
         -> ModuleRequest {
@@ -195,6 +225,20 @@ class FileModuleLoader {
     FileModuleLoader(const FileModuleLoader &) = delete;
     FileModuleLoader(FileModuleLoader &&) = delete;
     auto graph() const -> const ModuleGraph & { return graph_; }
+    auto register_builtin(JsString specifier, Script script) -> Result<ModuleId, Diagnostic> {
+        rstd_try(validate_builtin(specifier));
+        auto module = rstd_try(graph_.add(rstd::move(script)));
+        files_.push(File{JsString(specifier), module, false});
+        builtins_.push(Builtin{rstd::move(specifier), module});
+        return Ok(module);
+    }
+    auto register_builtin(JsString specifier, Vec<HostModuleExport> exports)
+        -> Result<ModuleId, Diagnostic> {
+        rstd_try(validate_builtin(specifier));
+        auto module = rstd_try(graph_.add_host(rstd::move(exports)));
+        builtins_.push(Builtin{rstd::move(specifier), module});
+        return Ok(module);
+    }
     static auto canonical_path(ref<Path> path) -> Option<JsString> { return canonical(path); }
     static auto canonical_directory(ref<Path> path) -> Option<JsString> {
         auto metadata = rstd::fs::metadata(path);
@@ -228,6 +272,14 @@ class FileModuleLoader {
         files_.push(File{rstd::move(root_path), root_id, false});
         rstd_try(expand());
         return Ok(root_id);
+    }
+    auto load_entry(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure> {
+        auto resolved = canonical(path);
+        if (resolved.is_none() || !inside_root(*resolved))
+            return Err(ModuleLoadFailure{host_error("entry module is outside the module root"_str)});
+        auto module = rstd_try(load_file(rstd::move(*resolved), false));
+        rstd_try(expand());
+        return Ok(module);
     }
     auto load_request(const Script &referrer, const JsString &specifier,
                       slice<ModuleAttribute> attributes) -> Result<ModuleId, ModuleLoadFailure> {

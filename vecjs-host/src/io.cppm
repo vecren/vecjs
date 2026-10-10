@@ -63,7 +63,7 @@ inline auto report(const Source &fallback, Diagnostic error) -> int {
                                                      : 3;
 }
 
-inline auto load_source(ref<Path> path) -> Result<Source, int> {
+inline auto load_source(ref<Path> path, usize maximum_bytes = usize(1024 * 1024)) -> Result<Source, int> {
     auto opened = rstd::fs::File::open(path);
     if (opened.is_err()) {
         rstd::io::eprintln("{}: {}", path.as_os_str().display(), opened.unwrap_err());
@@ -81,6 +81,10 @@ inline auto load_source(ref<Path> path) -> Result<Source, int> {
         auto count = read.unwrap();
         if (count == usize())
             break;
+        if (count > maximum_bytes - bytes.len()) {
+            rstd::io::eprintln("module source limit exceeded");
+            return Err(74);
+        }
         bytes.extend_from_slice(slice<u8>::from_raw_parts(buffer, count));
     }
     auto result = String::from_utf8(rstd::move(bytes));

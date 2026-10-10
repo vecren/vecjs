@@ -40,6 +40,7 @@ struct RunOptions {
 struct AgentOptions {
     bool can_suspend{true};
     Option<AgentControl> control{};
+    usize max_host_tasks{256};
 };
 
 class InvocationError {
@@ -68,6 +69,7 @@ class Execution {
 class ModuleInstance {
     Option<ScriptOrModule> script_;
     Option<Root> json_value_;
+    Vec<HostModuleExport> host_values_;
     EnvironmentRoot environment_;
     Root namespace_object_;
     RealmId realm_;
@@ -83,6 +85,10 @@ class ModuleInstance {
                    RealmId realm)
         : json_value_(Some(rstd::move(json_value))), environment_(rstd::move(environment)),
           namespace_object_(rstd::move(namespace_object)), realm_(realm) {}
+    ModuleInstance(Vec<HostModuleExport> exports, EnvironmentRoot environment,
+                   Root namespace_object, RealmId realm)
+        : host_values_(rstd::move(exports)), environment_(rstd::move(environment)),
+          namespace_object_(rstd::move(namespace_object)), realm_(realm) {}
 
   public:
     ModuleInstance(const ModuleInstance &) = delete;
@@ -93,6 +99,8 @@ class ModuleInstance {
     auto script() const -> const Script & { return script_->script(); }
     auto script_or_module() const -> const ScriptOrModule & { return *script_; }
     auto is_json() const -> bool { return json_value_.is_some(); }
+    auto is_host() const -> bool { return script_.is_none() && json_value_.is_none(); }
+    auto has_source_text() const -> bool { return script_.is_some(); }
     auto has_top_level_await() const -> bool {
         return script_.is_some() && script_->script().has_top_level_await();
     }
@@ -155,6 +163,13 @@ class Runtime {
     SymbolRegistry symbols_;
     AgentOptions agent_;
     Heap heap_;
+    struct HostTask {
+        HostTaskId id;
+        Root resolve;
+        Root reject;
+    };
+    Vec<HostTask> host_tasks_;
+    rstd::uint64_t next_host_task_{};
     using RealmStorage = Box<RealmRecord>;
     Vec<RealmStorage> realms_;
     RootedExecutionContext context_;
@@ -1708,6 +1723,32 @@ class Runtime {
                         rstd::move(data), Some(id(runtime.realm().shared_array_buffer_prototype())))
                     .unwrap();
             return completed(Ok(Completion::normal(buffer.value())));
+        }
+        auto start_task(Value resolve, Value reject) -> Result<HostTaskId, Diagnostic> {
+            rstd_try(tick());
+            rstd_try(retain(resolve));
+            rstd_try(retain(reject));
+            return runtime.start_host_task(resolve, reject);
+        }
+        auto copy_bytes(Value value, usize maximum) -> Result<Option<Vec<u8>>, Diagnostic> {
+            rstd_try(tick());
+            rstd_try(retain(value));
+            if (!value.is_Object())
+                return Ok(None<Vec<u8>>());
+            auto bytes = runtime.heap_.copy_bytes(value.as_Object().id, maximum);
+            if (bytes.is_err()) {
+                auto limited = bytes.unwrap_err() == HeapError::ByteLimit;
+                return Err(Diagnostic{limited ? DiagnosticKind::ResourceLimit : DiagnosticKind::HostError,
+                                      span, limited ? "host byte limit exceeded"_str : "invalid host byte view"_str});
+            }
+            return Ok(bytes.unwrap());
+        }
+        auto make_bytes(slice<u8> bytes) -> Result<Completion, Diagnostic> {
+            rstd_try(tick());
+            auto buffer = runtime.make_host_bytes(bytes);
+            if (buffer.is_err())
+                return Err(fail("host byte allocation failed"_str));
+            return completed(Ok(Completion::normal(buffer.unwrap().value())));
         }
         void collect() { runtime.heap_.collect(); }
         auto type_error(ref<str> message) -> Completion {
@@ -3653,6 +3694,64 @@ class Runtime {
         -> Result<Execution, InvocationError> {
         return invoke_rooted(function, receiver, arguments, options, None());
     }
+
+    // These methods run on the Runtime thread; I/O workers carry only HostTaskId and owned data.
+    auto start_host_task(Value resolve, Value reject) -> Result<HostTaskId, Diagnostic> {
+        if (host_tasks_.len() >= agent_.max_host_tasks ||
+            next_host_task_ == static_cast<rstd::uint64_t>(-1))
+            return Err(Diagnostic{DiagnosticKind::ResourceLimit, {},
+                                  "host task limit exceeded"_str});
+        auto first = heap_.root(resolve);
+        auto second = heap_.root(reject);
+        if (first.is_err() || second.is_err())
+            return Err(Diagnostic{DiagnosticKind::HostError, {},
+                                  "host task callback belongs to another heap"_str});
+        if (!heap_.is_callable(resolve).unwrap() || !heap_.is_callable(reject).unwrap())
+            return Err(Diagnostic{DiagnosticKind::HostError, {},
+                                  "host task callbacks must be callable"_str});
+        auto id = HostTaskId{global_object().as_Object().id.heap, ++next_host_task_};
+        host_tasks_.push(HostTask{id, first.unwrap(), second.unwrap()});
+        return Ok(id);
+    }
+    auto has_host_tasks() const -> bool { return !host_tasks_.is_empty(); }
+    auto make_host_bytes(slice<u8> bytes) -> Result<Root, HeapError> {
+        auto buffer = rstd_try(heap_.make_array_buffer(bytes.len(), None<usize>(),
+            Some(id(realm().array_buffer_prototype()))));
+        for (usize i{}; i < bytes.len(); ++i)
+            heap_.write_array_buffer(buffer.value().as_Object().id, i, bytes[i]).unwrap();
+        return Ok(rstd::move(buffer));
+    }
+    auto make_host_array(rstd::uint32_t length = 0) -> Result<Root, HeapError> {
+        return heap_.make_array(length, Some(id(realm().array_prototype())));
+    }
+    auto discard_host_task(HostTaskId id) -> bool {
+        for (usize i{}; i < host_tasks_.len(); ++i) {
+            if (host_tasks_[i].id != id)
+                continue;
+            host_tasks_.remove(i);
+            return true;
+        }
+        return false;
+    }
+    auto complete_host_task(HostTaskId id, Value value, bool reject = false,
+                            RunOptions options = {})
+        -> Result<Option<Execution>, InvocationError> {
+        if (active_entries_ != 0 || running_checkpoint_)
+            return Err(InvocationError::Diagnostic(
+                Diagnostic{DiagnosticKind::HostError, {},
+                            "host task completion cannot reenter JavaScript"_str}));
+        for (usize i{}; i < host_tasks_.len(); ++i) {
+            if (host_tasks_[i].id != id)
+                continue;
+            auto task = host_tasks_.remove(i);
+            Value arguments[]{value};
+            auto result = rstd_try(call(reject ? task.reject.value() : task.resolve.value(),
+                                       Value{}, slice<Value>::from_raw_parts(arguments, usize(1)),
+                                       options));
+            return Ok(Some(rstd::move(result)));
+        }
+        return Ok(None<Execution>());
+    }
     auto construct(Value function, slice<Value> arguments, Value new_target,
                    RunOptions options = {}) -> Result<Execution, InvocationError> {
         return invoke_rooted(function, Value{}, arguments, options, Some(rstd::move(new_target)));
@@ -3735,7 +3834,21 @@ class Runtime {
                 heap_.make_module_environment(Some(realm().environment().lexical())).unwrap();
             linked.ids().push(ModuleId(id));
             auto namespace_object = heap_.make_module_namespace().unwrap();
-            if (rstd_try(graph.is_json(id))) {
+            if (rstd_try(graph.is_host(id))) {
+                Vec<HostModuleExport> exports;
+                for (const auto &entry : rstd_try(graph.host_exports(id))) {
+                    auto rooted = heap_.root(entry.value.value());
+                    if (rooted.is_err())
+                        return Err(Diagnostic{DiagnosticKind::HostError, {},
+                                              "host module export belongs to another heap"_str});
+                    heap_.create_binding(lexical.value(), JsString(entry.name), true).unwrap();
+                    heap_.initialize_binding(lexical.value(), entry.name, Value{}).unwrap();
+                    exports.push(HostModuleExport{JsString(entry.name), rooted.unwrap()});
+                }
+                linked.records().push(LinkedModuleGraph::Record{
+                    ModuleInstance(rstd::move(exports), rstd::move(lexical),
+                                   rstd::move(namespace_object), realm().identity()), {}});
+            } else if (rstd_try(graph.is_json(id))) {
                 OperationContext context{*this};
                 const auto *document = rstd_try(graph.json_document(id));
                 auto json_value =
@@ -3759,7 +3872,7 @@ class Runtime {
         for (usize i{first_new}; i < linked.records().len(); ++i) {
             auto &record = linked.records()[i];
             record.cycle_root = i;
-            if (record.instance.is_json())
+            if (!record.instance.has_source_text())
                 continue;
             for (const auto &entry : record.instance.script().import_entries()) {
                 auto target = rstd_try(graph.requested(linked.ids()[i], entry.request));
@@ -3804,7 +3917,7 @@ class Runtime {
         }
         for (usize i{first_new}; i < linked.records().len(); ++i) {
             auto &record = linked.records()[i];
-            if (record.instance.is_json())
+            if (!record.instance.has_source_text())
                 continue;
             ContextGuard context(*this);
             activate_module(record.instance.environment_.value(), record.instance.realm_id());
@@ -3860,6 +3973,15 @@ class Runtime {
         if (!owns_realm(module.realm_id()))
             return Err(
                 Diagnostic{DiagnosticKind::HostError, {}, "module belongs to another runtime"_str});
+        if (module.is_host()) {
+            if (!module.evaluated_) {
+                for (const auto &entry : module.host_values_)
+                    heap_.set_binding(module.environment_.value(), entry.name,
+                                      entry.value.value(), true).unwrap();
+                module.evaluated_ = true;
+            }
+            return Ok(Execution(heap_.root(Value{}).unwrap(), Completion::normal(Value{})));
+        }
         if (module.is_json()) {
             if (!module.evaluated_) {
                 heap_
@@ -4251,6 +4373,13 @@ class Runtime {
         -> Result<Execution, Diagnostic> {
         const auto &record = graph.records()[graph.root()];
         return read_module_export(record.instance, name);
+    }
+    auto read_module_graph_export_for(const LinkedModuleGraph &graph, ModuleId module,
+                                      const JsString &name) -> Result<Execution, Diagnostic> {
+        for (usize i{}; i < graph.ids().len(); ++i)
+            if (graph.ids()[i] == module)
+                return read_module_export(graph.records()[i].instance, name);
+        return Err(Diagnostic{DiagnosticKind::HostError, {}, "module is not linked in this graph"_str});
     }
     auto module_graph_namespace(const LinkedModuleGraph &graph) -> Result<Execution, Diagnostic> {
         const auto &record = graph.records()[graph.root()];

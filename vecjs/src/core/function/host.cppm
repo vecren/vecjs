@@ -9,6 +9,12 @@ using rstd::rc::Rc;
 using namespace rstd::prelude;
 
 export namespace vecjs {
+struct HostTaskId {
+    rstd::uint64_t heap;
+    rstd::uint64_t sequence;
+    auto operator==(const HostTaskId &) const -> bool = default;
+};
+
 struct HostServices {
     static constexpr bool direct = true;
     template <class Self, class = void> struct Api {
@@ -54,12 +60,22 @@ struct HostServices {
             -> Result<Completion, Diagnostic> {
             return rstd::trait_call<13>(this, rstd::move(data));
         }
+        auto start_task(Value resolve, Value reject) -> Result<HostTaskId, Diagnostic> {
+            return rstd::trait_call<14>(this, resolve, reject);
+        }
+        auto copy_bytes(Value value, usize maximum) -> Result<Option<Vec<u8>>, Diagnostic> {
+            return rstd::trait_call<15>(this, value, maximum);
+        }
+        auto make_bytes(slice<u8> bytes) -> Result<Completion, Diagnostic> {
+            return rstd::trait_call<16>(this, bytes);
+        }
     };
     template <class T>
     using Funcs = rstd::TraitFuncs<&T::get, &T::call, &T::construct, &T::to_string, &T::to_number,
                                    &T::make_object, &T::define, &T::retain, &T::tick, &T::collect,
                                    &T::type_error, &T::detach_array_buffer, &T::shared_array_buffer,
-                                   &T::import_shared_array_buffer>;
+                                   &T::import_shared_array_buffer, &T::start_task, &T::copy_bytes,
+                                   &T::make_bytes>;
 };
 using HostContext = rstd::mut_ref<rstd::dyn<HostServices>>;
 using HostCallback = rstd::dyn<

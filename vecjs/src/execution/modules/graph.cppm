@@ -3,6 +3,7 @@ module;
 
 export module vecjs:execution.modules.graph;
 export import :parse.ast;
+export import :core.heap.core;
 import :parse.json;
 import rstd;
 
@@ -12,6 +13,11 @@ using namespace rstd::literals;
 export namespace vecjs {
 
 class ModuleGraph;
+
+struct HostModuleExport {
+    JsString name;
+    Root value;
+};
 
 struct ModuleId {
     const ModuleGraph *graph;
@@ -29,6 +35,7 @@ class ModuleGraph {
         Option<Script> script;
         Option<json::Document> json_document;
         Vec<Option<ModuleId>> dependencies;
+        Option<Vec<HostModuleExport>> host_exports;
     };
     struct Visit {
         ModuleId module;
@@ -65,6 +72,12 @@ class ModuleGraph {
                 return Ok(Vec<JsString>{});
         visited.push(ModuleId(id));
         const auto *module = rstd_try(node(id));
+        if (module->host_exports.is_some()) {
+            Vec<JsString> names;
+            for (const auto &entry : *module->host_exports)
+                names.push(JsString(entry.name));
+            return Ok(rstd::move(names));
+        }
         if (module->json_document.is_some()) {
             Vec<JsString> names;
             names.push(JsString::from_utf8("default"_str));
@@ -93,6 +106,12 @@ class ModuleGraph {
                 return Ok(ExportResolution::Missing());
         visited.push(Visit{id, JsString(name)});
         const auto *module = rstd_try(node(id));
+        if (module->host_exports.is_some()) {
+            for (const auto &entry : *module->host_exports)
+                if (entry.name == name)
+                    return Ok(ExportResolution::Binding(id, JsString(name)));
+            return Ok(ExportResolution::Missing());
+        }
         if (module->json_document.is_some())
             return name == JsString::from_utf8("default"_str)
                        ? Ok(ExportResolution::Binding(id, JsString(name)))
@@ -183,6 +202,25 @@ class ModuleGraph {
         nodes_.push(Node{None<Script>(), Some(parsed.unwrap()), {}});
         return Ok(id);
     }
+    auto add_host(Vec<HostModuleExport> exports) -> Result<ModuleId, Diagnostic> {
+        for (usize i{}; i < exports.len(); ++i) {
+            for (usize j{}; j < i; ++j)
+                if (exports[i].name == exports[j].name)
+                    return Err(host_error("duplicate host module export"_str));
+        }
+        auto id = ModuleId{this, nodes_.len()};
+        nodes_.push(Node{None<Script>(), None<json::Document>(), {}, Some(rstd::move(exports))});
+        return Ok(id);
+    }
+    auto is_host(ModuleId id) const -> Result<bool, Diagnostic> {
+        return Ok(rstd_try(node(id))->host_exports.is_some());
+    }
+    auto host_exports(ModuleId id) const -> Result<slice<HostModuleExport>, Diagnostic> {
+        const auto *module = rstd_try(node(id));
+        if (module->host_exports.is_none())
+            return Err(host_error("module is not a host module"_str));
+        return Ok(module->host_exports->as_slice());
+    }
     auto connect(ModuleId source, usize request, ModuleId target)
         -> Result<rstd::empty, Diagnostic> {
         rstd_try(node(target));
@@ -198,7 +236,7 @@ class ModuleGraph {
     auto script(ModuleId id) const -> Result<Script, Diagnostic> {
         const auto *module = rstd_try(node(id));
         if (module->script.is_none())
-            return Err(host_error("JSON module has no source text script"_str));
+            return Err(host_error("module has no source text script"_str));
         return Ok(Script(*module->script));
     }
     auto is_json(ModuleId id) const -> Result<bool, Diagnostic> {
@@ -238,7 +276,7 @@ class ModuleGraph {
                 continue;
             visited.push(ModuleId(id));
             const auto *module = rstd_try(node(id));
-            if (module->json_document.is_some())
+            if (module->json_document.is_some() || module->host_exports.is_some())
                 continue;
             const auto &source = *module->script;
             for (usize request{}; request < source.module_requests().len(); ++request)

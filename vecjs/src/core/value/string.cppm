@@ -41,6 +41,26 @@ class JsString {
             append_code_point(units, cp.to_primitive());
         return from_units(rstd::move(units));
     }
+    static auto from_utf8_lossy(slice<u8> bytes) -> JsString {
+        Vec<u16> units;
+        usize offset{};
+        while (offset < bytes.len()) {
+            auto remaining = slice<u8>::from_raw_parts(bytes.as_raw_ptr() + offset.to_primitive(), bytes.len() - offset);
+            auto parsed = rstd::str_::from_utf8(remaining);
+            auto valid = parsed.is_ok() ? remaining.len() : parsed.unwrap_err().valid_up_to();
+            auto prefix = parsed.is_ok() ? parsed.unwrap() : rstd::str_::from_utf8(
+                slice<u8>::from_raw_parts(remaining.as_raw_ptr(), valid)).unwrap();
+            for (auto cp : prefix.chars())
+                append_code_point(units, cp.to_primitive());
+            offset += valid;
+            if (parsed.is_ok()) break;
+            units.push(u16(0xfffd));
+            auto length = parsed.unwrap_err().error_len();
+            if (length.is_none()) break;
+            offset += usize(length->to_primitive());
+        }
+        return from_units(rstd::move(units));
+    }
 
     auto units() const -> slice<u16> { return units_ ? units_->as_slice() : slice<u16>{}; }
 

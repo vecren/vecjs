@@ -2524,6 +2524,44 @@ class Heap {
             return Ok(None<double>());
         return Ok(number::canonical_numeric_index(key.string()));
     }
+    auto copy_bytes(ObjectId id, usize maximum) const -> Result<Option<Vec<u8>>, HeapError> {
+        auto buffer = id;
+        usize offset{};
+        usize length{};
+        if (auto bytes = rstd_try(buffer_snapshot(id)); bytes.is_some()) {
+            if (bytes->detached)
+                return Err(HeapError::InvalidArrayBufferLength);
+            length = bytes->byte_length;
+        } else if (auto typed = rstd_try(typed_array_bounds(id)); typed.is_some()) {
+            if (typed->out_of_bounds)
+                return Err(HeapError::InvalidTypedArray);
+            buffer = typed->buffer;
+            offset = typed->byte_offset;
+            length = typed->length * usize(binary_numeric::size(typed->type));
+        } else if (auto view = rstd_try(data_view_bounds(id)); view.is_some()) {
+            if (view->out_of_bounds)
+                return Err(HeapError::InvalidDataView);
+            buffer = view->buffer;
+            offset = view->byte_offset;
+            length = view->byte_length;
+        } else {
+            return Ok(None<Vec<u8>>());
+        }
+        if (length > maximum)
+            return Err(HeapError::ByteLimit);
+        Vec<u8> result;
+        result.reserve(length);
+        const auto &data = rstd_try(storage_.get()->resolve(buffer))->data;
+        for (usize i{}; i < length; ++i) {
+            auto byte = data.is_SharedArrayBuffer()
+                            ? data.as_SharedArrayBuffer().value.read(offset + i)
+                            : data.as_ArrayBuffer().value.read(offset + i);
+            if (byte.is_none())
+                return Err(HeapError::InvalidArrayBufferLength);
+            result.push(u8(*byte));
+        }
+        return Ok(Some(rstd::move(result)));
+    }
     auto typed_array_integer_index(ObjectId id, double numeric) const
         -> Result<Option<usize>, HeapError> {
         auto bounds = rstd_try(typed_array_bounds(id));

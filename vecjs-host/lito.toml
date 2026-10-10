@@ -8,8 +8,22 @@ name = "vecjs-host"
 module = "vecjs.host"
 archive = "vecjs.host"
 
+[features.http]
+default = false
+
 [usage]
 options = ["-Wall", "-Wextra", "-Werror=return-type"]
 
 [dependencies]
 vecjs = { workspace = true, pub = true }
+ncrequest = { version = "0.1.0", condition = "feature.http", pub = true }
+licrypto = { version = "0.1.1", condition = "feature.http" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.5" }
+rstd-nostd = { workspace = true, usage = "link" }
+
+[[test]]
+name = "vecjs-host-interop"
+sources = ["test/interop.cpp"]
+link-stdlib = false
