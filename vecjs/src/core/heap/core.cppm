@@ -418,6 +418,7 @@ struct HeapStorage {
     Vec<ObjectSlot> objects;
     Vec<EnvironmentSlot> environments;
     Vec<Option<RootData>> roots;
+    Vec<usize> free_roots;
 
     HeapStorage() {
         static rstd::uint64_t next_id = 1;
@@ -427,15 +428,19 @@ struct HeapStorage {
     }
 
     auto root(RootData value) -> usize {
-        for (usize i{}; i < roots.len(); ++i) {
-            if (roots[i].is_none()) {
-                roots[i] = Some(rstd::move(value));
-                return i;
-            }
+        auto vacant = free_roots.pop();
+        if (vacant.is_some()) {
+            roots[*vacant] = Some(rstd::move(value));
+            return *vacant;
         }
         auto id = roots.len();
         roots.push(Some(rstd::move(value)));
         return id;
+    }
+
+    void release_root(usize slot) {
+        roots[slot] = None();
+        free_roots.push(usize(slot));
     }
 
     auto object_index(ObjectId object) const -> Result<usize, HeapError> {
@@ -502,7 +507,7 @@ template <typename T> class RootHandle {
 
     void release() {
         if (slot_.is_some())
-            storage_.get()->roots[*slot_] = None();
+            storage_.get()->release_root(*slot_);
         slot_ = None();
     }
 
