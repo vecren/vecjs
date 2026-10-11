@@ -256,6 +256,14 @@ class HttpClientHost {
             auto version = head.version.is_some()
                 ? rstd::format("{}.{}", head.version->major(), head.version->minor()) : String::make();
             property(runtime, record, "httpVersion"_str, Value::String(JsString::from_utf8(version.as_str())));
+            auto timing=(*message.head)->timing();
+            auto info=runtime.heap().make_object(None<ObjectId>()).unwrap();
+            property(runtime,info,"requested"_str,Value::Number(timing.requested.to_primitive()));
+            property(runtime,info,"received"_str,Value::Number(timing.received.to_primitive()));
+            property(runtime,info,"originReceived"_str,Value::Number(timing.origin_received.to_primitive()));
+            property(runtime,info,"cached"_str,Value::Boolean(timing.cached));
+            property(runtime,info,"validated"_str,Value::Boolean(timing.validated));
+            property(runtime,record,"cacheInfo"_str,info.value());
             auto headers = raw_headers(runtime, head.headers);
             property(runtime, record, "rawHeaders"_str, headers.value());
         } else if (message.eof) {
@@ -271,11 +279,11 @@ public:
     HttpClientHost(const HttpClientHost &) = delete;
     HttpClientHost(HttpClientHost &&) = default;
     ~HttpClientHost() { stop(); }
-    static auto make(HttpPolicy policy, ncrequest::SessionOptions options = {})
+    static auto make(HttpPolicy policy, ncrequest::SessionOptions options = {}, Option<ncrequest::CacheConfiguration> cache = None())
         -> Result<HttpClientHost, Diagnostic> {
         if (policy.requests == usize() || policy.requests > usize(32)) return Err(failure("invalid HTTP request limit"_str));
         if (options.redirect.enabled()) return Err(failure("HTTP host does not follow redirects"_str));
-        auto session = ncrequest::Session::make(rstd::move(options));
+        auto session = ncrequest::Session::make(rstd::move(options),rstd::move(cache));
         if (session.is_err()) return Err(failure("HTTP session initialization failed"_str));
         auto executor = rstd::async::RuntimeBuilder::multi_thread().worker_threads(usize(2)).build();
         if (executor.is_err()) return Err(failure("HTTP executor initialization failed"_str));

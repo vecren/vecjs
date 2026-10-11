@@ -24,6 +24,7 @@ export class IncomingMessage extends EventEmitter {
     this.statusMessage = head.statusMessage;
     this.httpVersion = head.httpVersion;
     this.rawHeaders = head.rawHeaders;
+    this.cacheInfo = Object.freeze(head.cacheInfo);
     this.headers = headers(head.rawHeaders);
     this.rawTrailers = [];
     this.trailers = Object.create(null);

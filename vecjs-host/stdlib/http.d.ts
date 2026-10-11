@@ -19,6 +19,7 @@ export class IncomingMessage extends EventEmitter implements AsyncIterable<Uint8
   readonly statusMessage: string;
   readonly httpVersion: string;
   readonly rawHeaders: string[];
+  readonly cacheInfo: Readonly<{requested: number; received: number; originReceived: number; cached: boolean; validated: boolean}>;
   readonly headers: Record<string, string | string[]>;
   readonly rawTrailers: string[];
   readonly trailers: Record<string, string | string[]>;
