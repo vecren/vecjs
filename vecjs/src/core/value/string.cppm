@@ -4,6 +4,7 @@ module;
 export module vecjs:core.value.string;
 import rstd;
 import :core.unicode.query;
+import liunicode;
 import :core.unicode.normalization;
 
 using rstd::rc::make_rc;
@@ -128,40 +129,13 @@ class JsString {
             points.push(unsigned(cp));
             index += usize(cp > 0xffff ? 2 : 1);
         }
+        auto mapped = liunicode::convert_case(
+                          points.as_slice(), lower ? liunicode::Case::Lower : liunicode::Case::Upper)
+                          .unwrap();
         Vec<u16> output;
         output.reserve(length());
-        for (usize index{}; index < points.len(); ++index) {
-            auto cp = points[index];
-            if (lower && cp == 0x03a3) {
-                bool before = false;
-                for (auto previous = index; previous > usize();) {
-                    auto candidate = points[--previous];
-                    if (unicode::case_ignorable(candidate))
-                        continue;
-                    before = unicode::cased(candidate);
-                    break;
-                }
-                bool after = false;
-                for (auto next = index + usize(1); next < points.len(); ++next) {
-                    auto candidate = points[next];
-                    if (unicode::case_ignorable(candidate))
-                        continue;
-                    after = unicode::cased(candidate);
-                    break;
-                }
-                if (before && !after) {
-                    append_code_point(output, 0x03c2);
-                    continue;
-                }
-            }
-            auto mapping = lower ? unicode::lowercase(cp) : unicode::uppercase(cp);
-            if (mapping.size > 0)
-                append_code_point(output, mapping.first);
-            if (mapping.size > 1)
-                append_code_point(output, mapping.second);
-            if (mapping.size > 2)
-                append_code_point(output, mapping.third);
-        }
+        for (auto cp : mapped)
+            append_code_point(output, cp);
         return from_units(rstd::move(output));
     }
     auto to_lowercase() const -> JsString { return case_convert(true); }

@@ -8,6 +8,7 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+liunicode = "0.1.0"
 vecjs = { path = "vecjs" }
 vecjs-host = { path = "vecjs-host" }
 rstd-std = "0.1.5"
