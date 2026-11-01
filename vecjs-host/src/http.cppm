@@ -21,6 +21,7 @@ export namespace vecjs::host {
 struct HttpPolicy {
     Vec<String> origins;
     Vec<String> media_host_suffixes;
+    String cache_partition;
     usize requests{32};
     usize upload_bytes{256 * 1024};
 };
@@ -30,8 +31,6 @@ class HttpClientHost {
         Arc<ncrequest::RequestControl> control = Arc<ncrequest::RequestControl>::make();
         Mutex<Option<ncrequest::ResponseBody>> body{None<ncrequest::ResponseBody>()};
         Option<Arc<ncrequest::Response>> response;
-        Option<Arc<Mutex<lihttpto::CookieStorage>>> cookies;
-        Option<lihttpto::Url> target;
         Atomic<bool> reading{false};
     };
     struct Message {
@@ -42,6 +41,7 @@ class HttpClientHost {
         Option<lihttpto::Headers> trailers;
         Option<String> error;
         bool eof{};
+        i64 requested{}, received{};
     };
     struct Inbox {
         Vec<Message> messages;
@@ -51,7 +51,7 @@ class HttpClientHost {
         usize id;
         Arc<Io> io;
     };
-    struct CookieEntry { usize id; Arc<Mutex<lihttpto::CookieStorage>> storage; };
+    struct CookieEntry { usize id; ScopedCookieJar storage; };
     struct State {
         Arc<ncrequest::Session> session;
         rstd::async::RuntimeHandle executor;
@@ -126,21 +126,24 @@ class HttpClientHost {
     }
     static auto fetch(Arc<State> state, Arc<Io> io, usize id, ncrequest::Request request,
                        HostTaskId task) -> ncrequest::coro<void> {
-        auto response = co_await state->session->send(rstd::move(request), io->control.clone());
         Message message{task, id};
+        message.requested = cookie_time();
+        auto submission = state->session->send(rstd::move(request), Some(io->control.clone()));
+        if (submission.is_err()) {
+            message.error = Some(String::make(submission.unwrap_err().error.is_Canceled()
+                ? "ABORT_ERR"_str : "ERR_HTTP_TRANSPORT"_str));
+            state->push(rstd::move(message));
+            co_return;
+        }
+        auto pending = rstd::move(submission).unwrap();
+        auto response = co_await pending.response();
+        message.received = rstd::cmp::max(message.requested, cookie_time());
         if (response.is_err()) {
-            message.error = Some(String::make(response.unwrap_err().is_Canceled()
+            const auto& error = response.unwrap_err();
+            message.error = Some(String::make(error.is_Transport() && error.as_Transport().cause.is_Canceled()
                 ? "ABORT_ERR"_str : "ERR_HTTP_TRANSPORT"_str));
         } else {
             auto owned = rstd::move(response).unwrap();
-            if (io->cookies.is_some()) {
-                auto jar = (*io->cookies)->lock().unwrap();
-                for (const auto& field : owned->head().headers) {
-                    if (!field.name.matches("set-cookie"_str)) continue;
-                    auto cookie = lihttpto::SetCookie::parse_bytes(field.value.as_slice());
-                    if (cookie.is_ok()) jar->store(*cookie, *io->target, cookie_time());
-                }
-            }
             auto body = owned->take_body();
             if (body.is_err()) {
                 message.error = Some(String::make("ERR_HTTP_BODY"_str));
@@ -151,8 +154,7 @@ class HttpClientHost {
         }
         state->push(rstd::move(message));
     }
-    static auto read(Arc<State> state, Arc<Io> io, usize id, HostTaskId task,
-                     Arc<ncrequest::Response> response) -> ncrequest::coro<void> {
+    static auto read(Arc<State> state, Arc<Io> io, usize id, HostTaskId task) -> ncrequest::coro<void> {
         Option<ncrequest::ResponseBody> body;
         {
             auto stored = io->body.lock().unwrap();
@@ -164,12 +166,17 @@ class HttpClientHost {
         } else {
             auto part = co_await body->next();
             if (part.is_err()) {
-                message.error = Some(String::make(part.unwrap_err().is_Canceled()
+                const auto& error = part.unwrap_err();
+                message.error = Some(String::make(error.is_Transport() && error.as_Transport().cause.is_Canceled()
                     ? "ABORT_ERR"_str : "ERR_HTTP_BODY"_str));
             } else if (part->is_none()) {
-                message.eof = true;
-                auto trailers = response->trailers();
-                if (trailers.is_some()) message.trailers = Some((*trailers)->clone());
+                auto trailers = body->trailers();
+                if (trailers.is_err()) {
+                    message.error = Some(String::make("ERR_HTTP_BODY"_str));
+                } else {
+                    message.eof = true;
+                    message.trailers = rstd::move(trailers).unwrap();
+                }
             } else {
                 message.bytes = part->take();
                 *io->body.lock().unwrap() = body.take();
@@ -206,15 +213,21 @@ class HttpClientHost {
             auto field = rstd_try(text(*value.value()));
             if (headers.add(name.as_str(), field.as_str()).is_err()) return Ok(context->type_error("invalid HTTP header"_str));
         }
-        Option<Arc<Mutex<lihttpto::CookieStorage>>> cookies;
+        auto options = request.options().clone();
+        options.execution.cookies = lifetchto::http::RequestCookies::Disabled();
+        options.execution.partition = String::make(state->policy.cache_partition.as_str());
         if (args.len() == usize(7) && !args[usize(6)].is_Null()) {
             auto id = rstd_try(number(args[usize(6)]));
+            bool found{};
             for (const auto& entry : state->cookies)
-                if (entry.id == id) cookies = Some(entry.storage.clone());
-            if (cookies.is_none()) return Ok(context->type_error("cookie jar is closed"_str));
+                if (entry.id == id) {
+                    options.execution.cookies = lifetchto::http::RequestCookies::Shared(
+                        Arc<rstd::dyn<lifetchto::http::CookieJar>>::make(entry.storage.clone()));
+                    found = true;
+                    break;
+                }
+            if (!found) return Ok(context->type_error("cookie jar is closed"_str));
             if (headers.get("Cookie"_str).is_some()) return Ok(context->type_error("cookie header conflicts with cookie jar"_str));
-            auto encoded = (*cookies)->lock().unwrap()->select(request.url_info(), cookie_time()).encode();
-            if (!encoded.is_empty()) headers.add("Cookie"_str, encoded.as_str()).unwrap();
         }
         request.update_header(headers);
         if (!args[usize(3)].is_Null()) {
@@ -222,17 +235,10 @@ class HttpClientHost {
             if (bytes.is_none()) return Ok(context->type_error("HTTP body must be a byte view"_str));
             request.set_body(Bytes::copy_from_slice(bytes->as_slice()));
         }
-        // CookieJar owns cross-request cookies; transport cookies remain request-local.
-        auto transport_cookies = ncrequest::SessionShare::make();
-        if (transport_cookies.is_err()) return Err(failure("HTTP cookie isolation failed"_str));
-        auto options = request.options().clone();
-        options.share = Some(ncrequest::ShareOptions{Some(rstd::move(transport_cookies).unwrap())});
         request.set_options(rstd::move(options));
         auto task = rstd_try(context->start_task(args[usize(4)], args[usize(5)]));
         auto id = ++state->next;
         auto io = Arc<Io>::make();
-        io->cookies = rstd::move(cookies);
-        io->target = Some(request.url_info().clone());
         state->requests.push(Entry{id, io.clone()});
         state->pending.push(HostTaskId(task));
         state->keep(state->executor.spawn(fetch(state.clone(), io.clone(), id, rstd::move(request), task)));
@@ -252,7 +258,7 @@ class HttpClientHost {
         }
         auto task = registered.unwrap();
         state->pending.push(HostTaskId(task));
-        state->keep(state->executor.spawn(read(state.clone(), io->clone(), id, task, (*io)->response->clone())));
+        state->keep(state->executor.spawn(read(state.clone(), io->clone(), id, task)));
         return Ok(Completion::normal(Value{}));
     }
     static void property(Runtime &runtime, const Root &object, ref<str> key, Value value) {
@@ -292,13 +298,13 @@ class HttpClientHost {
             auto version = head.version.is_some()
                 ? rstd::format("{}.{}", head.version->major(), head.version->minor()) : String::make();
             property(runtime, record, "httpVersion"_str, Value::String(JsString::from_utf8(version.as_str())));
-            auto timing=(*message.head)->timing();
+            auto cache=(*message.head)->cache();
             auto info=runtime.heap().make_object(None<ObjectId>()).unwrap();
-            property(runtime,info,"requested"_str,Value::Number(timing.requested.to_primitive()));
-            property(runtime,info,"received"_str,Value::Number(timing.received.to_primitive()));
-            property(runtime,info,"originReceived"_str,Value::Number(timing.origin_received.to_primitive()));
-            property(runtime,info,"cached"_str,Value::Boolean(timing.cached));
-            property(runtime,info,"validated"_str,Value::Boolean(timing.validated));
+            property(runtime,info,"requested"_str,Value::Number(message.requested.to_primitive()));
+            property(runtime,info,"received"_str,Value::Number(message.received.to_primitive()));
+            property(runtime,info,"originReceived"_str,Value::Number(message.received.to_primitive()));
+            property(runtime,info,"cached"_str,Value::Boolean(cache.from_cache()));
+            property(runtime,info,"validated"_str,Value::Boolean(cache.validation == lifetchto::http::CacheValidation::Confirmed));
             property(runtime,record,"cacheInfo"_str,info.value());
             auto headers = raw_headers(runtime, head.headers);
             property(runtime, record, "rawHeaders"_str, headers.value());
@@ -315,15 +321,15 @@ public:
     HttpClientHost(const HttpClientHost &) = delete;
     HttpClientHost(HttpClientHost &&) = default;
     ~HttpClientHost() { stop(); }
-    static auto make(HttpPolicy policy, ncrequest::SessionOptions options = {}, Option<ncrequest::CacheConfiguration> cache = None())
+    static auto make(HttpPolicy policy, lifetchto::http::TransportOptions transport = {}, ncrequest::SessionOptions options = {})
         -> Result<HttpClientHost, Diagnostic> {
         if (policy.requests == usize() || policy.requests > usize(32)) return Err(failure("invalid HTTP request limit"_str));
-        if (options.redirect.enabled()) return Err(failure("HTTP host does not follow redirects"_str));
-        auto session = ncrequest::Session::make(rstd::move(options),rstd::move(cache));
-        if (session.is_err()) return Err(failure("HTTP session initialization failed"_str));
-        auto executor = rstd::async::RuntimeBuilder::multi_thread().worker_threads(usize(2)).build();
+        if (options.http.policy.redirect.is_some()) return Err(failure("HTTP host does not follow redirects"_str));
+        auto executor = rstd::async::RuntimeBuilder::multi_thread().worker_threads(usize(2)).enable_all().build();
         if (executor.is_err()) return Err(failure("HTTP executor initialization failed"_str));
         auto runtime = executor.unwrap();
+        auto session = ncrequest::Session::make(runtime.handle(), rstd::move(transport), options);
+        if (session.is_err()) return Err(failure("HTTP session initialization failed"_str));
         auto state = Arc<State>::make(session.unwrap(), runtime.handle(), rstd::move(policy));
         return Ok(HttpClientHost(rstd::move(runtime), rstd::move(state)));
     }
@@ -359,7 +365,7 @@ public:
             options.max_entries = usize(128);
             options.suffixes = Some(Arc<rstd::dyn<lihttpto::PublicSuffixPolicy>>::make(rstd::move(domains)));
             auto id = ++state->cookie_next;
-            state->cookies.push({id, Arc<Mutex<lihttpto::CookieStorage>>::make(lihttpto::CookieStorage(rstd::move(options)))});
+            state->cookies.push({id, ScopedCookieJar(rstd::move(options))});
             return Ok(Completion::normal(Value::Number(double(id.to_primitive()))));
         });
         add("cookieAccess"_str, [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
@@ -369,13 +375,14 @@ public:
             auto url = lihttpto::Url::parse_http(target.as_str());
             if (url.is_err() || !allows(state->policy, *url)) return Ok(context->type_error("cookie origin is not permitted"_str));
             for (const auto& entry : state->cookies) if (entry.id == id) {
-                auto jar = entry.storage->lock().unwrap();
                 if (!args[usize(2)].is_Null()) {
                     auto input = rstd_try(text(args[usize(2)]));
                     auto cookie = lihttpto::SetCookie::parse(input.as_str());
-                    if (cookie.is_err() || !jar->store(*cookie, *url, cookie_time())) return Ok(context->type_error("invalid cookie"_str));
+                    if (cookie.is_err() || !entry.storage.set(*url, *cookie, cookie_time())) return Ok(context->type_error("invalid cookie"_str));
                 }
-                auto encoded = jar->select(*url, cookie_time()).encode();
+                auto selected = entry.storage.select(*url, cookie_time());
+                if (selected.is_err()) return Ok(context->type_error("cookie jar is closed"_str));
+                auto encoded = selected->encode();
                 return Ok(Completion::normal(Value::String(JsString::from_utf8(encoded.as_str()))));
             }
             return Ok(context->type_error("cookie jar is closed"_str));
@@ -383,7 +390,11 @@ public:
         add("cookieClose"_str, [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
             if (args.len() != usize(1)) return Ok(context->type_error("invalid cookie arguments"_str));
             auto id = rstd_try(number(args[usize()]));
-            for (usize i{}; i < state->cookies.len(); ++i) if (state->cookies[i].id == id) { state->cookies.remove(i); break; }
+            for (usize i{}; i < state->cookies.len(); ++i) if (state->cookies[i].id == id) {
+                state->cookies[i].storage.request_close();
+                state->cookies.remove(i);
+                break;
+            }
             return Ok(Completion::normal(Value{}));
         });
         add("begin"_str, [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) {
@@ -462,7 +473,10 @@ public:
         state_->closed = true;
         for (auto &entry : state_->requests) entry.io->control->cancel();
         for (auto &job : state_->jobs) job.abort();
-        state_->session->close();
+        state_->session->request_close();
+        (void)executor_.block_on(state_->session->close());
+        for (auto &entry : state_->cookies) entry.storage.request_close();
+        state_->cookies.clear();
         auto queue = state_->inbox.lock().unwrap();
         queue->closed = true;
         queue->messages.clear();
