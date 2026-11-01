@@ -85,6 +85,22 @@ export auto install_node_support(Runtime &runtime, FileModuleLoader &loader) -> 
         auto result = licrypto::md5_hex(bytes->as_slice());
         return Ok(Completion::normal(Value::String(JsString::from_utf8(result.as_str()))));
     });
+    add("digestSha256"_str, [](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
+        if (args.len() != usize(1)) return Ok(context->type_error("invalid digest input"_str));
+        auto bytes = rstd_try(context->copy_bytes(args[usize()], usize(8 * 1024 * 1024)));
+        if (bytes.is_none()) return Ok(context->type_error("digest input must be bytes"_str));
+        auto digest = licrypto::sha256_digest(bytes->as_slice());
+        return context->make_bytes(digest.as_bytes());
+    });
+    add("randomBytes"_str, [](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
+        if (args.len() != usize(1) || !args[usize()].is_Number()) return Ok(context->type_error("invalid random byte count"_str));
+        auto count = args[usize()].as_Number().value;
+        if (!f64(count).is_finite() || count < 0 || count > 65536 || f64(count).trunc().to_primitive() != count) return Ok(context->type_error("invalid random byte count"_str));
+        Vec<u8> bytes;
+        bytes.resize(usize(static_cast<rstd::size_t>(count)), u8());
+        if (rstd::random::fill_secure(bytes.as_mut_slice().as_mut_ref()).is_err()) return Err(failure("secure random source unavailable"_str));
+        return context->make_bytes(bytes.as_slice());
+    });
     add("parseForm"_str, [](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
         if (args.len() != usize(1)) return Ok(context->type_error("invalid query input"_str));
         auto input = rstd_try(text(args[usize()]));

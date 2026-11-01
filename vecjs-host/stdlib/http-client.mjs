@@ -1,7 +1,7 @@
 import {EventEmitter} from 'node:events';
 import {Buffer} from 'node:buffer';
 import {URL} from 'node:url';
-import {begin, next, cancel, release, fatal} from 'host:http';
+import {begin, next, cancel, release, fatal, cookieCreate, cookieAccess, cookieClose} from 'host:http';
 
 function unsupported(name) { const error = new Error(`unsupported HTTP capability: ${name}`); error.code = 'ERR_NOT_SUPPORTED'; throw error; }
 function transportError(code) { const error = new Error(String(code)); error.code = String(code); return error; }
@@ -14,6 +14,13 @@ function headers(raw) {
     result[name] = result[name] === undefined ? value : `${result[name]}${name === 'cookie' ? '; ' : ', '}${value}`;
   }
   return result;
+}
+
+export class CookieJar {
+  constructor({domains = []} = {}) { this._id = cookieCreate(domains); }
+  setCookie(url, value) { if (this._id === null) throw new Error('cookie jar is closed'); return cookieAccess(this._id, String(url), String(value)); }
+  getCookieString(url) { if (this._id === null) throw new Error('cookie jar is closed'); return cookieAccess(this._id, String(url), null); }
+  close() { if (this._id !== null) cookieClose(this._id); this._id = null; }
 }
 
 export class IncomingMessage extends EventEmitter {
@@ -101,8 +108,10 @@ export class ClientRequest extends EventEmitter {
   constructor(input, options = {}, callback) {
     super();
     for (const key of Object.keys(options)) {
-      if (!['method', 'headers', 'signal'].includes(key)) unsupported(key);
+      if (!['method', 'headers', 'signal', 'cookieJar'].includes(key)) unsupported(key);
     }
+    if (options.cookieJar !== undefined && (!(options.cookieJar instanceof CookieJar) || options.cookieJar._id === null)) throw new TypeError('invalid cookie jar');
+    this._cookieJar = options.cookieJar;
     this._url = new URL(input);
     this.method = options.method ?? 'GET';
     this._headers = new Map();
@@ -153,13 +162,14 @@ export class ClientRequest extends EventEmitter {
   end(chunk, encoding = 'utf8', callback) {
     if (callback || typeof chunk === 'function' || typeof encoding === 'function') unsupported('end callback');
     if (this.writableEnded || this.destroyed) return this;
+    if (this._cookieJar?._id === null) throw new Error('cookie jar is closed');
     if (chunk !== undefined) this.write(chunk, encoding);
     this.writableEnded = true;
     const rawHeaders = [];
     for (const header of this._headers.values()) for (const value of header.values) rawHeaders.push(header.name, value);
     const body = this._parts.length ? Buffer.concat(this._parts) : null;
     this._parts = [];
-    new Promise((resolve, reject) => { this._id = begin(this._url.href, this.method, rawHeaders, body, resolve, reject); }).then(head => {
+    new Promise((resolve, reject) => { this._id = begin(this._url.href, this.method, rawHeaders, body, resolve, reject, this._cookieJar?._id ?? null); }).then(head => {
       if (this.destroyed) { release(this._id); return; }
       this._response = new IncomingMessage(this, head);
       this.emit('response', this._response);

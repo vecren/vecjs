@@ -7,6 +7,7 @@ export interface RequestOptions {
   method?: string;
   headers?: Record<string, string | string[]> | string[];
   signal?: AbortSignalLike;
+  cookieJar?: CookieJar;
 }
 export class EventEmitter {
   on(name: string, listener: (...args: unknown[]) => void): this;
@@ -42,3 +43,11 @@ export class ClientRequest extends EventEmitter {
 }
 export function request(url: string, options?: RequestOptions, callback?: (response: IncomingMessage) => void): ClientRequest;
 export function get(url: string, options?: RequestOptions, callback?: (response: IncomingMessage) => void): ClientRequest;
+
+/** Scoped in-memory cookies; allowed parent domains must be explicit. */
+export class CookieJar {
+  constructor(options?: {domains?: string[]});
+  setCookie(url: string, setCookie: string): string;
+  getCookieString(url: string): string;
+  close(): void;
+}

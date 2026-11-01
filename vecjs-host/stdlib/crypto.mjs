@@ -1,9 +1,10 @@
-import {digestMd5} from 'host:node';
+import {digestMd5, digestSha256, randomBytes as secureBytes} from 'host:node';
 import {Buffer} from 'node:buffer';
 
 class Hash {
   constructor(algorithm) {
-    if (algorithm !== 'md5') { const error = new Error('unsupported hash algorithm'); error.code = 'ERR_NOT_SUPPORTED'; throw error; }
+    if (!['md5', 'sha256'].includes(algorithm)) { const error = new Error('unsupported hash algorithm'); error.code = 'ERR_NOT_SUPPORTED'; throw error; }
+    this._algorithm = algorithm;
     this._parts = [];
     this._bytes = 0;
     this._closed = false;
@@ -18,12 +19,14 @@ class Hash {
   }
   digest(encoding) {
     if (this._closed) throw new Error('hash already finalized');
-    if (encoding !== 'hex') { const error = new Error('only hex digests are supported'); error.code = 'ERR_NOT_SUPPORTED'; throw error; }
+    if (encoding !== undefined && !['hex', 'base64url'].includes(encoding)) { const error = new Error('unsupported digest encoding'); error.code = 'ERR_NOT_SUPPORTED'; throw error; }
     this._closed = true;
-    const digest = digestMd5(Buffer.concat(this._parts));
+    const input = Buffer.concat(this._parts);
+    const digest = this._algorithm === 'md5' ? Buffer.from(digestMd5(input).match(/../g).map(value => parseInt(value, 16))) : Buffer.from(digestSha256(input));
     this._parts = [];
-    return digest;
+    return encoding === undefined ? digest : digest.toString(encoding);
   }
 }
 export function createHash(algorithm) { return new Hash(algorithm); }
-export default {createHash};
+export function randomBytes(size) { return Buffer.from(secureBytes(size)); }
+export default {createHash, randomBytes};

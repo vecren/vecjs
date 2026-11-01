@@ -40,6 +40,17 @@ export class Buffer extends Uint8Array {
     const value = this.subarray(Math.max(0, Math.trunc(start)), Math.max(0, Math.trunc(end)));
     if (encoding === 'utf8' || encoding === 'utf-8') return decodeUTF8(value);
     if (encoding === 'hex') { let result = ''; for (const byte of value) result += byte.toString(16).padStart(2, '0'); return result; }
+    if (encoding === 'base64url') {
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+      let result = '';
+      for (let i = 0; i < value.length; i += 3) {
+        const a = value[i], b = value[i + 1], c = value[i + 2];
+        result += alphabet[a >> 2] + alphabet[((a & 3) << 4) | ((b ?? 0) >> 4)];
+        if (i + 1 < value.length) result += alphabet[((b & 15) << 2) | ((c ?? 0) >> 6)];
+        if (i + 2 < value.length) result += alphabet[c & 63];
+      }
+      return result;
+    }
     unsupported();
   }
 }

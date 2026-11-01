@@ -7,6 +7,7 @@ export import ncrequest;
 import :modules.loader;
 import :io;
 import :node.support;
+import :http_cookies;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -29,6 +30,8 @@ class HttpClientHost {
         Arc<ncrequest::RequestControl> control = Arc<ncrequest::RequestControl>::make();
         Mutex<Option<ncrequest::ResponseBody>> body{None<ncrequest::ResponseBody>()};
         Option<Arc<ncrequest::Response>> response;
+        Option<Arc<Mutex<lihttpto::CookieStorage>>> cookies;
+        Option<lihttpto::Url> target;
         Atomic<bool> reading{false};
     };
     struct Message {
@@ -48,6 +51,7 @@ class HttpClientHost {
         usize id;
         Arc<Io> io;
     };
+    struct CookieEntry { usize id; Arc<Mutex<lihttpto::CookieStorage>> storage; };
     struct State {
         Arc<ncrequest::Session> session;
         rstd::async::RuntimeHandle executor;
@@ -55,6 +59,8 @@ class HttpClientHost {
         Mutex<Inbox> inbox{Inbox{}};
         rstd::sync::Condvar ready;
         Vec<Entry> requests;
+        Vec<CookieEntry> cookies;
+        usize cookie_next{};
         Vec<HostTaskId> pending;
         Vec<rstd::async::JoinHandle<void>> jobs;
         usize next{};
@@ -114,6 +120,10 @@ class HttpClientHost {
                 origin->host.len() > suffix.len()) return true;
         return false;
     }
+    static auto cookie_time() -> i64 {
+        auto now = rstd::time::SystemTime::now().duration_since(rstd::time::SystemTime::unix_epoch());
+        return now.is_ok() ? i64(now->as_secs().to_primitive()) : i64();
+    }
     static auto fetch(Arc<State> state, Arc<Io> io, usize id, ncrequest::Request request,
                        HostTaskId task) -> ncrequest::coro<void> {
         auto response = co_await state->session->send(rstd::move(request), io->control.clone());
@@ -123,6 +133,14 @@ class HttpClientHost {
                 ? "ABORT_ERR"_str : "ERR_HTTP_TRANSPORT"_str));
         } else {
             auto owned = rstd::move(response).unwrap();
+            if (io->cookies.is_some()) {
+                auto jar = (*io->cookies)->lock().unwrap();
+                for (const auto& field : owned->head().headers) {
+                    if (!field.name.matches("set-cookie"_str)) continue;
+                    auto cookie = lihttpto::SetCookie::parse_bytes(field.value.as_slice());
+                    if (cookie.is_ok()) jar->store(*cookie, *io->target, cookie_time());
+                }
+            }
             auto body = owned->take_body();
             if (body.is_err()) {
                 message.error = Some(String::make("ERR_HTTP_BODY"_str));
@@ -161,7 +179,7 @@ class HttpClientHost {
     }
     static auto begin(Arc<State> state, HostContext context, slice<Value> args)
         -> Result<Completion, Diagnostic> {
-        if (state->closed || args.len() != usize(6)) return Err(failure("HTTP host is unavailable"_str));
+        if (state->closed || (args.len() != usize(6) && args.len() != usize(7))) return Err(failure("HTTP host is unavailable"_str));
         if (state->requests.len() >= state->policy.requests || state->next >= usize(9007199254740991ull))
             return Err(Diagnostic{DiagnosticKind::ResourceLimit, {}, "HTTP request limit exceeded"_str});
         auto url = rstd_try(text(args[usize()]));
@@ -188,15 +206,33 @@ class HttpClientHost {
             auto field = rstd_try(text(*value.value()));
             if (headers.add(name.as_str(), field.as_str()).is_err()) return Ok(context->type_error("invalid HTTP header"_str));
         }
+        Option<Arc<Mutex<lihttpto::CookieStorage>>> cookies;
+        if (args.len() == usize(7) && !args[usize(6)].is_Null()) {
+            auto id = rstd_try(number(args[usize(6)]));
+            for (const auto& entry : state->cookies)
+                if (entry.id == id) cookies = Some(entry.storage.clone());
+            if (cookies.is_none()) return Ok(context->type_error("cookie jar is closed"_str));
+            if (headers.get("Cookie"_str).is_some()) return Ok(context->type_error("cookie header conflicts with cookie jar"_str));
+            auto encoded = (*cookies)->lock().unwrap()->select(request.url_info(), cookie_time()).encode();
+            if (!encoded.is_empty()) headers.add("Cookie"_str, encoded.as_str()).unwrap();
+        }
         request.update_header(headers);
         if (!args[usize(3)].is_Null()) {
             auto bytes = rstd_try(context->copy_bytes(args[usize(3)], state->policy.upload_bytes));
             if (bytes.is_none()) return Ok(context->type_error("HTTP body must be a byte view"_str));
             request.set_body(Bytes::copy_from_slice(bytes->as_slice()));
         }
+        // CookieJar owns cross-request cookies; transport cookies remain request-local.
+        auto transport_cookies = ncrequest::SessionShare::make();
+        if (transport_cookies.is_err()) return Err(failure("HTTP cookie isolation failed"_str));
+        auto options = request.options().clone();
+        options.share = Some(ncrequest::ShareOptions{Some(rstd::move(transport_cookies).unwrap())});
+        request.set_options(rstd::move(options));
         auto task = rstd_try(context->start_task(args[usize(4)], args[usize(5)]));
         auto id = ++state->next;
         auto io = Arc<Io>::make();
+        io->cookies = rstd::move(cookies);
+        io->target = Some(request.url_info().clone());
         state->requests.push(Entry{id, io.clone()});
         state->pending.push(HostTaskId(task));
         state->keep(state->executor.spawn(fetch(state.clone(), io.clone(), id, rstd::move(request), task)));
@@ -298,6 +334,58 @@ public:
             auto function = runtime.make_host_function(name, 0, rstd::move(callback)).unwrap();
             exports.push(HostModuleExport{JsString::from_utf8(name), rstd::move(function)});
         };
+        add("cookieCreate"_str, [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
+            if (args.len() != usize(1) || state->cookies.len() >= usize(8)) return Ok(context->type_error("cookie jar limit exceeded"_str));
+            auto length = rstd_try(context->get(args[usize()], JsString::from_utf8("length"_str)));
+            if (length.abrupt()) return Ok(rstd::move(length));
+            if (!length.value()->is_Number()) return Ok(context->type_error("cookie domains must be an array"_str));
+            auto count = length.value()->as_Number().value;
+            if (count < 0 || count > 32 || f64(count).trunc().to_primitive() != count) return Ok(context->type_error("invalid cookie domains"_str));
+            CookieDomains domains;
+            for (rstd::size_t i{}; i < static_cast<rstd::size_t>(count); ++i) {
+                auto value = rstd_try(context->get(args[usize()], JsString::from_utf8(rstd::format("{}", i).as_str())));
+                if (value.abrupt()) return Ok(rstd::move(value));
+                auto domain = rstd_try(text(*value.value()));
+                bool permitted = false;
+                if (domain.as_str().contains("."_str) && !domain.as_str().starts_with("."_str))
+                    for (const auto& allowed : state->policy.origins) {
+                        auto url = lihttpto::Url::parse_http(allowed.as_str());
+                        if (url.is_ok() && url->host().is_some() && (*url->host() == domain.as_str() || url->host()->ends_with(rstd::format(".{}", domain).as_str()))) permitted = true;
+                    }
+                if (!permitted) return Ok(context->type_error("cookie domain is not permitted"_str));
+                domains.domains.push(rstd::move(domain));
+            }
+            lihttpto::CookieOptions options;
+            options.max_entries = usize(128);
+            options.suffixes = Some(Arc<rstd::dyn<lihttpto::PublicSuffixPolicy>>::make(rstd::move(domains)));
+            auto id = ++state->cookie_next;
+            state->cookies.push({id, Arc<Mutex<lihttpto::CookieStorage>>::make(lihttpto::CookieStorage(rstd::move(options)))});
+            return Ok(Completion::normal(Value::Number(double(id.to_primitive()))));
+        });
+        add("cookieAccess"_str, [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
+            if (args.len() != usize(3)) return Ok(context->type_error("invalid cookie arguments"_str));
+            auto id = rstd_try(number(args[usize()]));
+            auto target = rstd_try(text(args[usize(1)]));
+            auto url = lihttpto::Url::parse_http(target.as_str());
+            if (url.is_err() || !allows(state->policy, *url)) return Ok(context->type_error("cookie origin is not permitted"_str));
+            for (const auto& entry : state->cookies) if (entry.id == id) {
+                auto jar = entry.storage->lock().unwrap();
+                if (!args[usize(2)].is_Null()) {
+                    auto input = rstd_try(text(args[usize(2)]));
+                    auto cookie = lihttpto::SetCookie::parse(input.as_str());
+                    if (cookie.is_err() || !jar->store(*cookie, *url, cookie_time())) return Ok(context->type_error("invalid cookie"_str));
+                }
+                auto encoded = jar->select(*url, cookie_time()).encode();
+                return Ok(Completion::normal(Value::String(JsString::from_utf8(encoded.as_str()))));
+            }
+            return Ok(context->type_error("cookie jar is closed"_str));
+        });
+        add("cookieClose"_str, [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) -> Result<Completion, Diagnostic> {
+            if (args.len() != usize(1)) return Ok(context->type_error("invalid cookie arguments"_str));
+            auto id = rstd_try(number(args[usize()]));
+            for (usize i{}; i < state->cookies.len(); ++i) if (state->cookies[i].id == id) { state->cookies.remove(i); break; }
+            return Ok(Completion::normal(Value{}));
+        });
         add("begin"_str, [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) {
             return begin(state.clone(), context, args);
         });
