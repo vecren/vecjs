@@ -6,6 +6,7 @@ export import :parse.ast;
 export import :core.heap.core;
 import :parse.json;
 import rstd;
+import ligraph;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -58,6 +59,24 @@ class ModuleGraph {
         if (source->dependencies[request].is_none())
             return Err(host_error("module request is not connected"_str));
         return Ok(*source->dependencies[request]);
+    }
+    static auto connected_module(ref<Option<ModuleId>> dependency) -> ModuleId {
+        return **dependency;
+    }
+    using Neighbors = decltype(rstd::mtp::declval<const Vec<Option<ModuleId>> &>().iter().rev().map(
+        &connected_module));
+    auto traversal() const {
+        return ligraph::traversal_view<ModuleId, Diagnostic>(
+            [this](ModuleId id) -> Result<rstd::empty, Diagnostic> {
+                rstd_try(node(id));
+                return Ok(rstd::empty{});
+            },
+            [this](ModuleId id) -> Result<Neighbors, Diagnostic> {
+                const auto *source = rstd_try(node(id));
+                for (usize request{}; request < source->dependencies.len(); ++request)
+                    rstd_try(dependency(id, request));
+                return Ok(source->dependencies.iter().rev().map(&connected_module));
+            });
     }
     static void append_unique(Vec<JsString> &names, const JsString &name) {
         for (const auto &existing : names)
@@ -264,23 +283,18 @@ class ModuleGraph {
         return resolve(id, name, visited);
     }
     auto validate(ModuleId root) const -> Result<rstd::empty, Diagnostic> {
-        Vec<ModuleId> work;
-        Vec<ModuleId> visited;
-        work.push(ModuleId(root));
-        while (!work.is_empty()) {
-            auto id = work.pop().unwrap();
-            bool known = false;
-            for (auto current : visited)
-                known |= current == id;
-            if (known)
-                continue;
-            visited.push(ModuleId(id));
+        Vec<ModuleId> roots;
+        roots.push(ModuleId(root));
+        auto visited = ligraph::DenseVisitMap(nodes_.len());
+        auto work = rstd_try(ligraph::dfs(
+            traversal(), roots.as_slice(),
+            [visited = rstd::move(visited)](ModuleId id) mutable { return visited(id.index); }));
+        while (auto next = work.next()) {
+            auto id = rstd_try(rstd::move(*next));
             const auto *module = rstd_try(node(id));
             if (module->json_document.is_some() || module->host_exports.is_some())
                 continue;
             const auto &source = *module->script;
-            for (usize request{}; request < source.module_requests().len(); ++request)
-                work.push(rstd_try(dependency(id, request)));
             for (const auto &import : source.import_entries()) {
                 if (import.kind == ImportNameKind::Namespace)
                     continue;

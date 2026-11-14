@@ -12,6 +12,7 @@ archive = "vecjs"
 options = ["-Wall", "-Wextra", "-Werror=return-type"]
 
 [dependencies]
+ligraph = { workspace = true }
 liunicode = { workspace = true, pub = true }
 rstd-std = { workspace = true, pub = true }
 rstd-parse = { workspace = true, pub = true }
