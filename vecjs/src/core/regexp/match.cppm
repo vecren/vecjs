@@ -447,6 +447,26 @@ class Matcher {
         return Ok(Some(
             Match{Span{offset(start), offset(result->position)}, rstd::move(result->captures)}));
     }
+    auto last_possible_start(usize start) const -> Option<usize> {
+        const auto &required = program_.minimum_literal_counts();
+        if (required.is_empty())
+            return Some(input_.len());
+        auto remaining = required.clone();
+        for (auto position = input_.len(); position != usize();) {
+            const auto &character = input_[--position];
+            if (character.begin < start)
+                break;
+            if (auto count = remaining.get_mut(character.value); count.is_some()) {
+                if (--**count != usize())
+                    continue;
+            } else
+                continue;
+            (void)remaining.remove(character.value);
+            if (remaining.is_empty())
+                return Some(position);
+        }
+        return None();
+    }
 
   public:
     Matcher(const Program &program, const JsString &input, rstd::uint64_t limit)
@@ -462,10 +482,14 @@ class Matcher {
                     break;
                 }
         }
-        for (usize position{}; position <= input_.len(); ++position) {
+        bool sticky = program_.flags().contains('y');
+        auto last = sticky ? Some(input_.len()) : last_possible_start(start);
+        if (last.is_none())
+            return Ok(None<Match>());
+        for (usize position{}; position <= *last; ++position) {
             if (offset(position) < start)
                 continue;
-            if (program_.flags().contains('y') && offset(position) != start)
+            if (sticky && offset(position) != start)
                 return Ok(None<Match>());
             auto result = rstd_try(attempt(position));
             if (result.is_some())

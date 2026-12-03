@@ -8,6 +8,7 @@ import rstd;
 using rstd::ascii::digit_value;
 using rstd::ascii::is_alpha;
 using rstd::ascii::is_digit;
+using rstd::collections::HashMap;
 using namespace rstd::prelude;
 
 export namespace vecjs::regexp {
@@ -100,6 +101,8 @@ struct Node {
     MatchFlags match_flags{};
 };
 class Program {
+    friend class PatternParser;
+
     JsString source_;
     Flags flags_;
     Vec<Node> nodes_;
@@ -109,6 +112,7 @@ class Program {
     Vec<NamedReference> references_;
     usize root_;
     unsigned capture_count_{};
+    HashMap<u32, usize> minimum_literal_counts_;
 
   public:
     Program(JsString source, Flags flags, Vec<Node> nodes, Vec<CharacterClass> classes,
@@ -127,6 +131,9 @@ class Program {
     auto class_set(usize index) const -> const ClassSetNode & { return class_sets_[index]; }
     auto named_captures() const -> slice<NamedCapture> { return names_.as_slice(); }
     auto named_reference(usize index) const -> const NamedReference & { return references_[index]; }
+    auto minimum_literal_counts() const -> const HashMap<u32, usize> & {
+        return minimum_literal_counts_;
+    }
 };
 } // namespace vecjs::regexp
 
@@ -1089,6 +1096,62 @@ class PatternParser {
         }
         return Ok(rstd::empty{});
     }
+    auto minimum_literal_counts(usize root) const -> HashMap<u32, usize> {
+        // Parser nodes follow their children, which belong to a single parent.
+        Vec<HashMap<u32, usize>> counts;
+        counts.reserve(nodes_.len());
+        for (const auto &node : nodes_) {
+            HashMap<u32, usize> required;
+            switch (node.kind) {
+            case NodeKind::Literal:
+                if (!node.match_flags.ignore_case)
+                    (void)required.insert(node.value, usize(1));
+                break;
+            case NodeKind::Capture:
+                required = rstd::move(counts[node.left]);
+                break;
+            case NodeKind::Repeat: {
+                auto child = rstd::move(counts[node.left]);
+                if (!node.minimum)
+                    break;
+                required = rstd::move(child);
+                for (auto count : required.values_mut())
+                    *count = count->saturating_mul(usize(node.minimum));
+                break;
+            }
+            case NodeKind::Concatenate:
+            case NodeKind::Alternate: {
+                auto larger_index = node.left;
+                auto smaller_index = node.right;
+                if (counts[larger_index].len() < counts[smaller_index].len())
+                    rstd::swap(larger_index, smaller_index);
+                auto larger = rstd::move(counts[larger_index]);
+                auto smaller = rstd::move(counts[smaller_index]);
+                if (node.kind == NodeKind::Concatenate) {
+                    required = rstd::move(larger);
+                    for (auto [character, count] : smaller.iter()) {
+                        auto existing = required.get_mut(*character);
+                        if (existing.is_some())
+                            **existing = (*existing)->saturating_add(*count);
+                        else
+                            (void)required.insert(*character, *count);
+                    }
+                } else {
+                    for (auto [character, count] : smaller.iter()) {
+                        auto other = larger.get(*character);
+                        if (other.is_some())
+                            (void)required.insert(*character, **other < *count ? **other : *count);
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+            counts.push(rstd::move(required));
+        }
+        return rstd::move(counts[root]);
+    }
 
   public:
     PatternParser(Vec<CodePoint> input, Flags flags)
@@ -1103,9 +1166,14 @@ class PatternParser {
         if (!at_end())
             return Err(error(PatternErrorKind::Invalid));
         rstd_try(resolve_names());
-        return Ok(Program{rstd::move(source), rstd::move(flags), rstd::move(nodes_),
-                          rstd::move(classes_), rstd::move(class_sets_), rstd::move(names_),
-                          rstd::move(references_), root, capture_count_});
+        auto required = minimum_literal_counts(root);
+        Program program{rstd::move(source),      rstd::move(flags),
+                        rstd::move(nodes_),      rstd::move(classes_),
+                        rstd::move(class_sets_), rstd::move(names_),
+                        rstd::move(references_), root,
+                        capture_count_};
+        program.minimum_literal_counts_ = rstd::move(required);
+        return Ok(rstd::move(program));
     }
 };
 auto PatternParser::class_set_expression() -> Result<usize, PatternError> {
