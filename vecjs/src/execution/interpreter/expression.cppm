@@ -343,8 +343,8 @@ class ExpressionExecution {
             break;
         case Position::AssignReference: {
             frame.operand = rstd::move(result_);
-            auto op = data.as_Assignment().op;
-            auto &ref = frame.operand.as_Reference().value;
+            const auto &assignment = data.as_Assignment();
+            auto op = assignment.op;
             if (op != Punctuator::Assign) {
                 auto previous = rstd_try(context.get(frame.operand, location));
                 if (previous.abrupt())
@@ -354,10 +354,11 @@ class ExpressionExecution {
                     return finish(context, frame.value);
             }
             Option<JsString> name;
-            if ((op == Punctuator::Assign || logical(op)) && !ref.property_reference())
-                name = Some(JsString(ref.name));
+            const auto &target = script_.expression(assignment.target).data;
+            if ((op == Punctuator::Assign || logical(op)) && target.is_Identifier())
+                name = Some(JsString(target.as_Identifier().name));
             frame.position = Position::AssignRight;
-            push(data.as_Assignment().value, ExpressionMode::Value, rstd::move(name));
+            push(assignment.value, ExpressionMode::Value, rstd::move(name));
             break;
         }
         case Position::AssignRight: {
