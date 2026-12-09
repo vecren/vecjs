@@ -12,6 +12,9 @@ export import :execution.interpreter.driver;
 export import :execution.agent.control;
 import :core.value.number;
 import :execution.operators;
+import :execution.bytecode.code;
+import :execution.bytecode.compiler;
+import :execution.bytecode.vm;
 import :builtins.dispatch;
 import :builtins.json;
 import :builtins.array.typed;
@@ -36,6 +39,16 @@ export namespace vecjs {
 struct RunOptions {
     unsigned max_depth{256};
     rstd::uint64_t max_steps{1000000};
+    bool bytecode{};
+    bool optimize_bytecode{true};
+};
+struct BytecodeStats {
+    rstd::uint64_t compiled{};
+    rstd::uint64_t calls{};
+    rstd::uint64_t instructions{};
+    rstd::uint64_t fallbacks{};
+    rstd::uint64_t script_calls{};
+    rstd::uint64_t resumptions{};
 };
 struct AgentOptions {
     bool can_suspend{true};
@@ -241,6 +254,18 @@ class Runtime {
     unsigned depth_{};
     rstd::uint64_t steps_{};
     unsigned calls_since_collection_{};
+    struct BytecodeEntry {
+        Script script;
+        Option<FunctionId> function;
+        bool optimized;
+        Option<Rc<bytecode::Code>> code;
+
+        auto retain_code() const -> Option<Rc<bytecode::Code>> {
+            return code.is_some() ? Some(Rc<bytecode::Code>(*code)) : None<Rc<bytecode::Code>>();
+        }
+    };
+    Vec<BytecodeEntry> bytecode_cache_;
+    BytecodeStats bytecode_stats_;
 
     void initialize_realm() {
         OperationContext context{*this};
@@ -321,6 +346,45 @@ class Runtime {
         rstd_assert(value.unwrap_err().is_Binding());
         return binding_error(
             {BindingFailureKind::ReferenceError, JsString{}, "this is not initialized"_str});
+    }
+    auto this_value(bool module) -> Completion {
+        auto lexical = context_.lexical().value();
+        if (heap_.function_bindings(lexical).unwrap().is_some())
+            return get_this_binding(lexical);
+        return Completion::normal(module ? Value{} : realm().global().value());
+    }
+    auto current_new_target() -> Value {
+        auto bindings = heap_.function_bindings(context_.lexical().value()).unwrap();
+        return bindings.is_some() ? bindings->new_target : Value{};
+    }
+    auto check_tail_call(const Value &callee) -> Completion {
+        return heap_.is_callable(callee).unwrap() ? Completion::normal()
+                                                  : type_error("value is not callable"_str);
+    }
+    auto is_realm_eval(const Value &callee) -> bool {
+        return strict_equal(callee, realm().eval().value());
+    }
+    auto relation(RelationalOperator op, Value left, Value right, Span span)
+        -> Result<Completion, Diagnostic> {
+        if (!right.is_Object())
+            return Ok(type_error("right operand is not an object"_str));
+        if (op == RelationalOperator::InstanceOf)
+            return instance_of(right, left, span);
+        auto converted = rstd_try(to_property_key(left, span));
+        if (converted.abrupt())
+            return Ok(rstd::move(converted));
+        OperationContext context{*this};
+        return context.has(right, PropertyKey::from_value(*converted.value()), span);
+    }
+    auto make_array_literal() -> Root {
+        return heap_.make_array(0, Some(id(realm().array_prototype()))).unwrap();
+    }
+    void append_array_literal(Value array, rstd::uint64_t index, Value value) {
+        (void)heap_
+            .define_data_property(
+                array.as_Object().id,
+                {number::to_string(static_cast<double>(index)), rstd::move(value)})
+            .unwrap();
     }
     auto type_error(ref<str> message) -> Completion {
         return binding_error({BindingFailureKind::TypeError, JsString{}, message});
@@ -1579,8 +1643,7 @@ class Runtime {
         if (functions.is_err())
             return Ok(binding_error(functions.unwrap_err()));
         realm().environment().instantiate_eval_variables(script.global_scope(), variable);
-        auto result =
-            rstd_try(drive_statements(StatementExecution::script(script, context_.snapshot())));
+        auto result = rstd_try(evaluate_script_body(script));
         return Ok(rstd::move(result).update_empty(Value{}));
     }
     struct HostAdapter {
@@ -1964,6 +2027,19 @@ class Runtime {
                 receiver = *boxed.value();
             }
         }
+        Option<Rc<bytecode::Code>> prepared;
+        if (options_.bytecode && !code.is_class_constructor() && !derived) {
+            prepared = rstd_try(prepare_bytecode(code));
+            if (prepared.is_some() && !(**prepared).needs_function_environment()) {
+                context_.set_lexical(heap_.root(code.environment).unwrap()).unwrap();
+                context_.set_variable(None()).unwrap();
+                auto receiver_root = heap_.root(receiver).unwrap();
+                BytecodeBindings bindings{receiver, new_target};
+                return evaluate_bytecode_body(**prepared, arguments, &bindings, &transfer, false);
+            }
+        }
+        if (options_.bytecode && prepared.is_none())
+            ++bytecode_stats_.fallbacks;
         context_
             .set_lexical(
                 (function.kind == FunctionKind::Arrow || function.kind == FunctionKind::AsyncArrow)
@@ -2006,16 +2082,22 @@ class Runtime {
                                                  *initialized.value(), span));
             return Ok(Completion::normal(async_cap->promise));
         }
-        auto body = StatementExecution::function(code.script, code.function, context_.snapshot());
-        if (asynchronous) {
-            auto record = heap_.make_async_execution(*async_cap).unwrap();
-            rstd_try(drive_async(record.value(), InterpreterExecution(rstd::move(body)), span));
-            return Ok(Completion::normal(async_cap->promise));
-        }
         bool async_generator = function.kind == FunctionKind::AsyncGenerator ||
                                function.kind == FunctionKind::AsyncGeneratorMethod;
-        if (async_generator || function.kind == FunctionKind::Generator ||
-            function.kind == FunctionKind::GeneratorMethod) {
+        bool generator = function.kind == FunctionKind::Generator ||
+                         function.kind == FunctionKind::GeneratorMethod;
+        if (prepared.is_some() && !asynchronous && !generator && !async_generator)
+            return evaluate_bytecode_body(**prepared, {}, nullptr, &transfer, false);
+        auto body = prepared.is_some() ? InterpreterExecution(bytecode::Execution(
+                                             Rc<bytecode::Code>(*prepared), context_.snapshot()))
+                                       : InterpreterExecution(StatementExecution::function(
+                                             code.script, code.function, context_.snapshot()));
+        if (asynchronous) {
+            auto record = heap_.make_async_execution(*async_cap).unwrap();
+            rstd_try(drive_async(record.value(), rstd::move(body), span));
+            return Ok(Completion::normal(async_cap->promise));
+        }
+        if (async_generator || generator) {
             auto prototype = rstd_try(get_reference(
                 Reference::property(callee, Value::String(string("prototype"_str))), span));
             if (prototype.abrupt())
@@ -2024,14 +2106,11 @@ class Runtime {
                              ? prototype.value()->as_Object().id
                              : id(async_generator ? realm().async_generator_prototype()
                                                   : realm().generator_prototype());
-            auto generator =
-                async_generator
-                    ? heap_.make_async_generator(InterpreterExecution(rstd::move(body)), proto)
-                          .unwrap()
-                    : heap_.make_generator(InterpreterExecution(rstd::move(body)), proto).unwrap();
-            return Ok(Completion::normal(generator.value()));
+            auto iterator = async_generator ? heap_.make_async_generator(rstd::move(body), proto)
+                                            : heap_.make_generator(rstd::move(body), proto);
+            return Ok(Completion::normal(iterator.unwrap().value()));
         }
-        auto result = rstd_try(drive_statements(rstd::move(body), &transfer));
+        auto result = rstd_try(drive_interpreter(rstd::move(body), &transfer));
         if (transfer.is_some()) {
             if (derived)
                 derived_environment = Some(rstd::move(function_environment));
@@ -2054,6 +2133,191 @@ class Runtime {
             return Ok(rstd::move(result));
         return Ok(Completion::normal(Value{}));
     }
+    static auto argument_at(slice<Value> arguments, usize index) -> Value {
+        return index < arguments.len() ? arguments[index] : Value{};
+    }
+
+    auto prepare_bytecode(const FunctionCode &code)
+        -> Result<Option<Rc<bytecode::Code>>, Diagnostic> {
+        return prepare_bytecode(code.script, Some(FunctionId(code.function)));
+    }
+    auto prepare_bytecode(const Script &script, Option<FunctionId> function)
+        -> Result<Option<Rc<bytecode::Code>>, Diagnostic> {
+        for (const auto &entry : bytecode_cache_)
+            if (entry.optimized == options_.optimize_bytecode &&
+                entry.script.same_identity(script) &&
+                (function.is_some()
+                     ? entry.function.is_some() && entry.function->index == function->index
+                     : entry.function.is_none()))
+                return Ok(entry.retain_code());
+        auto optimized = options_.optimize_bytecode;
+        auto compiled =
+            rstd_try(function.is_some() ? bytecode::compile(script, *function, optimized)
+                                        : bytecode::compile_script(script, optimized));
+        if (compiled.is_some())
+            ++bytecode_stats_.compiled;
+        if (bytecode_cache_.len() == usize(64))
+            (void)bytecode_cache_.remove(usize());
+        bytecode_cache_.push(
+            BytecodeEntry{script, rstd::move(function), optimized, rstd::move(compiled)});
+        return Ok(bytecode_cache_[bytecode_cache_.len() - usize(1)].retain_code());
+    }
+
+    struct BytecodeBindings {
+        const Value &receiver;
+        const Value &new_target;
+    };
+    struct BytecodeContext {
+        Runtime &runtime;
+        const BytecodeBindings *bindings;
+        Option<CallRequest> *transfer;
+        bool module;
+
+        auto load_this(Span) -> Result<Completion, Diagnostic> {
+            return Ok(bindings ? Completion::normal(bindings->receiver)
+                               : runtime.this_value(module));
+        }
+        auto load_new_target(Span) -> Result<Completion, Diagnostic> {
+            return Ok(Completion::normal(bindings ? Value(bindings->new_target)
+                                                  : runtime.current_new_target()));
+        }
+        auto resolve_name(const JsString &name, Span span) -> Result<ReferenceResult, Diagnostic> {
+            OperationContext operations{runtime};
+            return runtime.realm().environment().resolve(operations,
+                                                         runtime.context_.lexical().value(), name,
+                                                         runtime.context_.strict(), span);
+        }
+        auto load_reference(Reference &reference, Span span) -> Result<Completion, Diagnostic> {
+            return runtime.get_reference(reference, span);
+        }
+        auto property_reference(Value base, Value key) -> Reference {
+            return Reference::property(rstd::move(base), rstd::move(key),
+                                       runtime.context_.strict());
+        }
+        auto store_reference(Reference &reference, Value value, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.put_reference(reference, rstd::move(value), span);
+        }
+        auto read(Reference reference, Span span, Value *receiver)
+            -> Result<Completion, Diagnostic> {
+            auto result = rstd_try(runtime.get_reference(reference, span));
+            if (receiver && !result.abrupt())
+                *receiver = runtime.call_receiver(reference);
+            return Ok(rstd::move(result));
+        }
+        auto load_name(const JsString &name, Span span, Value *receiver)
+            -> Result<Completion, Diagnostic> {
+            auto resolved = rstd_try(resolve_name(name, span));
+            if (resolved.is_Abrupt())
+                return Ok(rstd::move(resolved.as_Abrupt().completion));
+            return read(rstd::move(resolved.as_Reference().value), span, receiver);
+        }
+        auto load_property(Value base, Value key, Span span, Value *receiver)
+            -> Result<Completion, Diagnostic> {
+            return read(property_reference(rstd::move(base), rstd::move(key)), span, receiver);
+        }
+        auto call(Value callee, Value receiver, slice<Value> arguments, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.invoke(rstd::move(callee), rstd::move(receiver), arguments, span);
+        }
+        auto construct(Value callee, slice<Value> arguments, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.invoke_constructor(callee, callee, arguments, span);
+        }
+        auto call_eval(Value callee, Value receiver, slice<Value> arguments, Span span)
+            -> Result<Completion, Diagnostic> {
+            if (runtime.is_realm_eval(callee))
+                return runtime.perform_eval(argument_at(arguments, {}), true, span);
+            return call(rstd::move(callee), rstd::move(receiver), arguments, span);
+        }
+        auto make_array(slice<Value> elements, Span) -> Result<Completion, Diagnostic> {
+            auto array = runtime.make_array_literal();
+            for (usize i{}; i < elements.len(); ++i)
+                runtime.append_array_literal(array.value(), i.to_primitive(), elements[i]);
+            return Ok(Completion::normal(array.value()));
+        }
+        auto tail_call(Value callee, Value receiver, slice<Value> arguments, Span span)
+            -> Result<Completion, Diagnostic> {
+            if (!transfer)
+                return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                      "tail call requires a function body"_str});
+            auto checked = runtime.check_tail_call(callee);
+            if (checked.abrupt())
+                return Ok(rstd::move(checked));
+            auto copy = Vec<Value>::with_capacity(arguments.len());
+            for (const auto &value : arguments)
+                copy.push(Value(value));
+            *transfer = Some(CallRequest{rstd::move(callee), rstd::move(receiver), rstd::move(copy),
+                                         span, Some(runtime.realm_id())});
+            return Ok(Completion::normal());
+        }
+        auto tick(Span span) -> Result<rstd::empty, Diagnostic> {
+            rstd_try(runtime.tick(span));
+            ++runtime.bytecode_stats_.instructions;
+            return Ok(rstd::empty{});
+        }
+        auto uninitialized_local(const JsString &name) -> Completion {
+            return runtime.binding_error(binding_failure(BindingError::Uninitialized, name));
+        }
+        auto immutable_local(const JsString &name) -> Completion {
+            return runtime.binding_error(binding_failure(BindingError::Immutable, name));
+        }
+        auto unary(UnaryOperator op, Value value, Span span) -> Result<Completion, Diagnostic> {
+            return runtime.unary(op, rstd::move(value), span);
+        }
+        auto binary(Punctuator op, Value left, Value right, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.binary(op, rstd::move(left), rstd::move(right), span);
+        }
+        auto relation(RelationalOperator op, Value left, Value right, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.relation(op, rstd::move(left), rstd::move(right), span);
+        }
+        auto compound(Punctuator op, Value left, Value right, Span span)
+            -> Result<Completion, Diagnostic> {
+            return binary(assignment_operation(op), rstd::move(left), rstd::move(right), span);
+        }
+        auto to_numeric(Value value, Span span) -> Result<Completion, Diagnostic> {
+            return runtime.to_numeric(rstd::move(value), span);
+        }
+        auto update_numeric(const Value &value, bool increment) -> Value {
+            return operators::update_numeric(value, increment);
+        }
+    };
+
+    auto run_bytecode(const bytecode::Code &code, slice<Value> arguments,
+                      const BytecodeBindings *bindings, Option<CallRequest> *transfer,
+                      bool module = false) -> Result<Completion, Diagnostic> {
+        bytecode::Frame frame(code);
+        auto slots = code.slots();
+        for (usize i; i < slots.len() && slots[i].kind == bytecode::SlotKind::Parameter; ++i)
+            frame.set_parameter(i, argument_at(arguments, i));
+        auto roots = heap_.retain_active(frame);
+        BytecodeContext context{*this, bindings, transfer, module};
+        ++bytecode_stats_.calls;
+        return frame.run(context);
+    }
+
+    auto evaluate_bytecode_body(const bytecode::Code &code, slice<Value> arguments,
+                                const BytecodeBindings *bindings, Option<CallRequest> *transfer,
+                                bool module) -> Result<Completion, Diagnostic> {
+        auto result = rstd_try(run_bytecode(code, arguments, bindings, transfer, module));
+        if (result.kind() == CompletionKind::Return)
+            return Ok(Completion::normal(*result.value()));
+        return Ok(rstd::move(result));
+    }
+    auto evaluate_script_body(const Script &script) -> Result<Completion, Diagnostic> {
+        if (options_.bytecode) {
+            auto prepared = rstd_try(prepare_bytecode(script, None()));
+            if (prepared.is_some()) {
+                ++bytecode_stats_.script_calls;
+                return evaluate_bytecode_body(**prepared, {}, nullptr, nullptr, script.is_module());
+            }
+            ++bytecode_stats_.fallbacks;
+        }
+        return drive_statements(StatementExecution::script(script, context_.snapshot()));
+    }
+
     auto initialize_function_bindings(const FunctionCode &code, Value callee,
                                       slice<Value> arguments, Span span)
         -> Result<Completion, Diagnostic> {
@@ -2100,7 +2364,7 @@ class Runtime {
         }
         for (usize i{}; i < function.parameters.len(); ++i) {
             const auto &parameter = function.parameters[i];
-            Value value = i < arguments.len() ? arguments[i] : Value{};
+            Value value = argument_at(arguments, i);
             if (parameter.rest) {
                 auto array = heap_.make_array(0, Some(id(realm().array_prototype()))).unwrap();
                 for (auto j = i; j < arguments.len(); ++j) {
@@ -2327,15 +2591,9 @@ class Runtime {
                                              .value()));
         }
         case ExpressionData::Tag::This:
-        case ExpressionData::Tag::NewTarget: {
-            auto bindings = heap_.function_bindings(context_.lexical().value()).unwrap();
-            if (data.is_This() && bindings.is_some())
-                return Ok(get_this_binding(context_.lexical().value()));
-            return Ok(Completion::normal(
-                data.is_This()       ? script.is_module() ? Value{} : realm().global().value()
-                : bindings.is_some() ? bindings->new_target
-                                     : Value{}));
-        }
+            return Ok(this_value(script.is_module()));
+        case ExpressionData::Tag::NewTarget:
+            return Ok(Completion::normal(current_new_target()));
         default:
             rstd::panic("compound expression requires an execution frame");
         }
@@ -2407,6 +2665,28 @@ class Runtime {
         Runtime &runtime;
         template <class State> auto retain(const State &state) -> ScopedRoots {
             return runtime.heap_.retain_scoped(state);
+        }
+        auto advance_bytecode(bytecode::Execution &state) -> Result<Completion, Diagnostic> {
+            auto activation = activate(state.context(), 0, state.span());
+            if (activation.is_err()) {
+                auto error = activation.unwrap_err();
+                error.set_source(state.source());
+                return Err(rstd::move(error));
+            }
+            auto active = activation.unwrap();
+            auto roots = runtime.heap_.retain_active(state);
+            if (state.started()) {
+                ++runtime.bytecode_stats_.resumptions;
+            } else {
+                ++runtime.bytecode_stats_.calls;
+                if (state.script_body())
+                    ++runtime.bytecode_stats_.script_calls;
+            }
+            BytecodeContext context{runtime, nullptr, nullptr, state.script_body()};
+            auto result = rstd_try(state.run(context));
+            if (state.script_body() && result.kind() == CompletionKind::Return)
+                return Ok(Completion::normal());
+            return Ok(rstd::move(result));
         }
         auto activate(const ExecutionContext &context, unsigned depth, Span span)
             -> Result<ExecutionActivation, Diagnostic> {
@@ -2760,21 +3040,16 @@ class Runtime {
         }
         auto relation(RelationalOperator op, Value left, Value right, Span span)
             -> Result<Completion, Diagnostic> {
-            if (!right.is_Object())
-                return Ok(runtime.type_error("right operand is not an object"_str));
-            if (op == RelationalOperator::InstanceOf)
-                return runtime.instance_of(right, left, span);
-            auto converted = rstd_try(runtime.to_property_key(left, span));
-            if (converted.abrupt())
-                return Ok(rstd::move(converted));
-            OperationContext context{runtime};
-            return context.has(right, PropertyKey::from_value(*converted.value()), span);
+            return runtime.relation(op, rstd::move(left), rstd::move(right), span);
         }
         auto to_number(Value value, Span span) -> Result<Completion, Diagnostic> {
             return runtime.to_number(rstd::move(value), span);
         }
         auto to_numeric(Value value, Span span) -> Result<Completion, Diagnostic> {
             return runtime.to_numeric(rstd::move(value), span);
+        }
+        auto update_numeric(const Value &value, bool increment) -> Value {
+            return operators::update_numeric(value, increment);
         }
         auto to_key(Value value, Span span) -> Result<Completion, Diagnostic> {
             return runtime.to_property_key(rstd::move(value), span);
@@ -2796,7 +3071,7 @@ class Runtime {
         }
         auto direct_eval(const Reference &reference, Value callee) -> bool {
             return !reference.property_reference() && reference.name == string("eval"_str) &&
-                   strict_equal(callee, runtime.realm().eval().value());
+                   runtime.is_realm_eval(callee);
         }
         auto invoke(Value callee, Value receiver, slice<Value> arguments, bool direct,
                     bool constructing, Span span) -> Result<Completion, Diagnostic> {
@@ -2808,9 +3083,7 @@ class Runtime {
             return runtime.invoke(callee, receiver, arguments, span);
         }
         auto prepare_tail_call(Value callee, Span) -> Result<Completion, Diagnostic> {
-            return Ok(runtime.heap_.is_callable(callee).unwrap()
-                          ? Completion::normal()
-                          : runtime.type_error("value is not callable"_str));
+            return Ok(runtime.check_tail_call(callee));
         }
         auto prepare_super_call() -> SuperCallState {
             auto environment = runtime.heap_.function_environment(lexical()).unwrap().unwrap();
@@ -2838,11 +3111,7 @@ class Runtime {
         auto template_object(const Script &script, ExpressionId site) -> Result<Value, Diagnostic> {
             return Ok(rstd_try(runtime.template_object(script, site)).value());
         }
-        auto make_array() -> Value {
-            return runtime.heap_.make_array(0, Some(id(runtime.realm().array_prototype())))
-                .unwrap()
-                .value();
-        }
+        auto make_array() -> Value { return runtime.make_array_literal().value(); }
         auto make_object() -> Value {
             return runtime.heap_.make_object(Some(id(runtime.realm().object_prototype())))
                 .unwrap()
@@ -2850,11 +3119,7 @@ class Runtime {
         }
         auto array_append(Value array, rstd::uint64_t index, Value value, Span)
             -> Result<Completion, Diagnostic> {
-            (void)runtime.heap_
-                .define_data_property(
-                    array.as_Object().id,
-                    {number::to_string(static_cast<double>(index)), rstd::move(value)})
-                .unwrap();
+            runtime.append_array_literal(rstd::move(array), index, rstd::move(value));
             return Ok(Completion::normal());
         }
         auto array_hole(Value array, rstd::uint64_t length, Span)
@@ -3202,9 +3467,8 @@ class Runtime {
             heap_, id(realm().object_prototype()),
             result.kind() == CompletionKind::Return ? *result.value() : Value{}, true));
     }
-    auto drive_statements(StatementExecution initial, Option<CallRequest> *transfer = nullptr)
+    auto drive_interpreter(InterpreterExecution state, Option<CallRequest> *transfer = nullptr)
         -> Result<Completion, Diagnostic> {
-        InterpreterExecution state(rstd::move(initial));
         ExecutionAdapter context{*this};
         while (!rstd_try(state.step(context))) {
         }
@@ -3214,6 +3478,9 @@ class Runtime {
             return Ok(Completion::normal());
         }
         return Ok(rstd::move(state).take_completion());
+    }
+    auto drive_statements(StatementExecution state) -> Result<Completion, Diagnostic> {
+        return drive_interpreter(InterpreterExecution(rstd::move(state)));
     }
 
     auto drive_bindings(BindingRequest request) -> Result<Completion, Diagnostic> {
@@ -3233,6 +3500,24 @@ class Runtime {
     }
 
   public:
+    auto bytecode_stats() const -> BytecodeStats { return bytecode_stats_; }
+    auto bytecode_disassembly() const -> String {
+        String output;
+        for (const auto &entry : bytecode_cache_) {
+            if (entry.code.is_none())
+                continue;
+            auto name = String::make("<script>"_str);
+            if (entry.function.is_some()) {
+                const auto &function = entry.script.function(*entry.function);
+                name = function.name.is_some() ? function.name->to_utf8_lossy()
+                                               : String::make("<anonymous>"_str);
+            }
+            output.push_str(rstd::format("{} {}\n", entry.script.source().name(), name).as_str());
+            output.push_str(bytecode::disassemble(**entry.code).as_str());
+        }
+        return output;
+    }
+
     explicit Runtime(SymbolRegistry symbols = {}, AgentOptions agent = {})
         : symbols_(rstd::move(symbols)), agent_(rstd::move(agent)), realms_(initial_realms(heap_)),
           context_(
@@ -3993,8 +4278,7 @@ class Runtime {
             depth_ = 0;
             steps_ = 0;
         }
-        auto executed =
-            drive_statements(StatementExecution::script(module.script(), context_.snapshot()));
+        auto executed = evaluate_script_body(module.script());
         if (executed.is_err()) {
             module.failure_ = Some(executed.unwrap_err());
             return Err(Diagnostic(*module.failure_));
@@ -4031,6 +4315,12 @@ class Runtime {
         ContextGuard restore(*this);
         activate_module(module.environment_.value(), module.realm_id());
         context_.set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
+        Option<Rc<bytecode::Code>> prepared;
+        if (options_.bytecode) {
+            prepared = rstd_try(prepare_bytecode(module.script(), None()));
+            if (prepared.is_none())
+                ++bytecode_stats_.fallbacks;
+        }
         OperationContext operations{*this};
         auto created = rstd_try(
             builtins::promise::capability(operations, realm().promise_constructor().value(), {}));
@@ -4047,8 +4337,12 @@ class Runtime {
                                      NativeClosure::ModuleExecution(job, true));
         (void)builtins::promise::perform_then(operations, capability.promise, fulfilled.value(),
                                               rejected.value());
-        auto body = StatementExecution::script(module.script(), context_.snapshot());
-        auto result = drive_async(execution_value, InterpreterExecution(rstd::move(body)), {});
+        auto body = prepared.is_some()
+                        ? InterpreterExecution(bytecode::Execution(Rc<bytecode::Code>(*prepared),
+                                                                   context_.snapshot(), true))
+                        : InterpreterExecution(
+                              StatementExecution::script(module.script(), context_.snapshot()));
+        auto result = drive_async(execution_value, rstd::move(body), {});
         if (result.is_err()) {
             module_jobs_[job] = None<ModuleJob>();
             return Err(result.unwrap_err());
@@ -4429,8 +4723,7 @@ class Runtime {
             instantiate_functions(script, script.global_scope(), context_.lexical().value(), true)
                 .unwrap();
             realm().environment().instantiate_variables(script.global_scope());
-            result =
-                rstd_try(drive_statements(StatementExecution::script(script, context_.snapshot())));
+            result = rstd_try(evaluate_script_body(script));
         }
         result = rstd::move(result).update_empty(Value{});
         auto root = heap_.root(*result.value()).unwrap();

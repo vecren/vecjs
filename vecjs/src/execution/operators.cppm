@@ -10,6 +10,15 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace vecjs::operators {
+inline auto update_numeric(const Value &value, bool increment) -> Value {
+    if (value.is_BigInt()) {
+        const auto &integer = value.as_BigInt().value;
+        auto one = JsBigInt::from_u64(1);
+        return Value::BigInt(increment ? integer.add(one) : integer.subtract(one));
+    }
+    return Value::Number(value.as_Number().value + (increment ? 1 : -1));
+}
+
 inline auto compare_bigint_number(const JsBigInt &bigint, double number) -> Option<int> {
     auto value = rstd::f64(number);
     if (value.is_nan())
@@ -67,6 +76,60 @@ auto equal(Context &context, Value left, Value right, Span span) -> Result<Compl
         return normal(coercion::primitive_number(left) == coercion::primitive_number(right));
     }
 }
+inline auto number_binary(Punctuator op, double a, double b) -> Value {
+    switch (op) {
+    case Punctuator::Plus:
+        return Value::Number(a + b);
+    case Punctuator::Minus:
+        return Value::Number(a - b);
+    case Punctuator::Star:
+        return Value::Number(a * b);
+    case Punctuator::Slash:
+        return Value::Number(a / b);
+    case Punctuator::Percent:
+        return Value::Number(number::remainder(a, b));
+    case Punctuator::Power:
+        return Value::Number(number::exponentiate(a, b));
+    case Punctuator::Less:
+        return Value::Boolean(a < b);
+    case Punctuator::Greater:
+        return Value::Boolean(a > b);
+    case Punctuator::LessEqual:
+        return Value::Boolean(a <= b);
+    case Punctuator::GreaterEqual:
+        return Value::Boolean(a >= b);
+    default:
+        break;
+    }
+    auto x = number::to_uint32(a), y = number::to_uint32(b);
+    auto shift = y & 31;
+    rstd::uint32_t bits;
+    switch (op) {
+    case Punctuator::BitAnd:
+        bits = x & y;
+        break;
+    case Punctuator::BitOr:
+        bits = x | y;
+        break;
+    case Punctuator::BitXor:
+        bits = x ^ y;
+        break;
+    case Punctuator::LeftShift:
+        bits = x << shift;
+        break;
+    case Punctuator::RightShift:
+        bits = x >> shift;
+        if (shift != 0 && (x & 0x80000000u))
+            bits |= ~rstd::uint32_t(0) << (32 - shift);
+        break;
+    case Punctuator::UnsignedRightShift:
+        return Value::Number(x >> shift);
+    default:
+        rstd::panic("invalid binary expression");
+    }
+    return Value::Number(number::to_int32(static_cast<double>(bits)));
+}
+
 template <class Context>
 auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
     -> Result<Completion, Diagnostic> {
@@ -81,6 +144,8 @@ auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
             return Ok(rstd::move(result));
         return normal(Value::Boolean(!result.value()->as_Boolean().value));
     }
+    if (left.is_Number() && right.is_Number())
+        return normal(number_binary(op, left.as_Number().value, right.as_Number().value));
     bool relational = op == Punctuator::Less || op == Punctuator::Greater ||
                       op == Punctuator::LessEqual || op == Punctuator::GreaterEqual;
     {
@@ -197,57 +262,7 @@ auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
     auto second = rstd_try(coercion::to_number(context, right, span));
     if (second.abrupt())
         return Ok(rstd::move(second));
-    double a = first.value()->as_Number().value, b = second.value()->as_Number().value;
-    switch (op) {
-    case Punctuator::Plus:
-        return normal(Value::Number(a + b));
-    case Punctuator::Minus:
-        return normal(Value::Number(a - b));
-    case Punctuator::Star:
-        return normal(Value::Number(a * b));
-    case Punctuator::Slash:
-        return normal(Value::Number(a / b));
-    case Punctuator::Percent:
-        return normal(Value::Number(number::remainder(a, b)));
-    case Punctuator::Power:
-        return normal(Value::Number(number::exponentiate(a, b)));
-    case Punctuator::Less:
-        return normal(Value::Boolean(a < b));
-    case Punctuator::Greater:
-        return normal(Value::Boolean(a > b));
-    case Punctuator::LessEqual:
-        return normal(Value::Boolean(a <= b));
-    case Punctuator::GreaterEqual:
-        return normal(Value::Boolean(a >= b));
-    default:
-        break;
-    }
-    auto x = number::to_uint32(a), y = number::to_uint32(b);
-    auto shift = y & 31;
-    rstd::uint32_t bits;
-    switch (op) {
-    case Punctuator::BitAnd:
-        bits = x & y;
-        break;
-    case Punctuator::BitOr:
-        bits = x | y;
-        break;
-    case Punctuator::BitXor:
-        bits = x ^ y;
-        break;
-    case Punctuator::LeftShift:
-        bits = x << shift;
-        break;
-    case Punctuator::RightShift:
-        bits = x >> shift;
-        if (shift != 0 && (x & 0x80000000u))
-            bits |= ~rstd::uint32_t(0) << (32 - shift);
-        break;
-    case Punctuator::UnsignedRightShift:
-        return normal(Value::Number(x >> shift));
-    default:
-        rstd::panic("invalid binary expression");
-    }
-    return normal(Value::Number(number::to_int32(static_cast<double>(bits))));
+    return normal(
+        number_binary(op, first.value()->as_Number().value, second.value()->as_Number().value));
 }
 } // namespace vecjs::operators

@@ -1,0 +1,726 @@
+module;
+#include <rstd/macro.hpp>
+
+export module vecjs:execution.bytecode.code;
+export import :parse.ast;
+export import :core.value.core;
+import rstd;
+
+using rstd::rc::make_rc;
+using rstd::rc::Rc;
+using namespace rstd::prelude;
+using namespace rstd::literals;
+
+export namespace vecjs::bytecode {
+
+enum class Op {
+    Constant,
+    LoadName,
+    LoadProperty,
+    LoadNameForCall,
+    LoadPropertyForCall,
+    LoadThis,
+    LoadNewTarget,
+    ResolveName,
+    ResolveProperty,
+    LoadReference,
+    StoreReference,
+    UpdateReference,
+    MakeArray,
+    Call,
+    CallEval,
+    Construct,
+    TailCall,
+    LoadSlot,
+    StoreSlot,
+    InitSlot,
+    ResetSlot,
+    UpdateSlot,
+    Drop,
+    Dup,
+    Unary,
+    Binary,
+    Relation,
+    Compound,
+    Jump,
+    JumpIfFalse,
+    JumpIfNullish,
+    Await,
+    Yield,
+    Return,
+    Throw,
+};
+
+struct Instruction {
+    Op op;
+    usize operand{};
+    Span span{};
+    unsigned flags{};
+};
+
+struct ExceptionHandler {
+    usize begin;
+    usize end;
+    usize target;
+};
+
+enum class SuspensionMode { None, Await, Yield, AsyncGenerator };
+
+enum class SlotKind { Parameter, Var, Let, Const };
+
+struct Slot {
+    JsString name;
+    SlotKind kind;
+};
+
+} // namespace vecjs::bytecode
+
+namespace vecjs::bytecode {
+
+enum class Operand {
+    None,
+    Constant,
+    NameConstant,
+    ArgumentCount,
+    ArrayLength,
+    Slot,
+    LexicalSlot,
+    UpdateSlot,
+    UpdateReference,
+    Unary,
+    Binary,
+    Relation,
+    Compound,
+    Target,
+};
+
+struct InstructionInfo {
+    enum class Flow { Next, Jump, Branch, Exit };
+
+    ref<str> name;
+    Operand operand;
+    usize pop;
+    usize push;
+    Flow flow{Flow::Next};
+    usize reference_pop{};
+    usize reference_push{};
+};
+
+constexpr InstructionInfo instruction_info[] = {
+    {"Constant"_str, Operand::Constant, usize(0), usize(1)},
+    {"LoadName"_str, Operand::NameConstant, usize(0), usize(1)},
+    {"LoadProperty"_str, Operand::None, usize(2), usize(1)},
+    {"LoadNameForCall"_str, Operand::NameConstant, usize(0), usize(2)},
+    {"LoadPropertyForCall"_str, Operand::None, usize(2), usize(2)},
+    {"LoadThis"_str, Operand::None, usize(0), usize(1)},
+    {"LoadNewTarget"_str, Operand::None, usize(0), usize(1)},
+    {"ResolveName"_str, Operand::NameConstant, usize(0), usize(0), InstructionInfo::Flow::Next,
+     usize(0), usize(1)},
+    {"ResolveProperty"_str, Operand::None, usize(2), usize(0), InstructionInfo::Flow::Next,
+     usize(0), usize(1)},
+    {"LoadReference"_str, Operand::None, usize(0), usize(1), InstructionInfo::Flow::Next, usize(1),
+     usize(1)},
+    {"StoreReference"_str, Operand::None, usize(1), usize(1), InstructionInfo::Flow::Next,
+     usize(1)},
+    {"UpdateReference"_str, Operand::UpdateReference, usize(0), usize(1),
+     InstructionInfo::Flow::Next, usize(1)},
+    {"MakeArray"_str, Operand::ArrayLength, usize(0), usize(1)},
+    {"Call"_str, Operand::ArgumentCount, usize(2), usize(1)},
+    {"CallEval"_str, Operand::ArgumentCount, usize(2), usize(1)},
+    {"Construct"_str, Operand::ArgumentCount, usize(1), usize(1)},
+    {"TailCall"_str, Operand::ArgumentCount, usize(2), usize(0), InstructionInfo::Flow::Exit},
+    {"LoadSlot"_str, Operand::Slot, usize(0), usize(1)},
+    {"StoreSlot"_str, Operand::Slot, usize(1), usize(1)},
+    {"InitSlot"_str, Operand::LexicalSlot, usize(1), usize(0)},
+    {"ResetSlot"_str, Operand::LexicalSlot, usize(0), usize(0)},
+    {"UpdateSlot"_str, Operand::UpdateSlot, usize(0), usize(1)},
+    {"Drop"_str, Operand::None, usize(1), usize(0)},
+    {"Dup"_str, Operand::None, usize(1), usize(2)},
+    {"Unary"_str, Operand::Unary, usize(1), usize(1)},
+    {"Binary"_str, Operand::Binary, usize(2), usize(1)},
+    {"Relation"_str, Operand::Relation, usize(2), usize(1)},
+    {"Compound"_str, Operand::Compound, usize(2), usize(1)},
+    {"Jump"_str, Operand::Target, usize(0), usize(0), InstructionInfo::Flow::Jump},
+    {"JumpIfFalse"_str, Operand::Target, usize(1), usize(0), InstructionInfo::Flow::Branch},
+    {"JumpIfNullish"_str, Operand::Target, usize(1), usize(0), InstructionInfo::Flow::Branch},
+    {"Await"_str, Operand::None, usize(1), usize(1)},
+    {"Yield"_str, Operand::None, usize(1), usize(1)},
+    {"Return"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Exit},
+    {"Throw"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Exit},
+};
+static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
+              static_cast<unsigned>(Op::Throw) + 1);
+
+auto has_lexical_slot(SlotKind kind) -> bool {
+    return kind == SlotKind::Let || kind == SlotKind::Const;
+}
+
+auto binary_operator_name(Punctuator op) -> Option<ref<str>> {
+    switch (op) {
+    case Punctuator::Plus:
+        return Some("+"_str);
+    case Punctuator::Minus:
+        return Some("-"_str);
+    case Punctuator::Star:
+        return Some("*"_str);
+    case Punctuator::Slash:
+        return Some("/"_str);
+    case Punctuator::Percent:
+        return Some("%"_str);
+    case Punctuator::Power:
+        return Some("**"_str);
+    case Punctuator::LeftShift:
+        return Some("<<"_str);
+    case Punctuator::RightShift:
+        return Some(">>"_str);
+    case Punctuator::UnsignedRightShift:
+        return Some(">>>"_str);
+    case Punctuator::BitAnd:
+        return Some("&"_str);
+    case Punctuator::BitOr:
+        return Some("|"_str);
+    case Punctuator::BitXor:
+        return Some("^"_str);
+    case Punctuator::Less:
+        return Some("<"_str);
+    case Punctuator::LessEqual:
+        return Some("<="_str);
+    case Punctuator::Greater:
+        return Some(">"_str);
+    case Punctuator::GreaterEqual:
+        return Some(">="_str);
+    case Punctuator::Equal:
+        return Some("=="_str);
+    case Punctuator::NotEqual:
+        return Some("!="_str);
+    case Punctuator::StrictEqual:
+        return Some("==="_str);
+    case Punctuator::StrictNotEqual:
+        return Some("!=="_str);
+    default:
+        return None();
+    }
+}
+
+auto compound_operator_name(Punctuator op) -> Option<ref<str>> {
+    switch (op) {
+    case Punctuator::PlusAssign:
+        return Some("+="_str);
+    case Punctuator::MinusAssign:
+        return Some("-="_str);
+    case Punctuator::StarAssign:
+        return Some("*="_str);
+    case Punctuator::SlashAssign:
+        return Some("/="_str);
+    case Punctuator::PercentAssign:
+        return Some("%="_str);
+    case Punctuator::PowerAssign:
+        return Some("**="_str);
+    case Punctuator::LeftShiftAssign:
+        return Some("<<="_str);
+    case Punctuator::RightShiftAssign:
+        return Some(">>="_str);
+    case Punctuator::UnsignedRightShiftAssign:
+        return Some(">>>="_str);
+    case Punctuator::BitAndAssign:
+        return Some("&="_str);
+    case Punctuator::BitOrAssign:
+        return Some("|="_str);
+    case Punctuator::BitXorAssign:
+        return Some("^="_str);
+    default:
+        return None();
+    }
+}
+
+auto unary_operator_name(UnaryOperator op) -> Option<ref<str>> {
+    switch (op) {
+    case UnaryOperator::Plus:
+        return Some("+"_str);
+    case UnaryOperator::Minus:
+        return Some("-"_str);
+    case UnaryOperator::Not:
+        return Some("!"_str);
+    case UnaryOperator::BitNot:
+        return Some("~"_str);
+    case UnaryOperator::Void:
+        return Some("void"_str);
+    case UnaryOperator::TypeOf:
+        return Some("typeof"_str);
+    case UnaryOperator::Delete:
+        return None();
+    }
+    return None();
+}
+
+auto operator_name(Operand kind, usize operand) -> Option<ref<str>> {
+    if (kind == Operand::Unary) {
+        if (operand > usize(static_cast<unsigned>(UnaryOperator::Delete)))
+            return None();
+        return unary_operator_name(static_cast<UnaryOperator>(operand.to_primitive()));
+    }
+    if (kind == Operand::Relation) {
+        if (operand == usize(static_cast<unsigned>(RelationalOperator::In)))
+            return Some("in"_str);
+        if (operand == usize(static_cast<unsigned>(RelationalOperator::InstanceOf)))
+            return Some("instanceof"_str);
+        return None();
+    }
+    if (operand > usize(static_cast<unsigned>(Punctuator::OptionalChain)))
+        return None();
+    auto op = static_cast<Punctuator>(operand.to_primitive());
+    return kind == Operand::Binary ? binary_operator_name(op) : compound_operator_name(op);
+}
+
+auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> constants,
+                      usize instructions) -> bool {
+    auto info = instruction_info[static_cast<unsigned>(instruction.op)];
+    auto operand = instruction.operand;
+    if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
+        instruction.flags != 0)
+        return false;
+    switch (info.operand) {
+    case Operand::None:
+        return operand == usize();
+    case Operand::Constant:
+        return operand < constants.len();
+    case Operand::NameConstant:
+        return operand < constants.len() && constants[operand].is_String();
+    case Operand::ArgumentCount:
+        return operand <= usize::MAX - info.pop;
+    case Operand::ArrayLength:
+        return operand <= usize(u32::MAX.to_primitive());
+    case Operand::Slot:
+        return operand < slots.len();
+    case Operand::LexicalSlot:
+        return operand < slots.len() && has_lexical_slot(slots[operand].kind);
+    case Operand::UpdateSlot:
+        return operand < slots.len() && instruction.flags <= 3;
+    case Operand::UpdateReference:
+        return operand == usize() && instruction.flags <= 3;
+    case Operand::Unary:
+    case Operand::Binary:
+    case Operand::Relation:
+    case Operand::Compound:
+        return operator_name(info.operand, operand).is_some();
+    case Operand::Target:
+        return operand < instructions;
+    }
+    return false;
+}
+
+auto invalid(const Source &source, Span span, ref<str> message) -> Diagnostic {
+    Diagnostic error{DiagnosticKind::HostError, span, message};
+    error.set_source(source);
+    return error;
+}
+
+auto has_jump_target(InstructionInfo::Flow flow) -> bool {
+    return flow == InstructionInfo::Flow::Jump || flow == InstructionInfo::Flow::Branch;
+}
+
+struct StackDepth {
+    usize values{};
+    usize references{};
+
+    auto operator==(const StackDepth &) const -> bool = default;
+};
+
+auto protects(const ExceptionHandler &handler, usize pc) -> bool {
+    return handler.begin <= pc && pc < handler.end;
+}
+
+struct HandlerTable {
+    Vec<ExceptionHandler> entries;
+    Vec<Option<usize>> by_pc;
+
+    auto covering(usize pc) const -> Option<usize> {
+        if (pc >= by_pc.len())
+            return None();
+        return by_pc[pc];
+    }
+};
+
+auto build_handlers(const Source &source, usize length, Vec<ExceptionHandler> entries)
+    -> Result<HandlerTable, Diagnostic> {
+    if (entries.is_empty())
+        return Ok(HandlerTable{});
+    for (const auto &handler : entries) {
+        if (handler.begin >= handler.end || handler.end > length || handler.target == usize() ||
+            handler.target >= length || protects(handler, handler.target))
+            return Err(invalid(source, {}, "invalid bytecode exception handler"_str));
+    }
+
+    rstd::slice_::sort_unstable_by(entries.deref_mut(),
+                                   [](const ExceptionHandler &left, const ExceptionHandler &right) {
+                                       if (left.begin != right.begin)
+                                           return left.begin < right.begin;
+                                       return right.end < left.end;
+                                   });
+    HandlerTable table{rstd::move(entries), {}};
+    table.by_pc.resize(length, None<usize>());
+    Vec<usize> active;
+    usize next{};
+    for (usize pc{}; pc < length; ++pc) {
+        while (!active.is_empty() && table.entries[active[active.len() - usize(1)]].end == pc)
+            active.pop();
+        while (next < table.entries.len() && table.entries[next].begin == pc) {
+            if (!active.is_empty()) {
+                const auto &outer = table.entries[active[active.len() - usize(1)]];
+                const auto &inner = table.entries[next];
+                if (inner.end > outer.end || (inner.end == outer.end && inner.begin == outer.begin))
+                    return Err(invalid(source, {}, "overlapping bytecode exception handlers"_str));
+            }
+            active.push(usize(next));
+            ++next;
+        }
+        if (!active.is_empty())
+            table.by_pc[pc] = Some(usize(active[active.len() - usize(1)]));
+    }
+
+    for (const auto &handler : table.entries) {
+        auto covering = table.covering(handler.target);
+        if (covering.is_some()) {
+            const auto &outer = table.entries[*covering];
+            if (outer.begin > handler.begin || outer.end < handler.end)
+                return Err(
+                    invalid(source, {}, "bytecode handler enters another protected range"_str));
+        }
+    }
+    return Ok(rstd::move(table));
+}
+
+auto verify(const Source &source, slice<Instruction> instructions, slice<Value> constants,
+            slice<Slot> slots, const HandlerTable &table, SuspensionMode suspension)
+    -> Result<StackDepth, Diagnostic> {
+    if (instructions.is_empty())
+        return Err(invalid(source, {}, "empty bytecode body"_str));
+    if (static_cast<unsigned>(suspension) > static_cast<unsigned>(SuspensionMode::AsyncGenerator))
+        return Err(invalid(source, {}, "invalid bytecode suspension mode"_str));
+
+    for (const auto &constant : constants)
+        if (constant.is_Object() || constant.is_Symbol())
+            return Err(invalid(source, {}, "invalid bytecode constant"_str));
+
+    bool parameters = true;
+    for (const auto &slot : slots) {
+        switch (slot.kind) {
+        case SlotKind::Parameter:
+            if (!parameters)
+                return Err(invalid(source, {}, "bytecode parameters must precede locals"_str));
+            break;
+        case SlotKind::Var:
+        case SlotKind::Let:
+        case SlotKind::Const:
+            parameters = false;
+            break;
+        default:
+            return Err(invalid(source, {}, "invalid bytecode slot kind"_str));
+        }
+    }
+
+    const bool can_await =
+        suspension == SuspensionMode::Await || suspension == SuspensionMode::AsyncGenerator;
+    const bool can_yield =
+        suspension == SuspensionMode::Yield || suspension == SuspensionMode::AsyncGenerator;
+    for (auto instruction : instructions) {
+        if (instruction.span.begin > instruction.span.end ||
+            instruction.span.end > source.text().length())
+            return Err(invalid(source, {}, "invalid bytecode source span"_str));
+        if (static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::Throw) ||
+            !is_valid_operand(instruction, slots, constants, instructions.len()))
+            return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
+        if ((instruction.op == Op::Await && !can_await) ||
+            (instruction.op == Op::Yield && !can_yield) ||
+            (instruction.op == Op::TailCall && suspension != SuspensionMode::None))
+            return Err(
+                invalid(source, instruction.span, "invalid bytecode suspension instruction"_str));
+    }
+
+    Vec<Option<StackDepth>> heights;
+    heights.resize(instructions.len(), None<StackDepth>());
+    Vec<usize> pending;
+    heights[usize()] = Some(StackDepth{});
+    pending.push(usize());
+    StackDepth maximum{};
+    Vec<bool> catches;
+    if (!table.entries.is_empty()) {
+        catches.resize(instructions.len(), false);
+        for (const auto &handler : table.entries) {
+            if (catches[handler.target])
+                continue;
+            catches[handler.target] = true;
+            heights[handler.target] = Some(StackDepth{usize(1), usize()});
+            pending.push(usize(handler.target));
+        }
+        maximum.values = usize(1);
+    }
+    while (!pending.is_empty()) {
+        auto pc = pending.pop().unwrap();
+        auto instruction = instructions[pc];
+        auto before = *heights[pc];
+        auto info = instruction_info[static_cast<unsigned>(instruction.op)];
+        auto pop = info.pop;
+        if (info.operand == Operand::ArgumentCount || info.operand == Operand::ArrayLength)
+            pop += instruction.operand;
+        if (before.values < pop || before.references < info.reference_pop)
+            return Err(invalid(source, instruction.span, "bytecode stack underflow"_str));
+        StackDepth after{before.values - pop + info.push,
+                         before.references - info.reference_pop + info.reference_push};
+        if (after.values > maximum.values)
+            maximum.values = after.values;
+        if (after.references > maximum.references)
+            maximum.references = after.references;
+        if (info.flow == InstructionInfo::Flow::Exit) {
+            if (after != StackDepth{})
+                return Err(invalid(source, instruction.span, "unbalanced bytecode exit"_str));
+            continue;
+        }
+        auto reach = [&](usize target) -> Result<rstd::empty, Diagnostic> {
+            if (target >= instructions.len())
+                return Err(invalid(source, instruction.span, "bytecode falls through"_str));
+            if (!catches.is_empty() && catches[target])
+                return Err(
+                    invalid(source, instruction.span, "normal edge enters bytecode handler"_str));
+            if (after != StackDepth{}) {
+                auto covering = table.covering(target);
+                if (covering.is_some() && !protects(table.entries[*covering], pc))
+                    return Err(invalid(source, instruction.span,
+                                       "nonempty stack enters protected bytecode"_str));
+            }
+            auto &height = heights[target];
+            if (height.is_some()) {
+                if (*height != after)
+                    return Err(invalid(source, instructions[target].span,
+                                       "incompatible bytecode stack heights"_str));
+            } else {
+                height = Some(after);
+                pending.push(rstd::move(target));
+            }
+            return Ok(rstd::empty{});
+        };
+        if (has_jump_target(info.flow))
+            rstd_try(reach(instruction.operand));
+        if (info.flow != InstructionInfo::Flow::Jump)
+            rstd_try(reach(pc + usize(1)));
+    }
+    return Ok(maximum);
+}
+
+auto optimize_instructions(Vec<Instruction> instructions, slice<Value> constants)
+    -> Vec<Instruction> {
+    const auto length = instructions.len();
+    Vec<bool> targeted;
+    targeted.resize(length, false);
+    for (auto instruction : instructions) {
+        auto flow = instruction_info[static_cast<unsigned>(instruction.op)].flow;
+        if (has_jump_target(flow))
+            targeted[instruction.operand] = true;
+    }
+
+    Vec<bool> removed;
+    removed.resize(length, false);
+    for (usize pc{}; pc + usize(1) < length; ++pc) {
+        auto next = pc + usize(1);
+        auto &instruction = instructions[pc];
+        if (instruction.op != Op::Constant || targeted[next])
+            continue;
+        auto following = instructions[next];
+        if (following.op == Op::Drop) {
+            removed[pc] = true;
+        } else if (following.op == Op::JumpIfFalse || following.op == Op::JumpIfNullish) {
+            const auto &literal = constants[instruction.operand];
+            bool taken = following.op == Op::JumpIfFalse
+                             ? !literal.to_boolean()
+                             : literal.is_Null() || literal.is_Undefined();
+            if (taken)
+                instruction = Instruction{Op::Jump, following.operand, following.span};
+            else
+                removed[pc] = true;
+        } else {
+            continue;
+        }
+        removed[next] = true;
+        pc = next;
+    }
+
+    Vec<bool> reachable;
+    reachable.resize(length, false);
+    Vec<usize> pending;
+    pending.push(usize());
+    while (!pending.is_empty()) {
+        auto pc = pending.pop().unwrap();
+        if (reachable[pc])
+            continue;
+        reachable[pc] = true;
+        if (removed[pc]) {
+            pending.push(pc + usize(1));
+            continue;
+        }
+        auto instruction = instructions[pc];
+        auto flow = instruction_info[static_cast<unsigned>(instruction.op)].flow;
+        if (has_jump_target(flow))
+            pending.push(rstd::move(instruction.operand));
+        if (flow == InstructionInfo::Flow::Next || flow == InstructionInfo::Flow::Branch)
+            pending.push(pc + usize(1));
+    }
+
+    Vec<usize> next_live;
+    next_live.resize(length, length);
+    auto next = length;
+    for (auto end = length; end > usize();) {
+        auto pc = --end;
+        if (reachable[pc] && !removed[pc]) {
+            auto instruction = instructions[pc];
+            if (instruction.op != Op::Jump || instruction.operand <= pc ||
+                next_live[instruction.operand] != next)
+                next = pc;
+            else
+                removed[pc] = true;
+        }
+        next_live[pc] = next;
+    }
+
+    Vec<usize> offsets;
+    offsets.resize(length, usize());
+    Vec<Instruction> output;
+    for (usize pc{}; pc < length; ++pc) {
+        offsets[pc] = output.len();
+        if (reachable[pc] && !removed[pc])
+            output.push(Instruction(instructions[pc]));
+    }
+    for (auto &instruction : output) {
+        auto flow = instruction_info[static_cast<unsigned>(instruction.op)].flow;
+        if (has_jump_target(flow))
+            instruction.operand = offsets[instruction.operand];
+    }
+    return output;
+}
+
+} // namespace vecjs::bytecode
+
+export namespace vecjs::bytecode {
+
+class Code {
+    class Verified {
+        Verified() = default;
+        friend class Code;
+    };
+
+    Source source_;
+    Vec<Instruction> instructions_;
+    Vec<Value> constants_;
+    Vec<Slot> slots_;
+    StackDepth maximum_;
+    bool needs_function_environment_;
+    HandlerTable handler_table_;
+    SuspensionMode suspension_;
+
+  public:
+    Code(Verified, Source source, Vec<Instruction> instructions, Vec<Value> constants,
+         Vec<Slot> slots, StackDepth maximum, bool needs_function_environment,
+         HandlerTable handler_table, SuspensionMode suspension)
+        : source_(rstd::move(source)), instructions_(rstd::move(instructions)),
+          constants_(rstd::move(constants)), slots_(rstd::move(slots)), maximum_(maximum),
+          needs_function_environment_(needs_function_environment),
+          handler_table_(rstd::move(handler_table)), suspension_(suspension) {}
+    Code(const Code &) = delete;
+    auto operator=(const Code &) -> Code & = delete;
+
+    static auto create(Source source, Vec<Instruction> instructions, Vec<Value> constants,
+                       Vec<Slot> slots, bool optimize = false,
+                       bool needs_function_environment = false, Vec<ExceptionHandler> handlers = {},
+                       SuspensionMode suspension = SuspensionMode::None)
+        -> Result<Rc<Code>, Diagnostic> {
+        auto handler_table =
+            rstd_try(build_handlers(source, instructions.len(), rstd::move(handlers)));
+        auto maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
+                                       slots.as_slice(), handler_table, suspension));
+        // Instruction compaction does not yet remap protected ranges or handler targets.
+        if (optimize && handler_table.entries.is_empty()) {
+            instructions = optimize_instructions(rstd::move(instructions), constants.as_slice());
+            maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
+                                      slots.as_slice(), handler_table, suspension));
+        }
+        return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
+                                rstd::move(constants), rstd::move(slots), maximum,
+                                needs_function_environment, rstd::move(handler_table), suspension));
+    }
+
+    auto source() const -> const Source & { return source_; }
+    auto instructions() const -> slice<Instruction> { return instructions_.as_slice(); }
+    auto constants() const -> slice<Value> { return constants_.as_slice(); }
+    auto slots() const -> slice<Slot> { return slots_.as_slice(); }
+    auto max_stack() const -> usize { return maximum_.values; }
+    auto max_references() const -> usize { return maximum_.references; }
+    auto needs_function_environment() const -> bool { return needs_function_environment_; }
+    auto suspension_mode() const -> SuspensionMode { return suspension_; }
+    auto handlers() const -> slice<ExceptionHandler> { return handler_table_.entries.as_slice(); }
+    auto handler_at(usize pc) const -> Option<usize> {
+        auto index = handler_table_.covering(pc);
+        if (index.is_none())
+            return None();
+        return Some(usize(handler_table_.entries[*index].target));
+    }
+};
+
+auto disassemble(const Code &code) -> String {
+    auto output = rstd::format("slots: {}, max stack: {}, max references: {}\n", code.slots().len(),
+                               code.max_stack(), code.max_references());
+    for (const auto &handler : code.handlers())
+        output.push_str(
+            rstd::format("handler [{}:{}) -> {}\n", handler.begin, handler.end, handler.target)
+                .as_str());
+    usize pc{};
+    for (auto instruction : code.instructions()) {
+        auto info = instruction_info[static_cast<unsigned>(instruction.op)];
+        output.push_str(rstd::format("{}  {}", pc++, info.name).as_str());
+        switch (info.operand) {
+        case Operand::None:
+            break;
+        case Operand::Unary:
+        case Operand::Binary:
+        case Operand::Relation:
+        case Operand::Compound:
+            output.push_str(
+                rstd::format(" {}", *operator_name(info.operand, instruction.operand)).as_str());
+            break;
+        case Operand::Slot:
+        case Operand::LexicalSlot:
+        case Operand::UpdateSlot: {
+            const auto &slot = code.slots()[instruction.operand];
+            output.push_str(
+                rstd::format(" {} ({})", instruction.operand, slot.name.to_utf8_lossy().as_str())
+                    .as_str());
+            if (info.operand == Operand::UpdateSlot)
+                output.push_str(rstd::format(" flags={}", u32(instruction.flags)).as_str());
+            break;
+        }
+        case Operand::Target:
+        case Operand::Constant:
+            output.push_str(rstd::format(" {}", instruction.operand).as_str());
+            break;
+        case Operand::NameConstant: {
+            const auto &name = code.constants()[instruction.operand].as_String().value;
+            output.push_str(
+                rstd::format(" {} ({})", instruction.operand, name.to_utf8_lossy().as_str())
+                    .as_str());
+            break;
+        }
+        case Operand::ArgumentCount:
+            output.push_str(rstd::format(" argc={}", instruction.operand).as_str());
+            break;
+        case Operand::ArrayLength:
+            output.push_str(rstd::format(" length={}", instruction.operand).as_str());
+            break;
+        case Operand::UpdateReference:
+            output.push_str(rstd::format(" flags={}", u32(instruction.flags)).as_str());
+            break;
+        }
+        output.push_str(
+            rstd::format(" @{}:{}\n", instruction.span.begin, instruction.span.end).as_str());
+    }
+    return output;
+}
+
+} // namespace vecjs::bytecode

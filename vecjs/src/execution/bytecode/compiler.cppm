@@ -1,0 +1,770 @@
+export module vecjs:execution.bytecode.compiler;
+
+export import :execution.bytecode.code;
+import :parse.ast;
+import rstd;
+
+using rstd::rc::Rc;
+using namespace rstd::literals;
+using namespace rstd::prelude;
+
+namespace vecjs::bytecode {
+
+class BodyCompiler {
+    struct Loop {
+        usize scope_size;
+        Vec<usize> breaks;
+        Vec<usize> continues;
+    };
+
+    const Script &script_;
+    Option<FunctionId> function_;
+    Vec<Instruction> instructions_;
+    Vec<Value> constants_;
+    Vec<Slot> slots_;
+    Vec<usize> visible_;
+    Vec<Loop> loops_;
+    Vec<ExceptionHandler> handlers_;
+    usize function_slots_{};
+    Option<usize> completion_;
+    SuspensionMode suspension_mode_{SuspensionMode::None};
+    bool function_environment_{};
+    bool catch_slot_active_{};
+    unsigned depth_{};
+
+    class Depth {
+        unsigned &depth_;
+
+      public:
+        explicit Depth(unsigned &depth) : depth_(depth) { ++depth_; }
+        ~Depth() { --depth_; }
+    };
+
+    auto emit(Op op, Span span, usize operand = {}, unsigned flags = 0) -> usize {
+        const auto pc = instructions_.len();
+        instructions_.push(Instruction{op, operand, span, flags});
+        return pc;
+    }
+    void patch(usize branch, usize target) { instructions_[branch].operand = target; }
+    auto add_constant(Value value) -> usize {
+        const auto index = constants_.len();
+        constants_.push(rstd::move(value));
+        return index;
+    }
+    void constant(Value value, Span span) {
+        emit(Op::Constant, span, add_constant(rstd::move(value)));
+    }
+
+    static auto operand(Punctuator op) -> usize { return usize(static_cast<unsigned>(op)); }
+
+    auto find_slot(const JsString &name, usize visible_size) const -> Option<usize> {
+        for (auto i = visible_size; i != usize{};) {
+            const auto slot = visible_[--i];
+            if (slots_[slot].name == name)
+                return Some(usize(slot));
+        }
+        return None();
+    }
+    auto unwrap_parentheses(ExpressionId id) const -> const Expression & {
+        const auto *target = &script_.expression(id);
+        while (target->data.is_Parenthesized())
+            target = &script_.expression(target->data.as_Parenthesized().inner);
+        return *target;
+    }
+    auto target_slot(const Expression &target, usize visible_size) const -> Option<usize> {
+        if (!target.data.is_Identifier())
+            return None();
+        return find_slot(target.data.as_Identifier().name, visible_size);
+    }
+    auto uses_local_slots() const -> bool { return function_.is_some() && !function_environment_; }
+    auto root_scope() const -> const ScopeInfo & {
+        return function_.is_some() ? script_.scope(script_.function(*function_).scope)
+                                   : script_.global_scope();
+    }
+    void add_slot(const JsString &name, SlotKind kind) {
+        visible_.push(slots_.len());
+        slots_.push(Slot{JsString(name), kind});
+    }
+    auto enter_scope(ScopeId id, Span span) -> bool {
+        const auto &scope = script_.scope(id);
+        if (!scope.functions.is_empty() || (!uses_local_slots() && !scope.lexical_names.is_empty()))
+            return false;
+        for (const auto &binding : scope.lexical_names) {
+            if (binding.kind != DeclarationKind::Let && binding.kind != DeclarationKind::Const)
+                return false;
+            const auto slot = slots_.len();
+            add_slot(binding.name,
+                     binding.kind == DeclarationKind::Let ? SlotKind::Let : SlotKind::Const);
+            emit(Op::ResetSlot, span, slot);
+        }
+        return true;
+    }
+    void reset_slots(usize scope_size, Span span) {
+        for (auto i = visible_.len(); i > scope_size;)
+            emit(Op::ResetSlot, span, visible_[--i]);
+    }
+    void leave_scope(usize scope_size, Span span) {
+        reset_slots(scope_size, span);
+        visible_.truncate(scope_size);
+    }
+
+    auto new_completion_slot() -> usize {
+        const auto slot = slots_.len();
+        slots_.push(Slot{JsString{}, SlotKind::Var});
+        return slot;
+    }
+    void store_completion(Span span) {
+        if (completion_.is_some())
+            emit(Op::StoreSlot, span, *completion_);
+        emit(Op::Drop, span);
+    }
+    void clear_completion(Span span) {
+        if (completion_.is_some()) {
+            constant(Value{}, span);
+            store_completion(span);
+        }
+    }
+    auto begin_loop_completion(Span span) -> Option<usize> {
+        const auto outer = completion_;
+        if (outer.is_some()) {
+            completion_ = Some(new_completion_slot());
+            clear_completion(span);
+        }
+        return outer;
+    }
+    void end_loop_completion(Option<usize> outer, Span span) {
+        if (outer.is_some()) {
+            emit(Op::LoadSlot, span, *completion_);
+            clear_completion(span);
+            completion_ = outer;
+            store_completion(span);
+        }
+    }
+
+    auto short_circuit(Punctuator op, Span span) -> Option<usize> {
+        switch (op) {
+        case Punctuator::And:
+        case Punctuator::AndAssign:
+            emit(Op::Dup, span);
+            return Some(emit(Op::JumpIfFalse, span));
+        case Punctuator::Or:
+        case Punctuator::OrAssign:
+        case Punctuator::Nullish:
+        case Punctuator::NullishAssign: {
+            emit(Op::Dup, span);
+            const auto test = op == Punctuator::Nullish || op == Punctuator::NullishAssign
+                                  ? Op::JumpIfNullish
+                                  : Op::JumpIfFalse;
+            const auto right = emit(test, span);
+            const auto end = emit(Op::Jump, span);
+            patch(right, instructions_.len());
+            return Some(usize(end));
+        }
+        default:
+            return None();
+        }
+    }
+    auto binary(const ExpressionData &data, Span span) -> bool {
+        const auto &binary = data.as_Binary();
+        if (!expression(binary.left))
+            return false;
+        const auto op = binary.op;
+        if (const auto end = short_circuit(op, span); end.is_some()) {
+            emit(Op::Drop, span);
+            if (!expression(binary.right))
+                return false;
+            patch(*end, instructions_.len());
+            return true;
+        }
+        if (op == Punctuator::Comma)
+            emit(Op::Drop, span);
+        if (!expression(binary.right))
+            return false;
+        if (op != Punctuator::Comma)
+            emit(Op::Binary, span, operand(op));
+        return true;
+    }
+    auto assign(const ExpressionData &data, Span span) -> bool {
+        const auto &assignment = data.as_Assignment();
+        const auto &target = unwrap_parentheses(assignment.target);
+        const auto slot = target_slot(target, visible_.len());
+        const auto op = assignment.op;
+        Option<usize> end;
+        if (slot.is_none()) {
+            if (op == Punctuator::AndAssign || op == Punctuator::OrAssign ||
+                op == Punctuator::NullishAssign || !resolve_target(target))
+                return false;
+        }
+        if (op != Punctuator::Assign) {
+            if (slot.is_some())
+                emit(Op::LoadSlot, span, *slot);
+            else
+                emit(Op::LoadReference, span);
+            end = short_circuit(op, span);
+            if (end.is_some())
+                emit(Op::Drop, span);
+        }
+        if (!expression(assignment.value))
+            return false;
+        if (op != Punctuator::Assign && end.is_none())
+            emit(Op::Compound, span, operand(op));
+        if (slot.is_some())
+            emit(Op::StoreSlot, span, *slot);
+        else
+            emit(Op::StoreReference, span);
+        if (end.is_some())
+            patch(*end, instructions_.len());
+        return true;
+    }
+    auto conditional(const ExpressionData &data, Span span) -> bool {
+        const auto &conditional = data.as_Conditional();
+        if (!expression(conditional.condition))
+            return false;
+        const auto alternate = emit(Op::JumpIfFalse, span);
+        if (!expression(conditional.consequent))
+            return false;
+        const auto end = emit(Op::Jump, span);
+        patch(alternate, instructions_.len());
+        if (!expression(conditional.alternate))
+            return false;
+        patch(end, instructions_.len());
+        return true;
+    }
+    auto is_implicit_arguments(const JsString &name) const -> bool {
+        return uses_local_slots() && name == JsString::from_utf8("arguments"_str);
+    }
+    auto resolve_name(const JsString &name, Span span) -> bool {
+        if (is_implicit_arguments(name))
+            return false;
+        emit(Op::ResolveName, span, add_constant(Value::String(name)));
+        return true;
+    }
+    auto load_name(const JsString &name, Span span, bool for_call) -> bool {
+        if (const auto slot = find_slot(name, visible_.len()); slot.is_some()) {
+            emit(Op::LoadSlot, span, *slot);
+            if (for_call)
+                constant(Value{}, span);
+            return true;
+        }
+        if (is_implicit_arguments(name))
+            return false;
+        emit(for_call ? Op::LoadNameForCall : Op::LoadName, span,
+             add_constant(Value::String(name)));
+        return true;
+    }
+    auto property(const ExpressionData &data, Span span, Op op) -> bool {
+        const auto &member = data.as_Member();
+        if (!expression(member.base) || !expression(member.key))
+            return false;
+        emit(op, span);
+        return true;
+    }
+    auto resolve_target(const Expression &target) -> bool {
+        if (target.data.is_Identifier())
+            return resolve_name(target.data.as_Identifier().name, target.span);
+        return target.data.is_Member() && property(target.data, target.span, Op::ResolveProperty);
+    }
+    auto load_callee(ExpressionId id, const Expression &callee) -> bool {
+        if (callee.data.is_Identifier())
+            return load_name(callee.data.as_Identifier().name, callee.span, true);
+        if (callee.data.is_Member())
+            return property(callee.data, callee.span, Op::LoadPropertyForCall);
+        if (!expression(id))
+            return false;
+        constant(Value{}, callee.span);
+        return true;
+    }
+    auto arguments(slice<ExpressionElement> elements) -> bool {
+        for (const auto &argument : elements)
+            if (argument.spread || !expression(argument.expression))
+                return false;
+        return true;
+    }
+    auto call(ExpressionId id, const ExpressionData &data, Span span) -> bool {
+        const auto &call = data.as_Call();
+        const auto &callee = unwrap_parentheses(call.callee);
+        const auto tail = suspension_mode_ == SuspensionMode::None && function_.is_some() &&
+                          script_.is_tail_call(*function_, id);
+        const auto eval = callee.data.is_Identifier() &&
+                          callee.data.as_Identifier().name == JsString::from_utf8("eval"_str);
+        if ((eval && (uses_local_slots() || catch_slot_active_ || tail)) ||
+            !load_callee(call.callee, callee) || !arguments(call.arguments.as_slice()))
+            return false;
+        const auto op = eval ? Op::CallEval : tail ? Op::TailCall : Op::Call;
+        emit(op, span, call.arguments.len());
+        return true;
+    }
+    auto array(const ExpressionData &data, Span span) -> bool {
+        const auto &elements = data.as_Array().elements;
+        for (const auto &element : elements)
+            if (element.is_none() || element->spread || !expression(element->expression))
+                return false;
+        emit(Op::MakeArray, span, elements.len());
+        return true;
+    }
+    auto expression(ExpressionId id) -> bool {
+        if (depth_ == ParseOptions{}.max_depth)
+            return false;
+        const Depth depth(depth_);
+        const auto &expression_node = script_.expression(id);
+        const auto &data = expression_node.data;
+        const auto span = expression_node.span;
+        switch (data.tag()) {
+        case ExpressionData::Tag::Literal:
+            if (data.as_Literal().value.is_Object() || data.as_Literal().value.is_Symbol())
+                return false;
+            constant(data.as_Literal().value, span);
+            return true;
+        case ExpressionData::Tag::Identifier:
+            return load_name(data.as_Identifier().name, span, false);
+        case ExpressionData::Tag::This:
+            emit(Op::LoadThis, span);
+            return true;
+        case ExpressionData::Tag::NewTarget:
+            emit(Op::LoadNewTarget, span);
+            return true;
+        case ExpressionData::Tag::Await:
+            if ((suspension_mode_ != SuspensionMode::Await &&
+                 suspension_mode_ != SuspensionMode::AsyncGenerator) ||
+                !expression(data.as_Await().operand))
+                return false;
+            emit(Op::Await, span);
+            return true;
+        case ExpressionData::Tag::Yield: {
+            const auto &yield = data.as_Yield();
+            if ((suspension_mode_ != SuspensionMode::Yield &&
+                 suspension_mode_ != SuspensionMode::AsyncGenerator) ||
+                yield.delegate)
+                return false;
+            if (yield.operand.is_some()) {
+                if (!expression(*yield.operand))
+                    return false;
+            } else {
+                constant(Value{}, span);
+            }
+            if (suspension_mode_ == SuspensionMode::AsyncGenerator)
+                emit(Op::Await, span);
+            emit(Op::Yield, span);
+            return true;
+        }
+        case ExpressionData::Tag::Parenthesized:
+            return expression(data.as_Parenthesized().inner);
+        case ExpressionData::Tag::Unary: {
+            const auto &unary = data.as_Unary();
+            const auto &target = unwrap_parentheses(unary.operand);
+            if (unary.op == UnaryOperator::Delete)
+                return false;
+            if (unary.op == UnaryOperator::TypeOf && target.data.is_Identifier() &&
+                target_slot(target, visible_.len()).is_none())
+                return false;
+            if (!expression(unary.operand))
+                return false;
+            emit(Op::Unary, span, usize(static_cast<unsigned>(unary.op)));
+            return true;
+        }
+        case ExpressionData::Tag::Binary:
+            return binary(data, span);
+        case ExpressionData::Tag::Relation: {
+            const auto &relation = data.as_Relation();
+            if (!expression(relation.left) || !expression(relation.right))
+                return false;
+            emit(Op::Relation, span, usize(static_cast<unsigned>(relation.op)));
+            return true;
+        }
+        case ExpressionData::Tag::Assignment:
+            return assign(data, span);
+        case ExpressionData::Tag::Update: {
+            const auto &update = data.as_Update();
+            const auto &target = unwrap_parentheses(update.target);
+            const auto slot = target_slot(target, visible_.len());
+            const auto flags = (update.increment ? 1u : 0u) | (update.prefix ? 2u : 0u);
+            if (slot.is_some())
+                emit(Op::UpdateSlot, span, *slot, flags);
+            else {
+                if (!resolve_target(target))
+                    return false;
+                emit(Op::UpdateReference, span, {}, flags);
+            }
+            return true;
+        }
+        case ExpressionData::Tag::Conditional:
+            return conditional(data, span);
+        case ExpressionData::Tag::Member:
+            return property(data, span, Op::LoadProperty);
+        case ExpressionData::Tag::Call:
+            return call(id, data, span);
+        case ExpressionData::Tag::New: {
+            const auto &creation = data.as_New();
+            if (!expression(creation.callee) || !arguments(creation.arguments.as_slice()))
+                return false;
+            emit(Op::Construct, span, creation.arguments.len());
+            return true;
+        }
+        case ExpressionData::Tag::Array:
+            return array(data, span);
+        default:
+            return false;
+        }
+    }
+
+    auto declaration(const StatementData &data, Span span) -> bool {
+        const auto &variable = data.as_Variable();
+        if (variable.kind == DeclarationKind::Import)
+            return false;
+        const bool is_var = variable.kind == DeclarationKind::Var;
+        for (const auto &declaration : variable.declarations) {
+            const auto &pattern = script_.pattern(declaration.pattern).data;
+            if (!pattern.is_Target())
+                return false;
+            const auto &target = unwrap_parentheses(pattern.as_Target().expression);
+            if (!target.data.is_Identifier())
+                return false;
+            if (is_var && declaration.initializer.is_none())
+                continue;
+            const auto &name = target.data.as_Identifier().name;
+            const auto slot = find_slot(name, is_var ? function_slots_ : visible_.len());
+            if (slot.is_none() &&
+                (uses_local_slots() || !is_var || !resolve_name(name, target.span)))
+                return false;
+            if (declaration.initializer.is_some()) {
+                if (!expression(*declaration.initializer))
+                    return false;
+            } else {
+                constant(Value{}, span);
+            }
+            if (slot.is_some())
+                emit(is_var ? Op::StoreSlot : Op::InitSlot, span, *slot);
+            else
+                emit(Op::StoreReference, span);
+            if (is_var)
+                emit(Op::Drop, span);
+        }
+        return true;
+    }
+    auto statements(slice<StatementId> body) -> bool {
+        for (const auto id : body)
+            if (!statement(id))
+                return false;
+        return true;
+    }
+    void finish_loop(usize continue_at) {
+        auto loop = loops_.pop().unwrap();
+        for (const auto branch : loop.breaks)
+            patch(branch, instructions_.len());
+        for (const auto branch : loop.continues)
+            patch(branch, continue_at);
+    }
+    auto loop_jump(bool break_, Span span) -> bool {
+        if (loops_.is_empty())
+            return false;
+        auto &loop = loops_[loops_.len() - usize(1)];
+        reset_slots(loop.scope_size, span);
+        auto &branches = break_ ? loop.breaks : loop.continues;
+        branches.push(emit(Op::Jump, span));
+        return true;
+    }
+    auto conditional_loop(const StatementData &data, Span span) -> bool {
+        const auto &loop = data.as_Loop();
+        const auto outer = begin_loop_completion(span);
+        loops_.push(Loop{visible_.len(), {}, {}});
+        const auto begin = instructions_.len();
+        if (loop.do_first && !statement(loop.body))
+            return false;
+        const auto test_at = instructions_.len();
+        if (!expression(loop.test))
+            return false;
+        const auto end = emit(Op::JumpIfFalse, span);
+        if (!loop.do_first && !statement(loop.body))
+            return false;
+        emit(Op::Jump, span, begin);
+        patch(end, instructions_.len());
+        finish_loop(test_at);
+        end_loop_completion(outer, span);
+        return true;
+    }
+    auto for_loop(const StatementData &data, Span span) -> bool {
+        const auto &loop = data.as_For();
+        const auto outer = visible_.len();
+        if (!enter_scope(loop.scope, span))
+            return false;
+        const auto outer_completion = completion_;
+        completion_ = None();
+        if (loop.initializer.is_some() && !statement(*loop.initializer))
+            return false;
+        completion_ = outer_completion;
+        begin_loop_completion(span);
+        loops_.push(Loop{visible_.len(), {}, {}});
+        const auto test_at = instructions_.len();
+        Option<usize> end;
+        if (loop.test.is_some()) {
+            if (!expression(*loop.test))
+                return false;
+            end = Some(emit(Op::JumpIfFalse, span));
+        }
+        if (!statement(loop.body))
+            return false;
+        const auto update_at = instructions_.len();
+        if (loop.update.is_some()) {
+            if (!expression(*loop.update))
+                return false;
+            emit(Op::Drop, span);
+        }
+        emit(Op::Jump, span, test_at);
+        if (end.is_some())
+            patch(*end, instructions_.len());
+        finish_loop(update_at);
+        leave_scope(outer, span);
+        end_loop_completion(outer_completion, span);
+        return true;
+    }
+    auto if_statement(const StatementData &data, Span span) -> bool {
+        const auto &condition = data.as_If();
+        if (!expression(condition.test))
+            return false;
+        clear_completion(span);
+        const auto when_false = emit(Op::JumpIfFalse, span);
+        if (!statement(condition.consequent))
+            return false;
+        if (condition.alternate.is_none()) {
+            patch(when_false, instructions_.len());
+            return true;
+        }
+        const auto end = emit(Op::Jump, span);
+        patch(when_false, instructions_.len());
+        if (!statement(*condition.alternate))
+            return false;
+        patch(end, instructions_.len());
+        return true;
+    }
+    auto try_statement(const StatementData &data, Span span) -> bool {
+        const auto &attempt = data.as_Try();
+        if (attempt.handler.is_none() || attempt.finalizer.is_some())
+            return false;
+        clear_completion(span);
+        const auto start = instructions_.len();
+        const auto first_slot = slots_.len();
+        if (!statement(attempt.body))
+            return false;
+        const auto end = instructions_.len();
+        if (start == end)
+            return true;
+        const auto skip = emit(Op::Jump, span);
+        handlers_.push(ExceptionHandler{start, end, instructions_.len()});
+        for (auto slot = first_slot; slot < slots_.len(); ++slot) {
+            if (slots_[slot].kind == SlotKind::Var) {
+                constant(Value{}, span);
+                emit(Op::StoreSlot, span, slot);
+                emit(Op::Drop, span);
+            } else {
+                emit(Op::ResetSlot, span, slot);
+            }
+        }
+        clear_completion(span);
+        const auto &handler = *attempt.handler;
+        const auto visible_size = visible_.len();
+        const auto previous_catch = catch_slot_active_;
+        if (handler.parameter.is_some()) {
+            const auto &pattern = script_.pattern(*handler.parameter);
+            if (!pattern.data.is_Target() || pattern.bound_names.len() != usize(1))
+                return false;
+            const auto &binding = pattern.bound_names[usize{}];
+            const auto slot = slots_.len();
+            add_slot(binding.name, SlotKind::Let);
+            emit(Op::ResetSlot, binding.span, slot);
+            emit(Op::InitSlot, binding.span, slot);
+            catch_slot_active_ = true;
+        } else {
+            emit(Op::Drop, span);
+        }
+        if (!statement(handler.body))
+            return false;
+        catch_slot_active_ = previous_catch;
+        leave_scope(visible_size, span);
+        patch(skip, instructions_.len());
+        return true;
+    }
+    auto statement(StatementId id) -> bool {
+        if (depth_ == ParseOptions{}.max_depth)
+            return false;
+        const Depth depth(depth_);
+        const auto &statement_node = script_.statement(id);
+        const auto &data = statement_node.data;
+        const auto span = statement_node.span;
+        switch (data.tag()) {
+        case StatementData::Tag::Empty:
+            return true;
+        case StatementData::Tag::Expression:
+            if (!expression(data.as_Expression().expression))
+                return false;
+            store_completion(span);
+            return true;
+        case StatementData::Tag::Variable:
+            return declaration(data, span);
+        case StatementData::Tag::Block: {
+            const auto &block = data.as_Block();
+            const auto outer = visible_.len();
+            if (!enter_scope(block.scope, span) || !statements(block.body.as_slice()))
+                return false;
+            leave_scope(outer, span);
+            return true;
+        }
+        case StatementData::Tag::Return:
+            if (function_.is_none())
+                return false;
+            if (data.as_Return().value.is_some()) {
+                if (!expression(*data.as_Return().value))
+                    return false;
+                if (suspension_mode_ == SuspensionMode::AsyncGenerator)
+                    emit(Op::Await, span);
+            } else
+                constant(Value{}, span);
+            emit(Op::Return, span);
+            return true;
+        case StatementData::Tag::Throw:
+            if (!expression(data.as_Throw().value))
+                return false;
+            emit(Op::Throw, span);
+            return true;
+        case StatementData::Tag::If:
+            return if_statement(data, span);
+        case StatementData::Tag::Loop:
+            return conditional_loop(data, span);
+        case StatementData::Tag::For:
+            return for_loop(data, span);
+        case StatementData::Tag::Try:
+            return try_statement(data, span);
+        case StatementData::Tag::Break:
+            return data.as_Break().target.is_none() && loop_jump(true, span);
+        case StatementData::Tag::Continue:
+            return data.as_Continue().target.is_none() && loop_jump(false, span);
+        case StatementData::Tag::Function:
+            if (!uses_local_slots())
+                for (const auto &declaration : root_scope().functions)
+                    if (declaration.function.index == data.as_Function().function.index)
+                        return true;
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    auto assemble(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
+        auto code = Code::create(script_.source().clone(), rstd::move(instructions_),
+                                 rstd::move(constants_), rstd::move(slots_), optimize,
+                                 function_environment_, rstd::move(handlers_), suspension_mode_);
+        if (code.is_err())
+            return Err(code.unwrap_err());
+        return Ok(Some(code.unwrap()));
+    }
+
+    auto can_compile_script_scope() const -> bool {
+        const auto &scope = script_.global_scope();
+        if (!script_.is_module())
+            return scope.lexical_names.is_empty();
+        // A linked module already owns its imports and hoisted function bindings.
+        for (const auto &binding : scope.lexical_names) {
+            if (binding.kind == DeclarationKind::Import)
+                continue;
+            bool function = false;
+            for (const auto &declaration : scope.functions)
+                function |= declaration.name == binding.name;
+            if (binding.kind != DeclarationKind::Let || !function)
+                return false;
+        }
+        return true;
+    }
+
+    auto layout_slots(const FunctionInfo &function, const ScopeInfo &scope) -> bool {
+        for (const auto &parameter : function.parameters) {
+            const auto &pattern = script_.pattern(parameter.pattern);
+            if (!pattern.data.is_Target() || pattern.bound_names.len() != usize(1) ||
+                parameter.rest || parameter.initializer.is_some())
+                return false;
+            const auto &name = pattern.bound_names[usize{}].name;
+            if (find_slot(name, visible_.len()).is_some())
+                return false;
+            add_slot(name, SlotKind::Parameter);
+        }
+        for (const auto &binding : scope.var_names) {
+            if (find_slot(binding.name, visible_.len()).is_none()) {
+                if (is_implicit_arguments(binding.name))
+                    return false;
+                add_slot(binding.name, SlotKind::Var);
+            }
+        }
+        function_slots_ = visible_.len();
+        return enter_scope(function.scope, function.span);
+    }
+
+  public:
+    BodyCompiler(const Script &script, Option<FunctionId> function)
+        : script_(script), function_(function) {}
+
+    auto compile_function(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
+        const auto &function = script_.function(*function_);
+        if (!function.simple_parameters || function.has_parameter_expressions)
+            return Ok(None<Rc<Code>>());
+        switch (function.kind) {
+        case FunctionKind::Ordinary:
+        case FunctionKind::Method:
+            break;
+        case FunctionKind::Async:
+        case FunctionKind::AsyncMethod:
+            suspension_mode_ = SuspensionMode::Await;
+            break;
+        case FunctionKind::Generator:
+        case FunctionKind::GeneratorMethod:
+            suspension_mode_ = SuspensionMode::Yield;
+            break;
+        case FunctionKind::AsyncGenerator:
+        case FunctionKind::AsyncGeneratorMethod:
+            suspension_mode_ = SuspensionMode::AsyncGenerator;
+            break;
+        default:
+            return Ok(None<Rc<Code>>());
+        }
+        const auto &scope = root_scope();
+        function_environment_ =
+            !scope.functions.is_empty() || suspension_mode_ != SuspensionMode::None;
+        if (function_environment_ && !scope.lexical_names.is_empty())
+            return Ok(None<Rc<Code>>());
+        if (uses_local_slots() && !layout_slots(function, scope))
+            return Ok(None<Rc<Code>>());
+        if (!statements(function.body.as_slice()))
+            return Ok(None<Rc<Code>>());
+        constant(Value{}, function.span);
+        emit(Op::Return, function.span);
+        return assemble(optimize);
+    }
+
+    auto compile_script(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
+        if (!can_compile_script_scope())
+            return Ok(None<Rc<Code>>());
+        if (script_.has_top_level_await())
+            suspension_mode_ = SuspensionMode::Await;
+        completion_ = Some(new_completion_slot());
+        if (!statements(script_.statements()))
+            return Ok(None<Rc<Code>>());
+        const auto end = script_.source().text().length();
+        const Span end_span{end, end};
+        emit(Op::LoadSlot, end_span, *completion_);
+        emit(Op::Return, end_span);
+        return assemble(optimize);
+    }
+};
+
+} // namespace vecjs::bytecode
+
+export namespace vecjs::bytecode {
+
+auto compile(const Script &script, FunctionId function, bool optimize = true)
+    -> Result<Option<Rc<Code>>, Diagnostic> {
+    return BodyCompiler(script, Some(FunctionId(function))).compile_function(optimize);
+}
+
+auto compile_script(const Script &script, bool optimize = true)
+    -> Result<Option<Rc<Code>>, Diagnostic> {
+    return BodyCompiler(script, None()).compile_script(optimize);
+}
+
+} // namespace vecjs::bytecode

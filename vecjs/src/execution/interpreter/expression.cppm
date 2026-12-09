@@ -387,13 +387,7 @@ class ExpressionExecution {
         case Position::UpdatePut: {
             auto previous = value();
             const auto &update = data.as_Update();
-            auto next =
-                previous.is_BigInt()
-                    ? Value::BigInt(
-                          update.increment
-                              ? previous.as_BigInt().value.add(JsBigInt::from_u64(1))
-                              : previous.as_BigInt().value.subtract(JsBigInt::from_u64(1)))
-                    : Value::Number(previous.as_Number().value + (update.increment ? 1 : -1));
+            auto next = context.update_numeric(previous, update.increment);
             auto result = rstd_try(
                 context.put(frame.operand.as_Reference().value, rstd::move(next), location));
             return finish(context, result.abrupt() || update.prefix ? rstd::move(result)

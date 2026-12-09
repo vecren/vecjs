@@ -72,6 +72,15 @@ int main(int argc, char **argv) {
     command.add_arg(Arg<bool>::flag("check"_str).long_name("check"_str).help("Check syntax"_str));
     command.add_arg(
         Arg<bool>::flag("module"_str).long_name("module"_str).help("Run as a module"_str));
+    auto bytecode_key =
+        command.add_arg(Arg<bool>::flag("bytecode"_str)
+                            .long_name("bytecode"_str)
+                            .help("Use bytecode for supported scripts and functions"_str));
+    auto unoptimized_key =
+        command.add_arg(Arg<bool>::flag("no-bytecode-optimize"_str)
+                            .long_name("no-bytecode-optimize"_str)
+                            .help("Execute bytecode without compilation optimizations"_str));
+    command.requires_arg(unoptimized_key, bytecode_key);
     auto root_key = command.add_arg(Arg<OsString>::value("module-root"_str, os_string_parser())
                                         .long_name("module-root"_str)
                                         .value_name("DIR"_str)
@@ -140,6 +149,9 @@ int main(int argc, char **argv) {
         path = Some(FileModuleLoader::inline_path(*root));
     FileModuleLoader loader(rstd::move(*root));
     Runtime runtime;
+    RunOptions options;
+    options.bytecode = matches.contains("bytecode"_str);
+    options.optimize_bytecode = !matches.contains("no-bytecode-optimize"_str);
     ImportHostState imports(loader);
     Vec<JsString> attributes;
     attributes.push(JsString::from_utf8("type"_str));
@@ -156,7 +168,8 @@ int main(int argc, char **argv) {
         auto registered = imports.add_graph(graph.unwrap());
         if (registered.is_err())
             return report(source, registered.unwrap_err());
-        auto result = runtime.evaluate_module_graph_async(*imports.graph_for(runtime.realm_id()));
+        auto result =
+            runtime.evaluate_module_graph_async(*imports.graph_for(runtime.realm_id()), options);
         if (result.is_err())
             return report(source, result.unwrap_err());
         auto execution = result.unwrap();
@@ -165,7 +178,7 @@ int main(int argc, char **argv) {
         module_evaluation = Some(runtime.heap().root(*execution.completion().value()).unwrap());
     } else {
         loader.set_script_root(rstd::move(*path), Script(script));
-        auto result = runtime.run(script);
+        auto result = runtime.run(script, options);
         if (result.is_err())
             return report(source, result.unwrap_err());
         auto execution = result.unwrap();
@@ -174,7 +187,7 @@ int main(int argc, char **argv) {
         result_value = Some(runtime.heap().root(*execution.completion().value()).unwrap());
     }
     for (;;) {
-        auto jobs = runtime.run_job_checkpoint();
+        auto jobs = runtime.run_job_checkpoint(options);
         if (jobs.is_err())
             return report(source, jobs.unwrap_err());
         auto execution = jobs.unwrap();

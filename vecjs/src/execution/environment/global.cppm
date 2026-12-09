@@ -20,6 +20,15 @@ struct BindingFailure {
     JsString name;
     ref<str> message;
 };
+inline auto binding_failure(BindingError kind, const JsString &name) -> BindingFailure {
+    if (kind == BindingError::Immutable)
+        return {BindingFailureKind::TypeError, name, "assignment to a constant binding"_str};
+    if (kind == BindingError::Uninitialized || kind == BindingError::Missing)
+        return {BindingFailureKind::ReferenceError, name, "is not initialized"_str};
+    if (kind == BindingError::CyclicImport)
+        return {BindingFailureKind::SyntaxError, name, "has a cyclic import binding"_str};
+    rstd::panic("invalid binding transition");
+}
 class GlobalEnvironment {
     Heap &heap_;
     Root object_;
@@ -37,14 +46,7 @@ class GlobalEnvironment {
     static auto failure(const EnvironmentError &error, const JsString &name) -> BindingFailure {
         if (error.is_Storage())
             rstd::panic("invalid environment reference");
-        auto kind = error.as_Binding().value;
-        if (kind == BindingError::Immutable)
-            return {BindingFailureKind::TypeError, name, "assignment to a constant binding"_str};
-        if (kind == BindingError::Uninitialized || kind == BindingError::Missing)
-            return {BindingFailureKind::ReferenceError, name, "is not initialized"_str};
-        if (kind == BindingError::CyclicImport)
-            return {BindingFailureKind::SyntaxError, name, "has a cyclic import binding"_str};
-        rstd::panic("invalid binding transition");
+        return binding_failure(error.as_Binding().value, name);
     }
     void create_lexical(EnvironmentId environment, const ScopeInfo &scope) {
         for (const auto &decl : scope.lexical_names) {

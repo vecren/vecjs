@@ -1,5 +1,6 @@
 export module vecjs:execution;
 export import :execution.agent;
+export import :execution.bytecode.code;
 export import :execution.coercion;
 export import :execution.completion;
 export import :execution.context;

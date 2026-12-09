@@ -415,6 +415,11 @@ auto root_data(Rc<PromiseGroup> value) -> RootData {
 
 auto needs_tracing(const Value &value) -> bool { return value.is_Object() || value.is_Symbol(); }
 
+struct ActiveRootSource {
+    const void *state;
+    void (*trace)(const void *, Vec<RootData> &);
+};
+
 struct HeapStorage {
     rstd::uint64_t id;
     Vec<ObjectSlot> objects;
@@ -423,6 +428,7 @@ struct HeapStorage {
     Vec<usize> free_roots;
     Vec<RootData> scoped_roots;
     usize root_scope_depth{};
+    Vec<ActiveRootSource> active_roots;
 
     HeapStorage() {
         static rstd::uint64_t next_id = 1;
@@ -589,6 +595,34 @@ class ScopedRoots {
     }
 };
 
+class ActiveRoots {
+    Rc<HeapStorage> storage_;
+    const void *state_;
+
+    template <class State>
+    ActiveRoots(Rc<HeapStorage> storage, const State &state)
+        : storage_(rstd::move(storage)), state_(&state) {
+        auto trace = [](const void *pointer, Vec<RootData> &work) {
+            auto value = [&](const Value &edge) {
+                if (needs_tracing(edge))
+                    work.push(root_data(edge));
+            };
+            auto environment = [&](EnvironmentId id) { work.push(root_data(id)); };
+            static_cast<const State *>(pointer)->trace(value, environment);
+        };
+        storage_.get()->active_roots.push(ActiveRootSource{state_, trace});
+    }
+    friend class Heap;
+
+  public:
+    ActiveRoots(const ActiveRoots &) = delete;
+    auto operator=(const ActiveRoots &) -> ActiveRoots & = delete;
+    ~ActiveRoots() {
+        auto source = storage_.get()->active_roots.pop().unwrap();
+        rstd_assert(source.state == state_);
+    }
+};
+
 class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
 
@@ -649,6 +683,11 @@ class Heap {
     // Destroy scopes in reverse creation order on each heap.
     template <class State> auto retain_scoped(const State &state) -> ScopedRoots {
         return ScopedRoots(storage_, state);
+    }
+
+    // Keep the state at a stable address until the root scope exits.
+    template <class State> auto retain_active(const State &state) -> ActiveRoots {
+        return ActiveRoots(storage_, state);
     }
 
     auto root(Rc<PromiseGroup> group) -> Result<PromiseGroupRoot, HeapError> {
@@ -3074,6 +3113,8 @@ class Heap {
                 work.push(RootData(*root));
         for (const auto &root : storage_.get()->scoped_roots)
             work.push(RootData(root));
+        for (const auto &source : storage_.get()->active_roots)
+            source.trace(source.state, work);
         auto alive = [&](collection::WeakIdentity identity) {
             auto id = identity.value;
             if (id.heap == 0)

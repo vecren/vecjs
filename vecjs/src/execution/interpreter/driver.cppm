@@ -7,6 +7,7 @@ export import :execution.interpreter.statement;
 export import :execution.interpreter.expression;
 export import :execution.interpreter.binding;
 export import :execution.interpreter.class_;
+import :execution.bytecode.vm;
 import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -16,7 +17,7 @@ class InterpreterExecution {
     class State {
         RSTD_ENUM(State, (Statement, (StatementExecution value;)),
                   (Expression, (ExpressionExecution value;)), (Binding, (BindingExecution value;)),
-                  (Class, (ClassExecution value;)))
+                  (Class, (ClassExecution value;)), (Bytecode, (bytecode::Execution value;)))
     };
     struct Frame {
         State state;
@@ -46,7 +47,19 @@ class InterpreterExecution {
     }
     template <class Context> auto advance(Context &context) -> Result<rstd::empty, Diagnostic> {
         auto &frame = frames_[frames_.len() - usize(1)];
-        if (frame.state.is_Statement()) {
+        if (frame.state.is_Bytecode()) {
+            auto &state = frame.state.as_Bytecode().value;
+            if constexpr (requires { context.advance_bytecode(state); }) {
+                auto result = rstd_try(context.advance_bytecode(state));
+                if (!state.suspended()) {
+                    completion_ = rstd::move(result);
+                    rstd_assert(frames_.len() == usize(1));
+                    (void)frames_.pop().unwrap();
+                }
+            } else
+                return Err(Diagnostic{
+                    DiagnosticKind::HostError, {}, "execution context cannot resume bytecode"_str});
+        } else if (frame.state.is_Statement()) {
             auto &state = frame.state.as_Statement().value;
             if (rstd_try(state.step(context, frame.outer_depth))) {
                 completion_ = rstd::move(state).take_completion();
@@ -133,6 +146,9 @@ class InterpreterExecution {
     }
 
   public:
+    explicit InterpreterExecution(bytecode::Execution state) : statements_(true) {
+        frames_.push(Frame{State::Bytecode(rstd::move(state))});
+    }
     explicit InterpreterExecution(ClassExecution state) : statements_(true) {
         frames_.push(Frame{State::Class(rstd::move(state))});
     }
@@ -180,6 +196,8 @@ class InterpreterExecution {
         if (frames_.is_empty())
             return false;
         const auto &state = frames_[frames_.len() - usize(1)].state;
+        if (state.is_Bytecode())
+            return state.as_Bytecode().value.suspended();
         return state.is_Expression()
                    ? state.as_Expression().value.suspended()
                    : state.is_Statement() && state.as_Statement().value.suspended();
@@ -187,13 +205,17 @@ class InterpreterExecution {
     auto suspension() const -> ExecutionSuspension {
         rstd_assert(suspended() && !running_);
         const auto &state = frames_[frames_.len() - usize(1)].state;
+        if (state.is_Bytecode())
+            return state.as_Bytecode().value.suspension();
         return state.is_Expression() ? state.as_Expression().value.suspension()
                                      : state.as_Statement().value.suspension();
     }
     void resume(Completion received) {
         rstd_assert(suspended() && !running_);
         auto &state = frames_[frames_.len() - usize(1)].state;
-        if (state.is_Expression())
+        if (state.is_Bytecode())
+            state.as_Bytecode().value.resume(rstd::move(received));
+        else if (state.is_Expression())
             state.as_Expression().value.resume(rstd::move(received));
         else
             state.as_Statement().value.resume(rstd::move(received));
@@ -252,8 +274,10 @@ class InterpreterExecution {
                 frame.state.as_Expression().value.trace(value, environment);
             else if (frame.state.is_Binding())
                 frame.state.as_Binding().value.trace(value, environment);
-            else
+            else if (frame.state.is_Class())
                 frame.state.as_Class().value.trace(value, environment);
+            else
+                frame.state.as_Bytecode().value.trace(value, environment);
         }
     }
     template <class Context> auto step(Context &context) -> Result<bool, Diagnostic> {
@@ -267,8 +291,12 @@ class InterpreterExecution {
         if (suspended())
             return Ok(false);
         running_ = true;
-        auto roots = context.retain(*this);
-        auto result = advance(context);
+        auto result = [&]() -> Result<rstd::empty, Diagnostic> {
+            if (frames_[frames_.len() - usize(1)].state.is_Bytecode())
+                return advance(context);
+            auto roots = context.retain(*this);
+            return advance(context);
+        }();
         running_ = false;
         if (result.is_err()) {
             auto error = result.unwrap_err();
