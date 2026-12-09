@@ -26,6 +26,8 @@ using rstd::mtp::same_as;
 using rstd::rc::make_rc;
 using rstd::rc::Rc;
 using rstd::time::Duration;
+using ::alloc::boxed::Box;
+using rstd::collections::HashMap;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
@@ -220,9 +222,97 @@ class ObjectData {
               (IteratorHelper, (IteratorHelperData value;)),
               (ModuleNamespace, (Vec<ModuleNamespaceExport> exports; bool configured;)))
 };
+class ObjectProperties {
+    using Index = HashMap<PropertyKey, usize>;
+    static constexpr usize index_threshold{16};
+
+    Vec<Option<Property>> entries_;
+    Option<Box<Index>> index_;
+    usize deleted_{};
+
+    void compact() {
+        auto live = entries_.len() - deleted_;
+        Vec<Option<Property>> entries;
+        entries.reserve(live);
+        index_ = None();
+        if (live >= index_threshold)
+            index_ = Some(Box<Index>::make(Index::with_capacity(live)));
+        for (auto &entry : entries_) {
+            if (entry.is_none())
+                continue;
+            if (index_.is_some())
+                (void)(**index_).insert(entry->key, entries.len());
+            entries.push(rstd::move(entry));
+        }
+        entries_ = rstd::move(entries);
+        deleted_ = usize();
+    }
+
+  public:
+    auto find(const PropertyKey &key) const -> Option<usize> {
+        if (index_.is_some()) {
+            auto found = (**index_).get(key);
+            return found.is_some() ? Some(usize(**found)) : None<usize>();
+        }
+        for (usize i{}; i < entries_.len(); ++i)
+            if (entries_[i]->key == key)
+                return Some(usize(i));
+        return None();
+    }
+    auto operator[](usize position) const -> const Property & { return *entries_[position]; }
+
+    template <class Visit> void for_each(Visit &&visit) const {
+        for (const auto &entry : entries_)
+            if (entry.is_some())
+                visit(*entry);
+    }
+    template <class Symbol, class Value> void visit_symbol_ownership(Symbol &symbol, Value &value) const {
+        for_each([&](const Property &property) {
+            if (!property.key.is_string()) {
+                symbol(property.key.symbol());
+                // The index owns a second copy of each key.
+                if (index_.is_some())
+                    symbol(property.key.symbol());
+            }
+            value(property.value);
+            value(property.getter);
+            value(property.setter);
+        });
+    }
+
+    void append(Property property) {
+        auto position = entries_.len();
+        entries_.push(Some(rstd::move(property)));
+        if (index_.is_some()) {
+            (void)(**index_).insert(entries_[position]->key, position);
+        } else if (entries_.len() == index_threshold) {
+            auto index = Index::with_capacity(entries_.len());
+            for (usize i{}; i < entries_.len(); ++i)
+                (void)index.insert(entries_[i]->key, i);
+            index_ = Some(Box<Index>::make(rstd::move(index)));
+        }
+    }
+    void replace(usize position, Property property) {
+        rstd_assert(entries_[position]->key == property.key);
+        *entries_[position] = rstd::move(property);
+    }
+    void remove(usize position) {
+        if (index_.is_none()) {
+            (void)entries_.remove(position);
+            return;
+        }
+        (void)(**index_).remove(entries_[position]->key);
+        // Keep indexed positions stable until compaction.
+        entries_[position] = None();
+        ++deleted_;
+        if (deleted_ >= index_threshold && deleted_ >= entries_.len() - deleted_)
+            compact();
+    }
+};
+
 struct Object {
     Option<ObjectId> prototype;
-    Vec<Property> properties;
+    ObjectProperties properties;
     bool extensible{true};
     Option<Callable> callable;
     Vec<ArgumentMapping> arguments;
@@ -288,13 +378,7 @@ struct Object {
             if (callable->is_Native())
                 callable->as_Native().closure.visit_symbol_ownership(visit, shared);
         }
-        for (const auto &property : properties) {
-            if (!property.key.is_string())
-                visit(property.key.symbol());
-            value(property.value);
-            value(property.getter);
-            value(property.setter);
-        }
+        properties.visit_symbol_ownership(visit, value);
     }
     template <class V, class E> void trace(V &mark_value, E &mark_environment) const {
         if (prototype.is_some())
@@ -379,13 +463,13 @@ struct Object {
         }
         for (const auto &argument : arguments)
             mark_environment(argument.environment);
-        for (const auto &property : properties) {
+        properties.for_each([&](const Property &property) {
             if (!property.key.is_string())
                 mark_value(property.key.value());
             mark_value(property.value);
             mark_value(property.getter);
             mark_value(property.setter);
-        }
+        });
     }
 };
 
@@ -626,13 +710,6 @@ class ActiveRoots {
 class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
 
-    static auto property_index(const Object &object, const PropertyKey &key) -> Option<usize> {
-        for (usize i{}; i < object.properties.len(); ++i)
-            if (object.properties[i].key == key)
-                return Some(usize(i));
-        return None();
-    }
-
     static auto string_property(const Object &object, const PropertyKey &key) -> Option<Property> {
         if (!object.data.is_String() || !key.is_string())
             return None();
@@ -660,6 +737,15 @@ class Heap {
             return property.value;
         const auto &argument = object.arguments[*mapping];
         return get_binding(argument.environment, argument.name).unwrap();
+    }
+    auto ordinary_own_property(const Object &object, const PropertyKey &key, Option<usize> index) const
+        -> Option<Property> {
+        if (index.is_none())
+            return string_property(object, key);
+        auto property = object.properties[*index];
+        if (!property.accessor && !object.arguments.is_empty())
+            property.value = property_value(object, property);
+        return Some(rstd::move(property));
     }
 
   public:
@@ -1313,13 +1399,7 @@ class Heap {
                 return Ok(None<Property>());
             return Ok(Some(Property(DataProperty{key, *value, true, true, true})));
         }
-        auto index = property_index(*object, key);
-        if (index.is_none())
-            return Ok(string_property(*object, key));
-        auto property = object->properties[*index];
-        if (!property.accessor)
-            property.value = property_value(*object, property);
-        return Ok(Some(rstd::move(property)));
+        return Ok(ordinary_own_property(*object, key, object->properties.find(key)));
     }
     auto own_data_property(ObjectId id, const PropertyKey &key) const
         -> Result<Option<DataProperty>, HeapError> {
@@ -1346,8 +1426,8 @@ class Heap {
         }
         if (descriptor.is_data() && descriptor.is_accessor())
             return Ok(false);
-        auto index = property_index(*object, key);
-        auto current = rstd_try(own_property(id, key));
+        auto index = object->properties.find(key);
+        auto current = ordinary_own_property(*object, key, index);
         if (!compatible_property_descriptor(object->extensible, descriptor, current))
             return Ok(false);
         // Preserve the stored representation of a fixed SameValue value, including NaN payloads.
@@ -1393,9 +1473,9 @@ class Heap {
                 (void)object->arguments.remove(*mapping);
         }
         if (index.is_none())
-            object->properties.push(rstd::move(replacement));
+            object->properties.append(rstd::move(replacement));
         else
-            object->properties[*index] = rstd::move(replacement);
+            object->properties.replace(*index, rstd::move(replacement));
         return Ok(true);
     }
 
@@ -2958,7 +3038,7 @@ class Heap {
             return Ok(rstd_try(module_namespace_export(id, key)).is_none());
         if (auto numeric = rstd_try(typed_array_numeric_index(id, key)); numeric.is_some())
             return Ok(rstd_try(typed_array_integer_index(id, *numeric)).is_none());
-        auto index = property_index(*object, key);
+        auto index = object->properties.find(key);
         if (index.is_none())
             return Ok(string_property(*object, key).is_none());
         if (!object->properties[*index].configurable)
@@ -2966,7 +3046,7 @@ class Heap {
         auto mapping = argument_index(*object, key);
         if (mapping.is_some())
             (void)object->arguments.remove(*mapping);
-        (void)object->properties.remove(*index);
+        object->properties.remove(*index);
         return Ok(true);
     }
 
@@ -3034,9 +3114,10 @@ class Heap {
         if (object->data.is_ModuleNamespace()) {
             for (const auto &entry : object->data.as_ModuleNamespace().exports)
                 keys.push(PropertyKey(entry.name));
-            for (const auto &property : object->properties)
+            object->properties.for_each([&](const Property &property) {
                 if (!property.key.is_string())
                     keys.push(PropertyKey(property.key));
+            });
             return Ok(rstd::move(keys));
         }
         if (object->data.is_TypedArray()) {
@@ -3050,23 +3131,25 @@ class Heap {
                 keys.push(number::to_string(static_cast<double>(i.to_primitive())));
         }
         auto fixed = keys.len();
-        for (const auto &property : object->properties) {
+        object->properties.for_each([&](const Property &property) {
             auto index = array_index(property.key);
             if (index.is_none())
-                continue;
+                return;
             keys.push(PropertyKey(property.key));
             for (auto i = keys.len() - usize(1); i > fixed; --i) {
                 if (*array_index(keys[i - usize(1)]) < *index)
                     break;
                 rstd::swap(keys[i], keys[i - usize(1)]);
             }
-        }
-        for (const auto &property : object->properties)
+        });
+        object->properties.for_each([&](const Property &property) {
             if (property.key.is_string() && array_index(property.key).is_none())
                 keys.push(PropertyKey(property.key));
-        for (const auto &property : object->properties)
+        });
+        object->properties.for_each([&](const Property &property) {
             if (!property.key.is_string())
                 keys.push(PropertyKey(property.key));
+        });
         return Ok(rstd::move(keys));
     }
 

@@ -1915,25 +1915,22 @@ class Runtime {
         for (const auto &argument : arguments)
             owned.push(Value(argument));
         CallRequest request{callee, receiver, rstd::move(owned), span, Some(realm_id())};
-        auto retain = [&](const CallRequest &call) {
-            Vec<Root> roots;
-            auto value = [&](Value edge) { roots.push(heap_.root(rstd::move(edge)).unwrap()); };
-            call.trace(value);
-            return roots;
-        };
-        auto roots = retain(request);
-        auto new_target_root = heap_.root(new_target).unwrap();
-        if (++calls_since_collection_ == 128) {
+        auto new_target_root = heap_.root_if_traced(new_target).unwrap();
+        bool collect = ++calls_since_collection_ == 128;
+        if (collect)
             calls_since_collection_ = 0;
-            heap_.collect();
-        }
         Option<EnvironmentRoot> derived_environment;
         unsigned transfers{};
         for (;;) {
             Option<CallRequest> transfer;
-            auto result = rstd_try(invoke_once(
-                request.callee, request.receiver, request.arguments.as_slice(), request.span,
-                new_target, *request.caller_realm, transfer, derived_environment));
+            auto result = rstd_try([&]() {
+                auto roots = heap_.retain_scoped(request);
+                if (collect)
+                    heap_.collect();
+                return invoke_once(request.callee, request.receiver, request.arguments.as_slice(),
+                                   request.span, new_target, *request.caller_realm, transfer,
+                                   derived_environment);
+            }());
             if (transfer.is_none()) {
                 if (derived_environment.is_some() && !result.abrupt()) {
                     if (result.value()->is_Object())
@@ -1944,17 +1941,14 @@ class Runtime {
                 }
                 return Ok(rstd::move(result));
             }
-            auto next_roots = retain(*transfer);
             if (transfer->caller_realm.is_none())
                 transfer->caller_realm = request.caller_realm;
             request = rstd::move(*transfer);
-            roots = rstd::move(next_roots);
             new_target = Value{};
-            new_target_root = heap_.root(new_target).unwrap();
-            if (++transfers == 128) {
-                heap_.collect();
+            new_target_root = None();
+            collect = ++transfers == 128;
+            if (collect)
                 transfers = 0;
-            }
         }
     }
     auto invoke_once(Value callee, Value receiver, slice<Value> arguments, Span span,

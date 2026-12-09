@@ -226,10 +226,14 @@ class JsString {
     }
 
     friend auto operator==(const JsString &a, const JsString &b) -> bool {
-        if (a.length() != b.length())
+        if (a.units_.get() == b.units_.get())
+            return true;
+        auto left = a.units();
+        auto right = b.units();
+        if (left.len() != right.len())
             return false;
-        for (usize i{}; i < a.length(); ++i)
-            if (a.at(i) != b.at(i))
+        for (rstd::size_t i = 0; i < left.len().to_primitive(); ++i)
+            if (left.as_raw_ptr()[i] != right.as_raw_ptr()[i])
                 return false;
         return true;
     }

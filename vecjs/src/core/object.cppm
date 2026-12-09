@@ -182,3 +182,20 @@ class PropertyWrite {
 };
 
 } // namespace vecjs
+
+export namespace rstd {
+template <> struct Impl<hash::Hash, vecjs::PropertyKey> : ImplBase<vecjs::PropertyKey> {
+    template <class H>
+        requires Impled<H, hash::Hasher>
+    void hash(H &state) const noexcept {
+        const auto &key = this->self();
+        hash::write_value(state, static_cast<unsigned>(key.is_string()));
+        if (key.is_string()) {
+            for (auto unit : key.string().units())
+                hash::write_value(state, unit);
+        } else {
+            hash::write_value(state, key.symbol().identity_hash());
+        }
+    }
+};
+} // namespace rstd
