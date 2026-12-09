@@ -1,4 +1,5 @@
 module;
+#include <rstd/enum.hpp>
 #include <rstd/macro.hpp>
 
 export module vecjs:execution.bytecode.vm;
@@ -7,6 +8,7 @@ import :execution.completion;
 import :execution.context.data;
 import :execution.environment.reference;
 import :execution.interpreter.suspension;
+import :core.array.iterator.record;
 import :parse.ast;
 import rstd;
 
@@ -16,13 +18,29 @@ using namespace rstd::literals;
 export namespace vecjs::bytecode {
 
 class Frame {
+    struct Destination {
+        usize pc;
+        unsigned slot;
+    };
+    struct PendingExit {
+        const ExceptionHandler *region;
+        Completion completion;
+        Option<Destination> destination;
+    };
+    class Delegation {
+        RSTD_ENUM(Delegation, (Sync, (IteratorRecordData data;)),
+                  (Async, (AsyncIteratorDelegationData data;)))
+    };
+
     const Code *code_;
     Vec<Value> values_;
     Vec<bool> initialized_;
     Vec<Reference> references_;
+    Vec<PendingExit> pending_exits_;
     usize pc_{};
     Option<ExecutionSuspension> suspension_;
     Option<Completion> received_;
+    Option<Delegation> delegation_;
     bool awaiting_yield_return_{};
 
     auto operand(usize depth) const -> const Value & { return values_[values_.len() - depth]; }
@@ -37,17 +55,52 @@ class Frame {
         push(rstd::move(value));
     }
 
-    auto handle_throw(const Completion &completion) -> bool {
-        if (completion.kind() != CompletionKind::Throw)
+    auto transfer(Completion &completion, Option<Destination> destination = None()) -> bool {
+        if (!completion.abrupt() && destination.is_none())
             return false;
-        const auto handler = code_->handler_at(pc_ - usize(1));
-        if (handler.is_none())
+        const auto target = destination.is_some() ? Some(usize(destination->pc)) : None<usize>();
+        const auto *handler = code_->transfer_handler(
+            pc_ - usize(1), completion.kind() == CompletionKind::Throw, target);
+        if (!handler && destination.is_none())
             return false;
+        const auto next_pc = handler ? handler->target : destination->pc;
+        while (!pending_exits_.is_empty() &&
+               !pending_exits_[pending_exits_.len() - usize(1)].region->in_finally(next_pc))
+            pending_exits_.pop();
         values_.truncate(code_->slots().len());
         references_.clear();
-        push(*completion.value());
-        pc_ = *handler;
+        if (handler && handler->is_finally()) {
+            pending_exits_.push(
+                PendingExit{handler, rstd::move(completion), rstd::move(destination)});
+        } else if (handler) {
+            push(*completion.value());
+        } else if (destination->slot != 0) {
+            values_[usize(destination->slot - 1)] = *completion.value();
+        }
+        pc_ = next_pc;
         return true;
+    }
+
+    template <class Context>
+    auto advance_delegation(Context &context, Completion received, Span span)
+        -> Result<Completion, Diagnostic> {
+        const bool sync = delegation_->is_Sync();
+        auto result = rstd_try(
+            sync ? context.delegate(delegation_->as_Sync().data, rstd::move(received), span)
+                 : context.delegate(delegation_->as_Async().data, rstd::move(received), span));
+        if (result.is_Complete()) {
+            delegation_ = None();
+            auto completion = rstd::move(result.as_Complete().completion);
+            if (completion.abrupt())
+                return Ok(rstd::move(completion));
+            push(completion.value().is_some() ? *completion.value() : Value{});
+        } else if (result.is_Await()) {
+            suspension_ =
+                Some(ExecutionSuspension{result.as_Await().value, false, SuspensionKind::Await});
+        } else {
+            suspension_ = Some(ExecutionSuspension{result.as_Yield().result, sync});
+        }
+        return Ok(Completion::normal());
     }
 
     template <class Context> auto dispatch(Context &context) -> Result<Completion, Diagnostic> {
@@ -269,6 +322,22 @@ class Frame {
                     pc_ = argument;
                 break;
             }
+            case Op::Leave: {
+                auto completion = Completion::normal(pop());
+                transfer(completion, Some(Destination{argument, instruction.flags}));
+                break;
+            }
+            case Op::EndFinally: {
+                if (pending_exits_.is_empty() ||
+                    pending_exits_[pending_exits_.len() - usize(1)].region->finally_end != pc_)
+                    return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                          "no pending completion for EndFinally"_str});
+                auto pending = pending_exits_.pop().unwrap();
+                if (!pending.destination.is_some())
+                    return Ok(rstd::move(pending.completion));
+                transfer(pending.completion, rstd::move(pending.destination));
+                break;
+            }
             case Op::Return:
                 return Ok(Completion::return_(pop()));
             case Op::Throw:
@@ -279,6 +348,22 @@ class Frame {
                     instruction.op == Op::Await ? SuspensionKind::Await : SuspensionKind::Yield;
                 suspension_ = Some(ExecutionSuspension{pop(), false, kind});
                 return Ok(Completion::normal());
+            }
+            case Op::YieldStar: {
+                const bool async = code_->suspension_mode() == SuspensionMode::AsyncGenerator;
+                auto iterator = rstd_try(context.get_iterator(operand(usize(1)), async, span));
+                if (iterator.is_Abrupt())
+                    return Ok(rstd::move(iterator.as_Abrupt().completion));
+                auto record = rstd::move(iterator.as_Iterator().record);
+                delegation_ =
+                    Some(async ? Delegation::Async(AsyncIteratorDelegationData{rstd::move(record)})
+                               : Delegation::Sync(rstd::move(record)));
+                (void)pop();
+                auto completion =
+                    rstd_try(advance_delegation(context, Completion::normal(Value{}), span));
+                if (completion.abrupt() || suspended())
+                    return Ok(rstd::move(completion));
+                break;
             }
             }
         }
@@ -323,45 +408,71 @@ class Frame {
             value(slot);
         for (const auto &reference : references_)
             reference.trace(value, environment);
+        for (const auto &pending : pending_exits_)
+            pending.completion.trace(value);
         if (suspension_.is_some())
             value(suspension_->value);
         if (received_.is_some())
             received_->trace(value);
+        if (delegation_.is_some()) {
+            if (delegation_->is_Sync())
+                delegation_->as_Sync().data.trace(value);
+            else
+                delegation_->as_Async().data.trace(value);
+        }
     }
 
-    template <class Context> auto run(Context &context) -> Result<Completion, Diagnostic> {
+  private:
+    template <class Context> auto run_frame(Context &context) -> Result<Completion, Diagnostic> {
         rstd_assert(!suspended());
         if (received_.is_some()) {
             auto received = received_.take().unwrap();
-            const bool awaited_return = awaiting_yield_return_;
-            awaiting_yield_return_ = false;
-            if (!received.abrupt()) {
-                auto value = received.value().is_some() ? *received.value() : Value{};
-                if (awaited_return)
-                    return Ok(Completion::return_(rstd::move(value)));
-                push(rstd::move(value));
-            } else if (received.kind() == CompletionKind::Return && !awaited_return &&
-                       code_->suspension_mode() == SuspensionMode::AsyncGenerator &&
-                       code_->instructions()[pc_ - usize(1)].op == Op::Yield) {
-                suspension_ =
-                    Some(ExecutionSuspension{*received.value(), false, SuspensionKind::Await});
-                awaiting_yield_return_ = true;
-                return Ok(Completion::normal());
-            } else if (!handle_throw(received)) {
-                return Ok(rstd::move(received));
+            if (delegation_.is_some()) {
+                rstd_try(context.tick(span()));
+                auto completion =
+                    rstd_try(advance_delegation(context, rstd::move(received), span()));
+                if ((completion.abrupt() && !transfer(completion)) || suspended())
+                    return Ok(rstd::move(completion));
+            } else {
+                const bool awaited_return = awaiting_yield_return_;
+                awaiting_yield_return_ = false;
+                if (!received.abrupt()) {
+                    auto value = received.value().is_some() ? *received.value() : Value{};
+                    if (awaited_return) {
+                        auto completion = Completion::return_(rstd::move(value));
+                        if (!transfer(completion))
+                            return Ok(rstd::move(completion));
+                    } else {
+                        push(rstd::move(value));
+                    }
+                } else if (received.kind() == CompletionKind::Return && !awaited_return &&
+                           code_->suspension_mode() == SuspensionMode::AsyncGenerator &&
+                           code_->instructions()[pc_ - usize(1)].op == Op::Yield) {
+                    suspension_ =
+                        Some(ExecutionSuspension{*received.value(), false, SuspensionKind::Await});
+                    awaiting_yield_return_ = true;
+                    return Ok(Completion::normal());
+                } else if (!transfer(received)) {
+                    return Ok(rstd::move(received));
+                }
             }
         }
         for (;;) {
-            auto result = dispatch(context);
-            if (result.is_err()) {
-                auto error = result.unwrap_err();
-                error.set_source(code_->source());
-                return Err(rstd::move(error));
-            }
-            auto completion = result.unwrap();
-            if (!handle_throw(completion))
+            auto completion = rstd_try(dispatch(context));
+            if (!transfer(completion))
                 return Ok(rstd::move(completion));
         }
+    }
+
+  public:
+    template <class Context> auto run(Context &context) -> Result<Completion, Diagnostic> {
+        auto result = run_frame(context);
+        if (result.is_err()) {
+            auto error = result.unwrap_err();
+            error.set_source(code_->source());
+            return Err(rstd::move(error));
+        }
+        return result;
     }
 };
 

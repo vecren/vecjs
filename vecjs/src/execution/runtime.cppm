@@ -2163,6 +2163,28 @@ class Runtime {
         return Ok(bytecode_cache_[bytecode_cache_.len() - usize(1)].retain_code());
     }
 
+    auto iterator_record(Value value, bool async, Span span)
+        -> Result<IteratorRecordResult, Diagnostic> {
+        OperationContext context{*this};
+        auto acquired = rstd_try(async ? builtins::async_iterator::get(context, value, span)
+                                       : iteration::get(context, rstd::move(value), span));
+        if (acquired.is_Abrupt())
+            return Ok(IteratorRecordResult::Abrupt(rstd::move(acquired.as_Abrupt().completion)));
+        return Ok(IteratorRecordResult::Iterator(iteration::store(acquired.as_Iterator().record)));
+    }
+
+    auto delegate(IteratorRecordData &record, Completion received, Span span)
+        -> Result<IteratorDelegationResult, Diagnostic> {
+        auto retained = iteration::retain(heap_, record).unwrap();
+        OperationContext context{*this};
+        return iteration::delegate(context, retained, rstd::move(received), span);
+    }
+    auto delegate(AsyncIteratorDelegationData &state, Completion received, Span span)
+        -> Result<IteratorDelegationResult, Diagnostic> {
+        OperationContext context{*this};
+        return builtins::async_iterator::delegate(context, state, rstd::move(received), span);
+    }
+
     struct BytecodeBindings {
         const Value &receiver;
         const Value &new_target;
@@ -2282,6 +2304,15 @@ class Runtime {
         }
         auto update_numeric(const Value &value, bool increment) -> Value {
             return operators::update_numeric(value, increment);
+        }
+        auto get_iterator(Value value, bool async, Span span)
+            -> Result<IteratorRecordResult, Diagnostic> {
+            return runtime.iterator_record(rstd::move(value), async, span);
+        }
+        template <class IteratorState>
+        auto delegate(IteratorState &state, Completion received, Span span)
+            -> Result<IteratorDelegationResult, Diagnostic> {
+            return runtime.delegate(state, rstd::move(received), span);
         }
     };
 
@@ -2901,24 +2932,15 @@ class Runtime {
         }
         auto delegate(IteratorRecordData &record, Completion received, Span span)
             -> Result<IteratorDelegationResult, Diagnostic> {
-            auto retained = iteration::retain(runtime.heap_, record).unwrap();
-            OperationContext context{runtime};
-            return iteration::delegate(context, retained, rstd::move(received), span);
+            return runtime.delegate(record, rstd::move(received), span);
         }
         auto delegate_async(AsyncIteratorDelegationData &state, Completion received, Span span)
             -> Result<IteratorDelegationResult, Diagnostic> {
-            OperationContext context{runtime};
-            return builtins::async_iterator::delegate(context, state, rstd::move(received), span);
+            return runtime.delegate(state, rstd::move(received), span);
         }
         auto get_async_iterator(Value value, Span span)
             -> Result<IteratorRecordResult, Diagnostic> {
-            OperationContext context{runtime};
-            auto acquired = rstd_try(builtins::async_iterator::get(context, value, span));
-            if (acquired.is_Abrupt())
-                return Ok(
-                    IteratorRecordResult::Abrupt(rstd::move(acquired.as_Abrupt().completion)));
-            return Ok(
-                IteratorRecordResult::Iterator(iteration::store(acquired.as_Iterator().record)));
+            return runtime.iterator_record(rstd::move(value), true, span);
         }
         auto async_iterator_next(IteratorRecordData &record, Span span)
             -> Result<Completion, Diagnostic> {
@@ -2940,13 +2962,7 @@ class Runtime {
                                                           rstd::move(pending));
         }
         auto get_iterator(Value value, Span span) -> Result<IteratorRecordResult, Diagnostic> {
-            OperationContext context{runtime};
-            auto acquired = rstd_try(iteration::get(context, rstd::move(value), span));
-            if (acquired.is_Abrupt())
-                return Ok(
-                    IteratorRecordResult::Abrupt(rstd::move(acquired.as_Abrupt().completion)));
-            return Ok(
-                IteratorRecordResult::Iterator(iteration::store(acquired.as_Iterator().record)));
+            return runtime.iterator_record(rstd::move(value), false, span);
         }
         auto iterator_step(IteratorRecordData &data, Span span) -> Result<Completion, Diagnostic> {
             OperationContext context{runtime};

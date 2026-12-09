@@ -11,10 +11,18 @@ using namespace rstd::prelude;
 namespace vecjs::bytecode {
 
 class BodyCompiler {
-    struct Loop {
+    struct ControlExit {
+        usize branch;
+        Vec<usize> reset;
+    };
+    struct Control {
         usize scope_size;
-        Vec<usize> breaks;
-        Vec<usize> continues;
+        unsigned finally_depth;
+        Option<usize> completion;
+        Vec<JsString> labels;
+        bool iteration;
+        Vec<ControlExit> breaks;
+        Vec<ControlExit> continues;
     };
 
     const Script &script_;
@@ -23,13 +31,14 @@ class BodyCompiler {
     Vec<Value> constants_;
     Vec<Slot> slots_;
     Vec<usize> visible_;
-    Vec<Loop> loops_;
+    Vec<Control> controls_;
     Vec<ExceptionHandler> handlers_;
     usize function_slots_{};
     Option<usize> completion_;
     SuspensionMode suspension_mode_{SuspensionMode::None};
     bool function_environment_{};
     bool catch_slot_active_{};
+    unsigned finally_depth_{};
     unsigned depth_{};
 
     class Depth {
@@ -123,6 +132,19 @@ class BodyCompiler {
             constant(Value{}, span);
             store_completion(span);
         }
+    }
+    auto leave_with_completion(Option<usize> destination, Span span) -> Option<usize> {
+        unsigned slot = 0;
+        if (destination.is_some()) {
+            if (*destination >= usize(u32::MAX.to_primitive()))
+                return None();
+            slot = static_cast<unsigned>(destination->to_primitive()) + 1;
+        }
+        if (completion_.is_some())
+            emit(Op::LoadSlot, span, *completion_);
+        else
+            constant(Value{}, span);
+        return Some(emit(Op::Leave, span, {}, slot));
     }
     auto begin_loop_completion(Span span) -> Option<usize> {
         const auto outer = completion_;
@@ -332,9 +354,8 @@ class BodyCompiler {
             return true;
         case ExpressionData::Tag::Yield: {
             const auto &yield = data.as_Yield();
-            if ((suspension_mode_ != SuspensionMode::Yield &&
-                 suspension_mode_ != SuspensionMode::AsyncGenerator) ||
-                yield.delegate)
+            if (suspension_mode_ != SuspensionMode::Yield &&
+                suspension_mode_ != SuspensionMode::AsyncGenerator)
                 return false;
             if (yield.operand.is_some()) {
                 if (!expression(*yield.operand))
@@ -342,9 +363,9 @@ class BodyCompiler {
             } else {
                 constant(Value{}, span);
             }
-            if (suspension_mode_ == SuspensionMode::AsyncGenerator)
+            if (!yield.delegate && suspension_mode_ == SuspensionMode::AsyncGenerator)
                 emit(Op::Await, span);
-            emit(Op::Yield, span);
+            emit(yield.delegate ? Op::YieldStar : Op::Yield, span);
             return true;
         }
         case ExpressionData::Tag::Parenthesized:
@@ -447,26 +468,65 @@ class BodyCompiler {
                 return false;
         return true;
     }
-    void finish_loop(usize continue_at) {
-        auto loop = loops_.pop().unwrap();
-        for (const auto branch : loop.breaks)
-            patch(branch, instructions_.len());
-        for (const auto branch : loop.continues)
-            patch(branch, continue_at);
+    void push_control(Vec<JsString> labels, bool iteration) {
+        controls_.push(Control{
+            visible_.len(), finally_depth_, completion_, rstd::move(labels), iteration, {}, {}});
     }
-    auto loop_jump(bool break_, Span span) -> bool {
-        if (loops_.is_empty())
-            return false;
-        auto &loop = loops_[loops_.len() - usize(1)];
-        reset_slots(loop.scope_size, span);
-        auto &branches = break_ ? loop.breaks : loop.continues;
-        branches.push(emit(Op::Jump, span));
-        return true;
+    void finish_control(Option<usize> continue_at = None()) {
+        auto control = controls_.pop().unwrap();
+        Option<usize> skip;
+        auto append_reset = [&](ControlExit &exit) {
+            if (exit.reset.is_empty())
+                return;
+            const auto span = instructions_[exit.branch].span;
+            if (skip.is_none())
+                skip = Some(emit(Op::Jump, span));
+            patch(exit.branch, instructions_.len());
+            for (auto slot : exit.reset)
+                emit(Op::ResetSlot, span, slot);
+            exit.branch = emit(Op::Jump, span);
+        };
+        for (auto &exit : control.continues) {
+            append_reset(exit);
+            patch(exit.branch, *continue_at);
+        }
+        for (auto &exit : control.breaks)
+            append_reset(exit);
+        if (skip.is_some())
+            patch(*skip, instructions_.len());
+        for (const auto &exit : control.breaks)
+            patch(exit.branch, instructions_.len());
     }
-    auto conditional_loop(const StatementData &data, Span span) -> bool {
+    auto control_jump(bool break_, const Option<JsString> &target, Span span) -> bool {
+        for (auto i = controls_.len(); i != usize();) {
+            auto &control = controls_[--i];
+            bool matches = target.is_none() && control.iteration;
+            if (target.is_some())
+                for (const auto &label : control.labels)
+                    matches |= label == *target;
+            if (!matches || (!break_ && !control.iteration))
+                continue;
+            auto &branches = break_ ? control.breaks : control.continues;
+            if (control.finally_depth == finally_depth_ && control.completion == completion_) {
+                reset_slots(control.scope_size, span);
+                branches.push(ControlExit{emit(Op::Jump, span), {}});
+            } else {
+                auto leave = leave_with_completion(control.completion, span);
+                if (leave.is_none())
+                    return false;
+                Vec<usize> reset;
+                for (auto slot = visible_.len(); slot > control.scope_size;)
+                    reset.push(usize(visible_[--slot]));
+                branches.push(ControlExit{*leave, rstd::move(reset)});
+            }
+            return true;
+        }
+        return false;
+    }
+    auto conditional_loop(const StatementData &data, Span span, Vec<JsString> labels = {}) -> bool {
         const auto &loop = data.as_Loop();
         const auto outer = begin_loop_completion(span);
-        loops_.push(Loop{visible_.len(), {}, {}});
+        push_control(rstd::move(labels), true);
         const auto begin = instructions_.len();
         if (loop.do_first && !statement(loop.body))
             return false;
@@ -478,11 +538,11 @@ class BodyCompiler {
             return false;
         emit(Op::Jump, span, begin);
         patch(end, instructions_.len());
-        finish_loop(test_at);
+        finish_control(Some(usize(test_at)));
         end_loop_completion(outer, span);
         return true;
     }
-    auto for_loop(const StatementData &data, Span span) -> bool {
+    auto for_loop(const StatementData &data, Span span, Vec<JsString> labels = {}) -> bool {
         const auto &loop = data.as_For();
         const auto outer = visible_.len();
         if (!enter_scope(loop.scope, span))
@@ -493,7 +553,7 @@ class BodyCompiler {
             return false;
         completion_ = outer_completion;
         begin_loop_completion(span);
-        loops_.push(Loop{visible_.len(), {}, {}});
+        push_control(rstd::move(labels), true);
         const auto test_at = instructions_.len();
         Option<usize> end;
         if (loop.test.is_some()) {
@@ -512,9 +572,29 @@ class BodyCompiler {
         emit(Op::Jump, span, test_at);
         if (end.is_some())
             patch(*end, instructions_.len());
-        finish_loop(update_at);
+        finish_control(Some(usize(update_at)));
         leave_scope(outer, span);
         end_loop_completion(outer_completion, span);
+        return true;
+    }
+    auto labeled_statement(const Statement &labeled) -> bool {
+        Vec<JsString> labels;
+        const auto *node = &labeled;
+        StatementId body{};
+        while (node->data.is_Label()) {
+            const auto &label = node->data.as_Label();
+            labels.push(JsString(label.name));
+            body = label.body;
+            node = &script_.statement(body);
+        }
+        if (node->data.is_Loop())
+            return conditional_loop(node->data, node->span, rstd::move(labels));
+        if (node->data.is_For())
+            return for_loop(node->data, node->span, rstd::move(labels));
+        push_control(rstd::move(labels), false);
+        if (!statement(body))
+            return false;
+        finish_control();
         return true;
     }
     auto if_statement(const StatementData &data, Span span) -> bool {
@@ -536,20 +616,7 @@ class BodyCompiler {
         patch(end, instructions_.len());
         return true;
     }
-    auto try_statement(const StatementData &data, Span span) -> bool {
-        const auto &attempt = data.as_Try();
-        if (attempt.handler.is_none() || attempt.finalizer.is_some())
-            return false;
-        clear_completion(span);
-        const auto start = instructions_.len();
-        const auto first_slot = slots_.len();
-        if (!statement(attempt.body))
-            return false;
-        const auto end = instructions_.len();
-        if (start == end)
-            return true;
-        const auto skip = emit(Op::Jump, span);
-        handlers_.push(ExceptionHandler{start, end, instructions_.len()});
+    void clear_protected_slots(usize first_slot, Span span) {
         for (auto slot = first_slot; slot < slots_.len(); ++slot) {
             if (slots_[slot].kind == SlotKind::Var) {
                 constant(Value{}, span);
@@ -559,8 +626,15 @@ class BodyCompiler {
                 emit(Op::ResetSlot, span, slot);
             }
         }
+    }
+    auto catch_statement(const CatchClause &handler, usize start, usize end, usize first_slot,
+                         Span span) -> bool {
+        if (start == end)
+            return true;
+        const auto skip = emit(Op::Jump, span);
+        handlers_.push(ExceptionHandler{start, end, instructions_.len()});
+        clear_protected_slots(first_slot, span);
         clear_completion(span);
-        const auto &handler = *attempt.handler;
         const auto visible_size = visible_.len();
         const auto previous_catch = catch_slot_active_;
         if (handler.parameter.is_some()) {
@@ -581,6 +655,42 @@ class BodyCompiler {
         catch_slot_active_ = previous_catch;
         leave_scope(visible_size, span);
         patch(skip, instructions_.len());
+        return true;
+    }
+    auto try_statement(const StatementData &data, Span span) -> bool {
+        const auto &attempt = data.as_Try();
+        clear_completion(span);
+        const auto start = instructions_.len();
+        const auto first_slot = slots_.len();
+        if (attempt.finalizer.is_some())
+            ++finally_depth_;
+        if (!statement(attempt.body))
+            return false;
+        const auto try_end = instructions_.len();
+        if (attempt.handler.is_some() &&
+            !catch_statement(*attempt.handler, start, try_end, first_slot, span))
+            return false;
+        if (attempt.finalizer.is_none())
+            return true;
+        const auto outer_completion = completion_;
+        auto leave = leave_with_completion(outer_completion, span);
+        if (leave.is_none())
+            return false;
+        const auto cleanup = instructions_.len();
+        clear_protected_slots(first_slot, span);
+        if (outer_completion.is_some()) {
+            completion_ = Some(new_completion_slot());
+            clear_completion(span);
+        }
+        if (!statement(*attempt.finalizer))
+            return false;
+        clear_completion(span);
+        emit(Op::EndFinally, span);
+        const auto after = instructions_.len();
+        handlers_.push(ExceptionHandler{start, cleanup, cleanup, after});
+        patch(*leave, after);
+        completion_ = outer_completion;
+        --finally_depth_;
         return true;
     }
     auto statement(StatementId id) -> bool {
@@ -633,10 +743,12 @@ class BodyCompiler {
             return for_loop(data, span);
         case StatementData::Tag::Try:
             return try_statement(data, span);
+        case StatementData::Tag::Label:
+            return labeled_statement(statement_node);
         case StatementData::Tag::Break:
-            return data.as_Break().target.is_none() && loop_jump(true, span);
+            return control_jump(true, data.as_Break().target, span);
         case StatementData::Tag::Continue:
-            return data.as_Continue().target.is_none() && loop_jump(false, span);
+            return control_jump(false, data.as_Continue().target, span);
         case StatementData::Tag::Function:
             if (!uses_local_slots())
                 for (const auto &declaration : root_scope().functions)

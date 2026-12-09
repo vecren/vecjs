@@ -45,8 +45,11 @@ enum class Op {
     Jump,
     JumpIfFalse,
     JumpIfNullish,
+    Leave,
+    EndFinally,
     Await,
     Yield,
+    YieldStar,
     Return,
     Throw,
 };
@@ -62,6 +65,10 @@ struct ExceptionHandler {
     usize begin;
     usize end;
     usize target;
+    usize finally_end{};
+
+    auto is_finally() const -> bool { return finally_end != usize(); }
+    auto in_finally(usize pc) const -> bool { return target <= pc && pc < finally_end; }
 };
 
 enum class SuspensionMode { None, Await, Yield, AsyncGenerator };
@@ -92,6 +99,7 @@ enum class Operand {
     Relation,
     Compound,
     Target,
+    LeaveTarget,
 };
 
 struct InstructionInfo {
@@ -143,8 +151,11 @@ constexpr InstructionInfo instruction_info[] = {
     {"Jump"_str, Operand::Target, usize(0), usize(0), InstructionInfo::Flow::Jump},
     {"JumpIfFalse"_str, Operand::Target, usize(1), usize(0), InstructionInfo::Flow::Branch},
     {"JumpIfNullish"_str, Operand::Target, usize(1), usize(0), InstructionInfo::Flow::Branch},
+    {"Leave"_str, Operand::LeaveTarget, usize(1), usize(0), InstructionInfo::Flow::Jump},
+    {"EndFinally"_str, Operand::None, usize(0), usize(0), InstructionInfo::Flow::Exit},
     {"Await"_str, Operand::None, usize(1), usize(1)},
     {"Yield"_str, Operand::None, usize(1), usize(1)},
+    {"YieldStar"_str, Operand::None, usize(1), usize(1)},
     {"Return"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Exit},
     {"Throw"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Exit},
 };
@@ -277,7 +288,7 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     auto info = instruction_info[static_cast<unsigned>(instruction.op)];
     auto operand = instruction.operand;
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
-        instruction.flags != 0)
+        info.operand != Operand::LeaveTarget && instruction.flags != 0)
         return false;
     switch (info.operand) {
     case Operand::None:
@@ -305,6 +316,12 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
         return operator_name(info.operand, operand).is_some();
     case Operand::Target:
         return operand < instructions;
+    case Operand::LeaveTarget: {
+        auto slot = usize(instruction.flags);
+        return operand < instructions &&
+               (slot == usize() ||
+                (slot <= slots.len() && slots[slot - usize(1)].kind == SlotKind::Var));
+    }
     }
     return false;
 }
@@ -333,22 +350,48 @@ auto protects(const ExceptionHandler &handler, usize pc) -> bool {
 struct HandlerTable {
     Vec<ExceptionHandler> entries;
     Vec<Option<usize>> by_pc;
+    Vec<Option<usize>> parents;
+    Vec<Option<usize>> cleanup_by_pc;
 
     auto covering(usize pc) const -> Option<usize> {
         if (pc >= by_pc.len())
             return None();
         return by_pc[pc];
     }
+
+    auto cleanup(usize pc) const -> const ExceptionHandler * {
+        if (pc >= cleanup_by_pc.len() || cleanup_by_pc[pc].is_none())
+            return nullptr;
+        return &entries[*cleanup_by_pc[pc]];
+    }
+
+    auto transfer(usize origin, bool can_catch, Option<usize> target) const
+        -> const ExceptionHandler * {
+        for (auto index = covering(origin); index.is_some(); index = parents[*index]) {
+            const auto &handler = entries[*index];
+            if (target.is_some() && protects(handler, *target))
+                break;
+            if (handler.is_finally() || can_catch)
+                return &handler;
+        }
+        return nullptr;
+    }
 };
 
-auto build_handlers(const Source &source, usize length, Vec<ExceptionHandler> entries)
-    -> Result<HandlerTable, Diagnostic> {
+auto build_handlers(const Source &source, slice<Instruction> instructions,
+                    Vec<ExceptionHandler> entries) -> Result<HandlerTable, Diagnostic> {
     if (entries.is_empty())
         return Ok(HandlerTable{});
+    const auto length = instructions.len();
     for (const auto &handler : entries) {
         if (handler.begin >= handler.end || handler.end > length || handler.target == usize() ||
             handler.target >= length || protects(handler, handler.target))
             return Err(invalid(source, {}, "invalid bytecode exception handler"_str));
+        if (handler.is_finally() &&
+            (handler.target < handler.end || handler.finally_end <= handler.target ||
+             handler.finally_end > length ||
+             instructions[handler.finally_end - usize(1)].op != Op::EndFinally))
+            return Err(invalid(source, {}, "invalid bytecode finally region"_str));
     }
 
     rstd::slice_::sort_unstable_by(entries.deref_mut(),
@@ -357,9 +400,11 @@ auto build_handlers(const Source &source, usize length, Vec<ExceptionHandler> en
                                            return left.begin < right.begin;
                                        return right.end < left.end;
                                    });
-    HandlerTable table{rstd::move(entries), {}};
+    HandlerTable table{rstd::move(entries), {}, {}, {}};
     table.by_pc.resize(length, None<usize>());
+    table.parents.resize(table.entries.len(), None<usize>());
     Vec<usize> active;
+    Vec<usize> cleanups;
     usize next{};
     for (usize pc{}; pc < length; ++pc) {
         while (!active.is_empty() && table.entries[active[active.len() - usize(1)]].end == pc)
@@ -370,7 +415,10 @@ auto build_handlers(const Source &source, usize length, Vec<ExceptionHandler> en
                 const auto &inner = table.entries[next];
                 if (inner.end > outer.end || (inner.end == outer.end && inner.begin == outer.begin))
                     return Err(invalid(source, {}, "overlapping bytecode exception handlers"_str));
+                table.parents[next] = Some(usize(active[active.len() - usize(1)]));
             }
+            if (table.entries[next].is_finally())
+                cleanups.push(usize(next));
             active.push(usize(next));
             ++next;
         }
@@ -379,12 +427,47 @@ auto build_handlers(const Source &source, usize length, Vec<ExceptionHandler> en
     }
 
     for (const auto &handler : table.entries) {
-        auto covering = table.covering(handler.target);
-        if (covering.is_some()) {
+        for (auto covering = table.covering(handler.target); covering.is_some();
+             covering = table.parents[*covering]) {
             const auto &outer = table.entries[*covering];
+            if (handler.is_finally() && handler.target == outer.begin)
+                continue;
             if (outer.begin > handler.begin || outer.end < handler.end)
                 return Err(
                     invalid(source, {}, "bytecode handler enters another protected range"_str));
+        }
+    }
+    if (!cleanups.is_empty()) {
+        rstd::slice_::sort_unstable_by(cleanups.deref_mut(), [&](usize left, usize right) {
+            return table.entries[left].target < table.entries[right].target;
+        });
+        table.cleanup_by_pc.resize(length, None<usize>());
+        active.clear();
+        next = usize();
+        for (usize pc{}; pc < length; ++pc) {
+            while (!active.is_empty() &&
+                   table.entries[active[active.len() - usize(1)]].finally_end == pc)
+                active.pop();
+            if (next < cleanups.len() && table.entries[cleanups[next]].target == pc) {
+                auto index = cleanups[next++];
+                const auto &entry = table.entries[index];
+                if ((next < cleanups.len() && table.entries[cleanups[next]].target == pc) ||
+                    (!active.is_empty() &&
+                     entry.finally_end >=
+                         table.entries[active[active.len() - usize(1)]].finally_end))
+                    return Err(invalid(source, {}, "overlapping bytecode finally regions"_str));
+                active.push(usize(index));
+            }
+            if (!active.is_empty())
+                table.cleanup_by_pc[pc] = Some(usize(active[active.len() - usize(1)]));
+        }
+        for (const auto &handler : table.entries) {
+            const auto *enclosing =
+                table.cleanup(handler.is_finally() ? handler.target - usize(1) : handler.target);
+            if (enclosing && enclosing->in_finally(handler.target) &&
+                (!enclosing->in_finally(handler.begin) ||
+                 !enclosing->in_finally(handler.end - usize(1))))
+                return Err(invalid(source, {}, "bytecode handler enters a finally region"_str));
         }
     }
     return Ok(rstd::move(table));
@@ -423,7 +506,9 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         suspension == SuspensionMode::Await || suspension == SuspensionMode::AsyncGenerator;
     const bool can_yield =
         suspension == SuspensionMode::Yield || suspension == SuspensionMode::AsyncGenerator;
+    usize instruction_pc{};
     for (auto instruction : instructions) {
+        auto pc = instruction_pc++;
         if (instruction.span.begin > instruction.span.end ||
             instruction.span.end > source.text().length())
             return Err(invalid(source, {}, "invalid bytecode source span"_str));
@@ -431,10 +516,17 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             !is_valid_operand(instruction, slots, constants, instructions.len()))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
         if ((instruction.op == Op::Await && !can_await) ||
-            (instruction.op == Op::Yield && !can_yield) ||
+            ((instruction.op == Op::Yield || instruction.op == Op::YieldStar) && !can_yield) ||
             (instruction.op == Op::TailCall && suspension != SuspensionMode::None))
             return Err(
                 invalid(source, instruction.span, "invalid bytecode suspension instruction"_str));
+        if (instruction.op == Op::EndFinally) {
+            const auto *region = table.cleanup(pc);
+            if (!region || region->finally_end != pc + usize(1))
+                return Err(invalid(source, instruction.span, "EndFinally outside its region"_str));
+        }
+        if (instruction.op == Op::TailCall && table.covering(pc).is_some())
+            return Err(invalid(source, instruction.span, "tail call in protected bytecode"_str));
     }
 
     Vec<Option<StackDepth>> heights;
@@ -447,13 +539,18 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
     if (!table.entries.is_empty()) {
         catches.resize(instructions.len(), false);
         for (const auto &handler : table.entries) {
-            if (catches[handler.target])
+            const auto height = handler.is_finally() ? StackDepth{} : StackDepth{usize(1), usize()};
+            if (catches[handler.target]) {
+                if (*heights[handler.target] != height)
+                    return Err(invalid(source, {}, "incompatible bytecode handler entries"_str));
                 continue;
+            }
             catches[handler.target] = true;
-            heights[handler.target] = Some(StackDepth{usize(1), usize()});
+            heights[handler.target] = Some(StackDepth(height));
             pending.push(usize(handler.target));
+            if (!handler.is_finally())
+                maximum.values = usize(1);
         }
-        maximum.values = usize(1);
     }
     while (!pending.is_empty()) {
         auto pc = pending.pop().unwrap();
@@ -471,17 +568,28 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             maximum.values = after.values;
         if (after.references > maximum.references)
             maximum.references = after.references;
-        if (info.flow == InstructionInfo::Flow::Exit) {
-            if (after != StackDepth{})
-                return Err(invalid(source, instruction.span, "unbalanced bytecode exit"_str));
+        if ((info.flow == InstructionInfo::Flow::Exit || instruction.op == Op::Leave) &&
+            after != StackDepth{})
+            return Err(invalid(source, instruction.span, "unbalanced bytecode exit"_str));
+        if (info.flow == InstructionInfo::Flow::Exit)
             continue;
-        }
         auto reach = [&](usize target) -> Result<rstd::empty, Diagnostic> {
             if (target >= instructions.len())
                 return Err(invalid(source, instruction.span, "bytecode falls through"_str));
             if (!catches.is_empty() && catches[target])
                 return Err(
                     invalid(source, instruction.span, "normal edge enters bytecode handler"_str));
+            const auto *from_cleanup = table.cleanup(pc);
+            const auto *to_cleanup = table.cleanup(target);
+            if (instruction.op == Op::Leave) {
+                if (to_cleanup && !to_cleanup->in_finally(pc))
+                    return Err(
+                        invalid(source, instruction.span, "Leave enters a finally region"_str));
+            } else if (from_cleanup != to_cleanup ||
+                       table.transfer(pc, false, Some(usize(target)))) {
+                return Err(
+                    invalid(source, instruction.span, "normal edge crosses a finally region"_str));
+            }
             if (after != StackDepth{}) {
                 auto covering = table.covering(target);
                 if (covering.is_some() && !protects(table.entries[*covering], pc))
@@ -633,7 +741,7 @@ class Code {
                        SuspensionMode suspension = SuspensionMode::None)
         -> Result<Rc<Code>, Diagnostic> {
         auto handler_table =
-            rstd_try(build_handlers(source, instructions.len(), rstd::move(handlers)));
+            rstd_try(build_handlers(source, instructions.as_slice(), rstd::move(handlers)));
         auto maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
                                        slots.as_slice(), handler_table, suspension));
         // Instruction compaction does not yet remap protected ranges or handler targets.
@@ -662,15 +770,25 @@ class Code {
             return None();
         return Some(usize(handler_table_.entries[*index].target));
     }
+    auto transfer_handler(usize pc, bool can_catch, Option<usize> target) const
+        -> const ExceptionHandler * {
+        return handler_table_.transfer(pc, can_catch, target);
+    }
 };
 
 auto disassemble(const Code &code) -> String {
     auto output = rstd::format("slots: {}, max stack: {}, max references: {}\n", code.slots().len(),
                                code.max_stack(), code.max_references());
-    for (const auto &handler : code.handlers())
-        output.push_str(
-            rstd::format("handler [{}:{}) -> {}\n", handler.begin, handler.end, handler.target)
-                .as_str());
+    for (const auto &handler : code.handlers()) {
+        if (handler.is_finally())
+            output.push_str(rstd::format("finally [{}:{}) -> [{}:{})\n", handler.begin, handler.end,
+                                         handler.target, handler.finally_end)
+                                .as_str());
+        else
+            output.push_str(
+                rstd::format("handler [{}:{}) -> {}\n", handler.begin, handler.end, handler.target)
+                    .as_str());
+    }
     usize pc{};
     for (auto instruction : code.instructions()) {
         auto info = instruction_info[static_cast<unsigned>(instruction.op)];
@@ -699,6 +817,11 @@ auto disassemble(const Code &code) -> String {
         case Operand::Target:
         case Operand::Constant:
             output.push_str(rstd::format(" {}", instruction.operand).as_str());
+            break;
+        case Operand::LeaveTarget:
+            output.push_str(rstd::format(" {}", instruction.operand).as_str());
+            if (instruction.flags != 0)
+                output.push_str(rstd::format(" slot={}", u32(instruction.flags - 1)).as_str());
             break;
         case Operand::NameConstant: {
             const auto &name = code.constants()[instruction.operand].as_String().value;
