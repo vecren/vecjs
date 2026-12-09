@@ -7,6 +7,7 @@ import :execution.bytecode.code;
 import :execution.completion;
 import :execution.context.data;
 import :execution.environment.reference;
+import :execution.interpreter.request;
 import :execution.interpreter.suspension;
 import :core.array.iterator.record;
 import :parse.ast;
@@ -48,11 +49,15 @@ class Frame {
     Vec<Reference> references_;
     Vec<PendingExit> pending_exits_;
     Vec<Option<LoopIterator>> iterators_;
+    Vec<EnvironmentId> scopes_;
+    Option<EnvironmentId> outer_scope_;
     usize pc_{};
     Option<ExecutionSuspension> suspension_;
     Option<Completion> received_;
     Option<Delegation> delegation_;
     Option<IteratorAwait> iterator_await_;
+    Option<BindingRequest> binding_;
+    Option<Completion> binding_result_;
     bool awaiting_yield_return_{};
 
     auto operand(usize depth) const -> const Value & { return values_[values_.len() - depth]; }
@@ -69,13 +74,29 @@ class Frame {
 
     auto pending_exit() -> PendingExit & { return pending_exits_[pending_exits_.len() - usize(1)]; }
 
-    auto finish_iterator_step(usize slot, usize done, Completion result) -> Completion {
+    template <class Context> void restore_scope(Context &context) {
+        context.set_lexical(scopes_.is_empty() ? *outer_scope_ : scopes_[scopes_.len() - usize(1)]);
+    }
+    template <class Context> void jump(Context &context, usize target) {
+        if (!scopes_.is_empty()) {
+            auto depth = usize(code_->instructions()[target].scope_depth);
+            if (depth < scopes_.len()) {
+                scopes_.truncate(depth);
+                restore_scope(context);
+            }
+        }
+        pc_ = target;
+    }
+
+    template <class Context>
+    auto finish_iterator_step(Context &context, usize slot, usize done, Completion result)
+        -> Completion {
         auto &iterator = iterators_[slot];
         if (result.abrupt() || result.value().is_none()) {
             iterator = None();
             if (result.abrupt())
                 return result;
-            pc_ = done;
+            jump(context, done);
         } else {
             iterator->current = Some(Value(*result.value()));
         }
@@ -105,10 +126,12 @@ class Frame {
         }
         if (!received.abrupt())
             received = rstd_try(context.async_iterator_value(*received.value(), span));
-        return Ok(finish_iterator_step(action.slot, action.done, rstd::move(received)));
+        return Ok(finish_iterator_step(context, action.slot, action.done, rstd::move(received)));
     }
 
-    auto transfer(Completion &completion, Option<Destination> destination = None()) -> bool {
+    template <class Context>
+    auto transfer(Context &context, Completion &completion,
+                  Option<Destination> destination = None()) -> bool {
         if (!completion.abrupt() && destination.is_none())
             return false;
         const auto target = destination.is_some() ? Some(usize(destination->pc)) : None<usize>();
@@ -130,7 +153,7 @@ class Frame {
         } else if (destination->slot != 0) {
             values_[usize(destination->slot - 1)] = *completion.value();
         }
-        pc_ = next_pc;
+        jump(context, next_pc);
         return true;
     }
 
@@ -363,21 +386,21 @@ class Frame {
                 break;
             }
             case Op::Jump:
-                pc_ = argument;
+                jump(context, argument);
                 break;
             case Op::JumpIfFalse:
                 if (!pop().to_boolean())
-                    pc_ = argument;
+                    jump(context, argument);
                 break;
             case Op::JumpIfNullish: {
                 auto condition = pop();
                 if (condition.is_Null() || condition.is_Undefined())
-                    pc_ = argument;
+                    jump(context, argument);
                 break;
             }
             case Op::Leave: {
                 auto completion = Completion::normal(pop());
-                transfer(completion, Some(Destination{argument, instruction.flags}));
+                transfer(context, completion, Some(Destination{argument, instruction.flags}));
                 break;
             }
             case Op::EndFinally: {
@@ -388,7 +411,7 @@ class Frame {
                 auto pending = pending_exits_.pop().unwrap();
                 if (!pending.destination.is_some())
                     return Ok(rstd::move(pending.completion));
-                transfer(pending.completion, rstd::move(pending.destination));
+                transfer(context, pending.completion, rstd::move(pending.destination));
                 break;
             }
             case Op::IteratorOpen: {
@@ -418,7 +441,7 @@ class Frame {
                     await_iterator(IteratorAwait{slot, argument, false}, *step.value());
                     return Ok(Completion::normal());
                 }
-                auto result = finish_iterator_step(slot, argument, rstd::move(step));
+                auto result = finish_iterator_step(context, slot, argument, rstd::move(step));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 break;
@@ -454,6 +477,25 @@ class Frame {
                 }
                 break;
             }
+            case Op::EnterScope:
+            case Op::EnterCatch: {
+                if (outer_scope_.is_none())
+                    outer_scope_ = Some(context.snapshot().lexical);
+                auto environment = instruction.op == Op::EnterScope
+                                       ? context.enter_scope(code_->script(), ScopeId{argument},
+                                                             instruction.flags != 0)
+                                       : context.enter_catch(code_->script(), PatternId{argument});
+                scopes_.push(rstd::move(environment));
+                break;
+            }
+            case Op::ExitScope:
+                (void)scopes_.pop();
+                restore_scope(context);
+                break;
+            case Op::BindPattern:
+                binding_ = Some(BindingRequest{code_->script(), PatternId{argument},
+                                               context.snapshot(), pop(), instruction.flags != 0});
+                return Ok(Completion::normal());
             case Op::Return:
                 return Ok(Completion::return_(pop()));
             case Op::Throw:
@@ -521,6 +563,9 @@ class Frame {
         suspension_ = None();
         received_ = Some(rstd::move(completion));
     }
+    auto has_binding() const -> bool { return binding_.is_some(); }
+    auto take_binding() -> BindingRequest { return binding_.take().unwrap(); }
+    void resume_binding(Completion result) { binding_result_ = Some(rstd::move(result)); }
 
     template <class V, class E> void trace(V &value, E &environment) const {
         for (const auto &slot : values_)
@@ -546,23 +591,38 @@ class Frame {
             else
                 delegation_->as_Async().data.trace(value);
         }
+        if (outer_scope_.is_some())
+            environment(*outer_scope_);
+        for (auto scope : scopes_)
+            environment(scope);
+        if (binding_.is_some())
+            binding_->trace(value, environment);
+        if (binding_result_.is_some())
+            binding_result_->trace(value);
     }
 
   private:
     template <class Context> auto run_frame(Context &context) -> Result<Completion, Diagnostic> {
-        rstd_assert(!suspended());
+        rstd_assert(!suspended() && !has_binding());
+        if (!scopes_.is_empty())
+            restore_scope(context);
+        if (binding_result_.is_some()) {
+            auto completion = binding_result_.take().unwrap();
+            if (completion.abrupt() && !transfer(context, completion))
+                return Ok(rstd::move(completion));
+        }
         if (received_.is_some()) {
             auto received = received_.take().unwrap();
             if (iterator_await_.is_some()) {
                 rstd_try(context.tick(span()));
                 auto completion = rstd_try(resume_iterator(context, rstd::move(received), span()));
-                if (completion.abrupt() && !transfer(completion))
+                if (completion.abrupt() && !transfer(context, completion))
                     return Ok(rstd::move(completion));
             } else if (delegation_.is_some()) {
                 rstd_try(context.tick(span()));
                 auto completion =
                     rstd_try(advance_delegation(context, rstd::move(received), span()));
-                if ((completion.abrupt() && !transfer(completion)) || suspended())
+                if ((completion.abrupt() && !transfer(context, completion)) || suspended())
                     return Ok(rstd::move(completion));
             } else {
                 const bool awaited_return = awaiting_yield_return_;
@@ -571,7 +631,7 @@ class Frame {
                     auto value = received.value().is_some() ? *received.value() : Value{};
                     if (awaited_return) {
                         auto completion = Completion::return_(rstd::move(value));
-                        if (!transfer(completion))
+                        if (!transfer(context, completion))
                             return Ok(rstd::move(completion));
                     } else {
                         push(rstd::move(value));
@@ -583,14 +643,14 @@ class Frame {
                         Some(ExecutionSuspension{*received.value(), false, SuspensionKind::Await});
                     awaiting_yield_return_ = true;
                     return Ok(Completion::normal());
-                } else if (!transfer(received)) {
+                } else if (!transfer(context, received)) {
                     return Ok(rstd::move(received));
                 }
             }
         }
         for (;;) {
             auto completion = rstd_try(dispatch(context));
-            if (!transfer(completion))
+            if (!transfer(context, completion))
                 return Ok(rstd::move(completion));
         }
     }
@@ -613,6 +673,7 @@ class Execution {
     ExecutionContext context_;
     bool script_body_;
     bool started_{};
+    bool resuming_{};
 
   public:
     Execution(rstd::rc::Rc<Code> code, ExecutionContext context, bool script_body = false)
@@ -624,9 +685,16 @@ class Execution {
     auto source() const -> const Source & { return code_->source(); }
     auto script_body() const -> bool { return script_body_; }
     auto started() const -> bool { return started_; }
+    auto resuming() const -> bool { return resuming_; }
     auto suspended() const -> bool { return frame_.suspended(); }
     auto suspension() const -> ExecutionSuspension { return frame_.suspension(); }
-    void resume(Completion completion) { frame_.resume(rstd::move(completion)); }
+    void resume(Completion completion) {
+        resuming_ = true;
+        frame_.resume(rstd::move(completion));
+    }
+    auto has_binding() const -> bool { return frame_.has_binding(); }
+    auto take_binding() -> BindingRequest { return frame_.take_binding(); }
+    void resume_binding(Completion completion) { frame_.resume_binding(rstd::move(completion)); }
     void set_parameter(usize slot, Value value) { frame_.set_parameter(slot, rstd::move(value)); }
 
     template <class V, class E> void trace(V &value, E &environment) const {
@@ -636,6 +704,7 @@ class Execution {
 
     template <class Context> auto run(Context &context) -> Result<Completion, Diagnostic> {
         started_ = true;
+        resuming_ = false;
         return frame_.run(context);
     }
 };

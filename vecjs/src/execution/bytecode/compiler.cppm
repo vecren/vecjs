@@ -25,6 +25,10 @@ class BodyCompiler {
         Vec<ControlExit> breaks;
         Vec<ControlExit> continues;
     };
+    struct ScopeMark {
+        usize slots;
+        unsigned depth;
+    };
 
     const Script &script_;
     Option<FunctionId> function_;
@@ -39,6 +43,9 @@ class BodyCompiler {
     Option<usize> completion_;
     SuspensionMode suspension_mode_{SuspensionMode::None};
     bool function_environment_{};
+    bool managed_scopes_{};
+    bool retry_environments_{};
+    unsigned scope_depth_{};
     unsigned finally_depth_{};
     unsigned depth_{};
 
@@ -52,7 +59,7 @@ class BodyCompiler {
 
     auto emit(Op op, Span span, usize operand = {}, unsigned flags = 0) -> usize {
         const auto pc = instructions_.len();
-        instructions_.push(Instruction{op, operand, span, flags});
+        instructions_.push(Instruction{op, operand, span, flags, scope_depth_});
         return pc;
     }
     void patch(usize branch, usize target) { instructions_[branch].operand = target; }
@@ -95,11 +102,35 @@ class BodyCompiler {
         visible_.push(slots_.len());
         slots_.push(Slot{JsString(name), kind});
     }
+    auto scope_mark() const -> ScopeMark { return {visible_.len(), scope_depth_}; }
+    void enter_environment(Op op, usize id, Span span, unsigned flags = 0) {
+        emit(op, span, id, flags);
+        ++scope_depth_;
+    }
+    void leave_environment(Span span) {
+        emit(Op::ExitScope, span);
+        --scope_depth_;
+    }
+    auto require_binding_context() -> bool {
+        if (managed_scopes_)
+            return true;
+        retry_environments_ = true;
+        return false;
+    }
+    void bind_pattern(PatternId pattern, bool initialize, Span span) {
+        emit(Op::BindPattern, span, pattern.index, initialize ? 1 : 0);
+    }
     auto enter_scope(ScopeId id, Span span, bool local_bindings = false) -> bool {
         const auto &scope = script_.scope(id);
-        if (!scope.functions.is_empty() ||
-            (!uses_local_slots() && !local_bindings && !scope.lexical_names.is_empty()))
+        if (!scope.functions.is_empty())
             return false;
+        if (managed_scopes_) {
+            if (!scope.lexical_names.is_empty())
+                enter_environment(Op::EnterScope, id.index, span);
+            return true;
+        }
+        if (!uses_local_slots() && !local_bindings && !scope.lexical_names.is_empty())
+            return require_binding_context();
         for (const auto &binding : scope.lexical_names) {
             if (binding.kind != DeclarationKind::Let && binding.kind != DeclarationKind::Const)
                 return false;
@@ -114,9 +145,11 @@ class BodyCompiler {
         for (auto i = visible_.len(); i > scope_size;)
             emit(Op::ResetSlot, span, visible_[--i]);
     }
-    void leave_scope(usize scope_size, Span span) {
-        reset_slots(scope_size, span);
-        visible_.truncate(scope_size);
+    void leave_scope(ScopeMark scope, Span span) {
+        if (scope.depth < scope_depth_)
+            leave_environment(span);
+        reset_slots(scope.slots, span);
+        visible_.truncate(scope.slots);
     }
 
     auto new_completion_slot() -> usize {
@@ -396,6 +429,14 @@ class BodyCompiler {
         }
         case ExpressionData::Tag::Assignment:
             return assign(data, span);
+        case ExpressionData::Tag::Destructure: {
+            const auto &assignment = data.as_Destructure();
+            if (!require_binding_context() || !expression(assignment.value))
+                return false;
+            emit(Op::Dup, span);
+            bind_pattern(assignment.pattern, false, span);
+            return true;
+        }
         case ExpressionData::Tag::Update: {
             const auto &update = data.as_Update();
             const auto &target = unwrap_parentheses(update.target);
@@ -436,14 +477,24 @@ class BodyCompiler {
             return false;
         const bool is_var = variable.kind == DeclarationKind::Var;
         for (const auto &declaration : variable.declarations) {
+            if (is_var && declaration.initializer.is_none())
+                continue;
             const auto &pattern = script_.pattern(declaration.pattern).data;
-            if (!pattern.is_Target())
-                return false;
+            if (!pattern.is_Target() || (!is_var && managed_scopes_)) {
+                if (!require_binding_context())
+                    return false;
+                if (declaration.initializer.is_some()) {
+                    if (!expression(*declaration.initializer))
+                        return false;
+                } else {
+                    constant(Value{}, span);
+                }
+                bind_pattern(declaration.pattern, !is_var, span);
+                continue;
+            }
             const auto &target = unwrap_parentheses(pattern.as_Target().expression);
             if (!target.data.is_Identifier())
                 return false;
-            if (is_var && declaration.initializer.is_none())
-                continue;
             const auto &name = target.data.as_Identifier().name;
             const auto slot = find_slot(name, is_var ? function_slots_ : visible_.len());
             if (slot.is_none() &&
@@ -546,7 +597,9 @@ class BodyCompiler {
     }
     auto for_loop(const StatementData &data, Span span, Vec<JsString> labels = {}) -> bool {
         const auto &loop = data.as_For();
-        const auto outer = visible_.len();
+        if (managed_scopes_ && !script_.scope(loop.scope).lexical_names.is_empty())
+            return false;
+        const auto outer = scope_mark();
         if (!enter_scope(loop.scope, span))
             return false;
         const auto outer_completion = completion_;
@@ -581,13 +634,19 @@ class BodyCompiler {
     }
     auto bind_iteration(const ForBinding &binding, usize iterator, Span span) -> bool {
         const bool declaration = binding.is_Declaration();
-        const auto &pattern = script_.pattern(declaration ? binding.as_Declaration().pattern
-                                                          : binding.as_Assignment().pattern);
-        if (!pattern.data.is_Target())
-            return false;
-        const auto &target = unwrap_parentheses(pattern.data.as_Target().expression);
+        const auto id =
+            declaration ? binding.as_Declaration().pattern : binding.as_Assignment().pattern;
+        const auto &pattern = script_.pattern(id);
         const bool initialize =
             declaration && binding.as_Declaration().kind != DeclarationKind::Var;
+        if (!pattern.data.is_Target() || (initialize && managed_scopes_)) {
+            if (!require_binding_context())
+                return false;
+            emit(Op::IteratorValue, span, iterator);
+            bind_pattern(id, initialize, span);
+            return true;
+        }
+        const auto &target = unwrap_parentheses(pattern.data.as_Target().expression);
         const auto slot =
             target_slot(target, declaration && !initialize ? function_slots_ : visible_.len());
         if (slot.is_none() && (initialize || !resolve_target(target)))
@@ -607,19 +666,31 @@ class BodyCompiler {
             (loop.asynchronous && suspension_mode_ != SuspensionMode::Await &&
              suspension_mode_ != SuspensionMode::AsyncGenerator))
             return false;
-        const auto outer = visible_.len();
-        if (!enter_scope(loop.scope, span, true) || !expression(loop.iterable))
+        const auto outer = scope_mark();
+        const bool environment =
+            managed_scopes_ && !script_.scope(loop.scope).lexical_names.is_empty();
+        if (environment)
+            enter_environment(Op::EnterScope, loop.scope.index, span, 1);
+        else if (!enter_scope(loop.scope, span, true))
             return false;
+        if (!expression(loop.iterable))
+            return false;
+        if (environment)
+            leave_environment(span);
         const auto iterator = iterator_slots_++;
         emit(Op::IteratorOpen, span, usize(iterator), loop.asynchronous ? 1 : 0);
         const auto outer_completion = begin_loop_completion(span);
         ++finally_depth_;
         push_control(rstd::move(labels), ControlKind::Iterator);
         const auto start = instructions_.len();
-        reset_slots(outer, span);
+        reset_slots(outer.slots, span);
         const auto done = emit(Op::IteratorStep, span, {}, iterator);
+        if (environment)
+            enter_environment(Op::EnterScope, loop.scope.index, span);
         if (!bind_iteration(loop.binding, usize(iterator), span) || !statement(loop.body))
             return false;
+        if (environment)
+            leave_environment(span);
         emit(Op::Jump, span, start);
         auto control = controls_.pop().unwrap();
         finish_exits(control.continues, Some(usize(start)), false);
@@ -698,22 +769,28 @@ class BodyCompiler {
         handlers_.push(ExceptionHandler{start, end, instructions_.len()});
         clear_protected_slots(first_slot, span);
         clear_completion(span);
-        const auto visible_size = visible_.len();
+        const auto outer = scope_mark();
         if (handler.parameter.is_some()) {
             const auto &pattern = script_.pattern(*handler.parameter);
-            if (!pattern.data.is_Target() || pattern.bound_names.len() != usize(1))
-                return false;
-            const auto &binding = pattern.bound_names[usize{}];
-            const auto slot = slots_.len();
-            add_slot(binding.name, SlotKind::Let);
-            emit(Op::ResetSlot, binding.span, slot);
-            emit(Op::InitSlot, binding.span, slot);
+            if (managed_scopes_ || !pattern.data.is_Target() ||
+                pattern.bound_names.len() != usize(1)) {
+                if (!require_binding_context())
+                    return false;
+                enter_environment(Op::EnterCatch, handler.parameter->index, pattern.span);
+                bind_pattern(*handler.parameter, true, pattern.span);
+            } else {
+                const auto &binding = pattern.bound_names[usize{}];
+                const auto slot = slots_.len();
+                add_slot(binding.name, SlotKind::Let);
+                emit(Op::ResetSlot, binding.span, slot);
+                emit(Op::InitSlot, binding.span, slot);
+            }
         } else {
             emit(Op::Drop, span);
         }
         if (!statement(handler.body))
             return false;
-        leave_scope(visible_size, span);
+        leave_scope(outer, span);
         patch(skip, instructions_.len());
         return true;
     }
@@ -772,7 +849,7 @@ class BodyCompiler {
             return declaration(data, span);
         case StatementData::Tag::Block: {
             const auto &block = data.as_Block();
-            const auto outer = visible_.len();
+            const auto outer = scope_mark();
             if (!enter_scope(block.scope, span) || !statements(block.body.as_slice()))
                 return false;
             leave_scope(outer, span);
@@ -826,16 +903,19 @@ class BodyCompiler {
         auto code = Code::create(script_.source().clone(), rstd::move(instructions_),
                                  rstd::move(constants_), rstd::move(slots_), optimize,
                                  function_environment_, rstd::move(handlers_), suspension_mode_,
-                                 usize(iterator_slots_));
+                                 usize(iterator_slots_),
+                                 managed_scopes_ ? Some(Script(script_)) : None<Script>());
         if (code.is_err())
             return Err(code.unwrap_err());
         return Ok(Some(code.unwrap()));
     }
 
-    auto can_compile_script_scope() const -> bool {
+    auto can_compile_script_scope() -> bool {
+        if (managed_scopes_)
+            return true;
         const auto &scope = script_.global_scope();
         if (!script_.is_module())
-            return scope.lexical_names.is_empty();
+            return scope.lexical_names.is_empty() || require_binding_context();
         // A linked module already owns its imports and hoisted function bindings.
         for (const auto &binding : scope.lexical_names) {
             if (binding.kind == DeclarationKind::Import)
@@ -844,7 +924,7 @@ class BodyCompiler {
             for (const auto &declaration : scope.functions)
                 function |= declaration.name == binding.name;
             if (binding.kind != DeclarationKind::Let || !function)
-                return false;
+                return require_binding_context();
         }
         return true;
     }
@@ -872,8 +952,9 @@ class BodyCompiler {
     }
 
   public:
-    BodyCompiler(const Script &script, Option<FunctionId> function)
-        : script_(script), function_(function) {}
+    BodyCompiler(const Script &script, Option<FunctionId> function, bool managed_scopes = false)
+        : script_(script), function_(function), managed_scopes_(managed_scopes) {}
+    auto needs_binding_context() const -> bool { return retry_environments_; }
 
     auto compile_function(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
         const auto &function = script_.function(*function_);
@@ -899,9 +980,9 @@ class BodyCompiler {
             return Ok(None<Rc<Code>>());
         }
         const auto &scope = root_scope();
-        function_environment_ =
-            !scope.functions.is_empty() || suspension_mode_ != SuspensionMode::None;
-        if (function_environment_ && !scope.lexical_names.is_empty())
+        function_environment_ = managed_scopes_ || !scope.functions.is_empty() ||
+                                suspension_mode_ != SuspensionMode::None;
+        if (function_environment_ && !scope.lexical_names.is_empty() && !require_binding_context())
             return Ok(None<Rc<Code>>());
         if (uses_local_slots() && !layout_slots(function, scope))
             return Ok(None<Rc<Code>>());
@@ -934,12 +1015,20 @@ export namespace vecjs::bytecode {
 
 auto compile(const Script &script, FunctionId function, bool optimize = true)
     -> Result<Option<Rc<Code>>, Diagnostic> {
-    return BodyCompiler(script, Some(FunctionId(function))).compile_function(optimize);
+    BodyCompiler compiler(script, Some(FunctionId(function)));
+    auto compiled = compiler.compile_function(optimize);
+    if (compiled.is_ok() && compiler.needs_binding_context())
+        return BodyCompiler(script, Some(FunctionId(function)), true).compile_function(optimize);
+    return compiled;
 }
 
 auto compile_script(const Script &script, bool optimize = true)
     -> Result<Option<Rc<Code>>, Diagnostic> {
-    return BodyCompiler(script, None()).compile_script(optimize);
+    BodyCompiler compiler(script, None());
+    auto compiled = compiler.compile_script(optimize);
+    if (compiled.is_ok() && compiler.needs_binding_context())
+        return BodyCompiler(script, None(), true).compile_script(optimize);
+    return compiled;
 }
 
 } // namespace vecjs::bytecode

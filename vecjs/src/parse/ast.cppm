@@ -319,11 +319,13 @@ class Script {
         return data_->expressions[id.index];
     }
     auto pattern(PatternId id) const -> const Pattern & { return data_->patterns[id.index]; }
+    auto has_pattern(PatternId id) const -> bool { return id.index < data_->patterns.len(); }
     auto statement(StatementId id) const -> const Statement & {
         return data_->statements[id.index];
     }
     auto statements() const -> slice<StatementId> { return data_->body.as_slice(); }
     auto scope(ScopeId id) const -> const ScopeInfo & { return data_->scopes[id.index]; }
+    auto has_scope(ScopeId id) const -> bool { return id.index < data_->scopes.len(); }
     auto global_scope() const -> const ScopeInfo & { return data_->scopes[usize()]; }
     auto function(FunctionId id) const -> const FunctionInfo & {
         return data_->functions[id.index];

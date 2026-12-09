@@ -51,6 +51,10 @@ enum class Op {
     IteratorStep,
     IteratorValue,
     IteratorClose,
+    EnterScope,
+    EnterCatch,
+    ExitScope,
+    BindPattern,
     Await,
     Yield,
     YieldStar,
@@ -63,6 +67,7 @@ struct Instruction {
     usize operand{};
     Span span{};
     unsigned flags{};
+    unsigned scope_depth{};
 };
 
 struct ExceptionHandler {
@@ -106,6 +111,8 @@ enum class Operand {
     LeaveTarget,
     IteratorSlot,
     IteratorStep,
+    Scope,
+    Pattern,
 };
 
 struct InstructionInfo {
@@ -163,6 +170,10 @@ constexpr InstructionInfo instruction_info[] = {
     {"IteratorStep"_str, Operand::IteratorStep, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"IteratorValue"_str, Operand::IteratorSlot, usize(0), usize(1)},
     {"IteratorClose"_str, Operand::IteratorSlot, usize(0), usize(0)},
+    {"EnterScope"_str, Operand::Scope, usize(0), usize(0)},
+    {"EnterCatch"_str, Operand::Pattern, usize(0), usize(0)},
+    {"ExitScope"_str, Operand::None, usize(0), usize(0)},
+    {"BindPattern"_str, Operand::Pattern, usize(1), usize(0)},
     {"Await"_str, Operand::None, usize(1), usize(1)},
     {"Yield"_str, Operand::None, usize(1), usize(1)},
     {"YieldStar"_str, Operand::None, usize(1), usize(1)},
@@ -294,12 +305,13 @@ auto operator_name(Operand kind, usize operand) -> Option<ref<str>> {
 }
 
 auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> constants,
-                      usize instructions, usize iterator_slots) -> bool {
+                      usize instructions, usize iterator_slots, const Script *script) -> bool {
     auto info = instruction_info[static_cast<unsigned>(instruction.op)];
     auto operand = instruction.operand;
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
         info.operand != Operand::LeaveTarget && info.operand != Operand::IteratorStep &&
-        instruction.op != Op::IteratorOpen && instruction.flags != 0)
+        instruction.op != Op::IteratorOpen && instruction.op != Op::BindPattern &&
+        instruction.op != Op::EnterScope && instruction.flags != 0)
         return false;
     switch (info.operand) {
     case Operand::None:
@@ -337,6 +349,10 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
         return operand < iterator_slots && instruction.flags <= 1;
     case Operand::IteratorStep:
         return operand < instructions && usize(instruction.flags) < iterator_slots;
+    case Operand::Scope:
+        return script && script->has_scope(ScopeId{operand}) && instruction.flags <= 1;
+    case Operand::Pattern:
+        return script && script->has_pattern(PatternId{operand}) && instruction.flags <= 1;
     }
     return false;
 }
@@ -490,7 +506,7 @@ auto build_handlers(const Source &source, slice<Instruction> instructions,
 
 auto verify(const Source &source, slice<Instruction> instructions, slice<Value> constants,
             slice<Slot> slots, const HandlerTable &table, SuspensionMode suspension,
-            usize iterator_slots) -> Result<StackDepth, Diagnostic> {
+            usize iterator_slots, const Script *script) -> Result<StackDepth, Diagnostic> {
     if (instructions.is_empty())
         return Err(invalid(source, {}, "empty bytecode body"_str));
     if (iterator_slots > instructions.len())
@@ -523,6 +539,14 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         suspension == SuspensionMode::Await || suspension == SuspensionMode::AsyncGenerator;
     const bool can_yield =
         suspension == SuspensionMode::Yield || suspension == SuspensionMode::AsyncGenerator;
+    Vec<usize> scope_at;
+    Vec<usize> scope_parent;
+    if (script) {
+        scope_at.reserve(instructions.len());
+        scope_parent.resize(instructions.len() + usize(1), usize());
+    }
+    usize scope{};
+    unsigned scope_depth{};
     usize instruction_pc{};
     for (auto instruction : instructions) {
         auto pc = instruction_pc++;
@@ -530,8 +554,23 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             instruction.span.end > source.text().length())
             return Err(invalid(source, {}, "invalid bytecode source span"_str));
         if (static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::Throw) ||
-            !is_valid_operand(instruction, slots, constants, instructions.len(), iterator_slots))
+            !is_valid_operand(instruction, slots, constants, instructions.len(), iterator_slots,
+                              script))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
+        if (instruction.scope_depth != scope_depth ||
+            (instruction.op == Op::ExitScope && scope_depth == 0))
+            return Err(invalid(source, instruction.span, "invalid bytecode scope depth"_str));
+        if (script) {
+            scope_at.push(usize(scope));
+            if (instruction.op == Op::EnterScope || instruction.op == Op::EnterCatch) {
+                scope_parent[pc + usize(1)] = scope;
+                scope = pc + usize(1);
+                ++scope_depth;
+            } else if (instruction.op == Op::ExitScope) {
+                scope = scope_parent[scope];
+                --scope_depth;
+            }
+        }
         if ((instruction.op == Op::Await && !can_await) ||
             (instruction.op == Op::IteratorOpen && instruction.flags != 0 && !can_await) ||
             ((instruction.op == Op::Yield || instruction.op == Op::YieldStar) && !can_yield) ||
@@ -547,6 +586,26 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             return Err(invalid(source, instruction.span, "IteratorClose outside cleanup"_str));
         if (instruction.op == Op::TailCall && table.covering(pc).is_some())
             return Err(invalid(source, instruction.span, "tail call in protected bytecode"_str));
+    }
+    if (scope_depth != 0)
+        return Err(invalid(source, {}, "unclosed bytecode scope"_str));
+
+    auto scope_encloses = [&](usize outer, usize inner) {
+        auto depth = instructions[inner].scope_depth;
+        const auto target_depth = instructions[outer].scope_depth;
+        auto enclosing = scope_at[inner];
+        for (; depth > target_depth; --depth)
+            enclosing = scope_parent[enclosing];
+        return enclosing == scope_at[outer];
+    };
+    if (script) {
+        for (const auto &handler : table.entries) {
+            if (!scope_encloses(handler.target, handler.begin) ||
+                !scope_encloses(handler.target, handler.end - usize(1)) ||
+                (handler.is_finally() &&
+                 scope_at[handler.target] != scope_at[handler.finally_end - usize(1)]))
+                return Err(invalid(source, {}, "invalid bytecode handler scope"_str));
+        }
     }
 
     Vec<Option<StackDepth>> heights;
@@ -627,8 +686,21 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             }
             return Ok(rstd::empty{});
         };
-        if (has_jump_target(info.flow))
-            rstd_try(reach(instruction.operand));
+        if (has_jump_target(info.flow)) {
+            const auto target = instruction.operand;
+            if (script && !scope_encloses(target, pc))
+                return Err(invalid(source, instruction.span, "invalid bytecode scope edge"_str));
+            if (script && instruction.op == Op::Leave) {
+                auto origin = pc;
+                while (const auto *handler = table.transfer(origin, false, Some(usize(target)))) {
+                    if (!scope_encloses(target, handler->target))
+                        return Err(invalid(source, instruction.span,
+                                           "bytecode cleanup leaves target scope"_str));
+                    origin = handler->finally_end - usize(1);
+                }
+            }
+            rstd_try(reach(target));
+        }
         if (info.flow != InstructionInfo::Flow::Jump)
             rstd_try(reach(pc + usize(1)));
     }
@@ -744,39 +816,43 @@ class Code {
     HandlerTable handler_table_;
     SuspensionMode suspension_;
     usize iterator_slots_;
+    Option<Script> script_;
 
   public:
     Code(Verified, Source source, Vec<Instruction> instructions, Vec<Value> constants,
          Vec<Slot> slots, StackDepth maximum, bool needs_function_environment,
-         HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots)
+         HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots,
+         Option<Script> script)
         : source_(rstd::move(source)), instructions_(rstd::move(instructions)),
           constants_(rstd::move(constants)), slots_(rstd::move(slots)), maximum_(maximum),
           needs_function_environment_(needs_function_environment),
           handler_table_(rstd::move(handler_table)), suspension_(suspension),
-          iterator_slots_(iterator_slots) {}
+          iterator_slots_(iterator_slots), script_(rstd::move(script)) {}
     Code(const Code &) = delete;
     auto operator=(const Code &) -> Code & = delete;
 
     static auto create(Source source, Vec<Instruction> instructions, Vec<Value> constants,
                        Vec<Slot> slots, bool optimize = false,
                        bool needs_function_environment = false, Vec<ExceptionHandler> handlers = {},
-                       SuspensionMode suspension = SuspensionMode::None, usize iterator_slots = {})
-        -> Result<Rc<Code>, Diagnostic> {
+                       SuspensionMode suspension = SuspensionMode::None, usize iterator_slots = {},
+                       Option<Script> script = None()) -> Result<Rc<Code>, Diagnostic> {
         auto handler_table =
             rstd_try(build_handlers(source, instructions.as_slice(), rstd::move(handlers)));
+        const auto *parsed = script.is_some() ? &*script : nullptr;
         auto maximum =
             rstd_try(verify(source, instructions.as_slice(), constants.as_slice(), slots.as_slice(),
-                            handler_table, suspension, iterator_slots));
-        // Instruction compaction does not yet remap protected ranges or handler targets.
-        if (optimize && handler_table.entries.is_empty()) {
+                            handler_table, suspension, iterator_slots, parsed));
+        // Compaction does not yet remap protection or scope boundaries.
+        if (optimize && handler_table.entries.is_empty() && !parsed) {
             instructions = optimize_instructions(rstd::move(instructions), constants.as_slice());
             maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
-                                      slots.as_slice(), handler_table, suspension, iterator_slots));
+                                      slots.as_slice(), handler_table, suspension, iterator_slots,
+                                      parsed));
         }
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                 rstd::move(constants), rstd::move(slots), maximum,
                                 needs_function_environment, rstd::move(handler_table), suspension,
-                                iterator_slots));
+                                iterator_slots, rstd::move(script)));
     }
 
     auto source() const -> const Source & { return source_; }
@@ -786,6 +862,8 @@ class Code {
     auto max_stack() const -> usize { return maximum_.values; }
     auto max_references() const -> usize { return maximum_.references; }
     auto iterator_slots() const -> usize { return iterator_slots_; }
+    auto script() const -> const Script & { return *script_; }
+    auto has_binding_context() const -> bool { return script_.is_some(); }
     auto needs_function_environment() const -> bool { return needs_function_environment_; }
     auto suspension_mode() const -> SuspensionMode { return suspension_; }
     auto handlers() const -> slice<ExceptionHandler> { return handler_table_.entries.as_slice(); }
@@ -857,6 +935,16 @@ auto disassemble(const Code &code) -> String {
             output.push_str(
                 rstd::format(" iterator={} done={}", u32(instruction.flags), instruction.operand)
                     .as_str());
+            break;
+        case Operand::Scope:
+            output.push_str(rstd::format(" scope={}", instruction.operand).as_str());
+            if (instruction.flags != 0)
+                output.push_str(" head"_str);
+            break;
+        case Operand::Pattern:
+            output.push_str(rstd::format(" pattern={}", instruction.operand).as_str());
+            if (instruction.op == Op::BindPattern && instruction.flags != 0)
+                output.push_str(" init"_str);
             break;
         case Operand::NameConstant: {
             const auto &name = code.constants()[instruction.operand].as_String().value;

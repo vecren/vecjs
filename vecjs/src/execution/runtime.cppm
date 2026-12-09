@@ -2218,6 +2218,20 @@ class Runtime {
         return builtins::async_iterator::delegate(context, state, rstd::move(received), span);
     }
 
+    auto enter_lexical_scope(const Script &script, ScopeId scope, bool for_head = false)
+        -> EnvironmentId {
+        const auto &info = script.scope(scope);
+        const auto outer = context_.lexical().value();
+        context_.set_lexical(for_head ? realm().environment().enter_uninitialized(info, outer)
+                                      : realm().environment().enter(info, outer)).unwrap();
+        return context_.lexical().value();
+    }
+    auto enter_catch_scope(const Script &script, PatternId pattern) -> EnvironmentId {
+        context_.set_lexical(realm().environment().enter_catch(
+            context_.lexical().value(), script.pattern(pattern).bound_names.as_slice())).unwrap();
+        return context_.lexical().value();
+    }
+
     struct BytecodeBindings {
         const Value &receiver;
         const Value &new_target;
@@ -2227,6 +2241,17 @@ class Runtime {
         const BytecodeBindings *bindings;
         Option<CallRequest> *transfer;
         bool module;
+
+        auto snapshot() const -> ExecutionContext { return runtime.context_.snapshot(); }
+        void set_lexical(EnvironmentId environment) {
+            runtime.context_.set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
+        }
+        auto enter_scope(const Script &script, ScopeId scope, bool head) -> EnvironmentId {
+            return runtime.enter_lexical_scope(script, scope, head);
+        }
+        auto enter_catch(const Script &script, PatternId pattern) -> EnvironmentId {
+            return runtime.enter_catch_scope(script, pattern);
+        }
 
         auto load_this(Span) -> Result<Completion, Diagnostic> {
             return Ok(bindings ? Completion::normal(bindings->receiver)
@@ -2380,7 +2405,16 @@ class Runtime {
         auto roots = heap_.retain_active(frame);
         BytecodeContext context{*this, bindings, transfer, module};
         ++bytecode_stats_.calls;
-        return frame.run(context);
+        if (!code.has_binding_context())
+            return frame.run(context);
+        EnvironmentGuard lexical(context_);
+        for (;;) {
+            auto result = rstd_try(frame.run(context));
+            if (!frame.has_binding())
+                return Ok(rstd::move(result));
+            auto bound = rstd_try(drive_bindings(frame.take_binding()));
+            frame.resume_binding(rstd::move(bound));
+        }
     }
 
     auto evaluate_bytecode_body(const bytecode::Code &code, slice<Value> arguments,
@@ -2760,13 +2794,12 @@ class Runtime {
             }
             auto active = activation.unwrap();
             auto roots = runtime.heap_.retain_active(state);
-            if (state.started()) {
-                ++runtime.bytecode_stats_.resumptions;
-            } else {
+            if (!state.started()) {
                 ++runtime.bytecode_stats_.calls;
                 if (state.script_body())
                     ++runtime.bytecode_stats_.script_calls;
-            }
+            } else if (state.resuming())
+                ++runtime.bytecode_stats_.resumptions;
             BytecodeContext context{runtime, nullptr, nullptr, state.script_body()};
             auto result = rstd_try(state.run(context));
             if (state.script_body() && result.kind() == CompletionKind::Return)
@@ -2895,11 +2928,9 @@ class Runtime {
             return runtime.execute_atomic(script, statement);
         }
         void enter_scope(const Script &script, ScopeId scope, bool functions) {
-            runtime.context_
-                .set_lexical(runtime.realm().environment().enter(script.scope(scope), lexical()))
-                .unwrap();
+            auto environment = runtime.enter_lexical_scope(script, scope);
             if (functions)
-                runtime.instantiate_functions(script, script.scope(scope), lexical()).unwrap();
+                runtime.instantiate_functions(script, script.scope(scope), environment).unwrap();
         }
         void next_iteration(const Script &script, ScopeId scope) {
             runtime.context_
@@ -2910,9 +2941,7 @@ class Runtime {
         void enter_for_head(const Script &script, ScopeId scope) {
             const auto &info = script.scope(scope);
             if (!info.lexical_names.is_empty())
-                runtime.context_
-                    .set_lexical(runtime.realm().environment().enter_uninitialized(info, lexical()))
-                    .unwrap();
+                runtime.enter_lexical_scope(script, scope, true);
         }
         auto to_object(Value value, Span span) -> Result<Completion, Diagnostic> {
             return runtime.to_object(rstd::move(value), span);
@@ -2931,10 +2960,7 @@ class Runtime {
             return Ok(Completion::normal());
         }
         void enter_catch(const Script &script, const CatchClause &handler) {
-            runtime.context_
-                .set_lexical(runtime.realm().environment().enter_catch(
-                    lexical(), script.pattern(*handler.parameter).bound_names.as_slice()))
-                .unwrap();
+            runtime.enter_catch_scope(script, *handler.parameter);
         }
         auto enumerate(PropertyEnumerationState &state, Span span)
             -> Result<EnumerationStep, Diagnostic> {
