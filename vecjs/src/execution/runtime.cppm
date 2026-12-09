@@ -2231,6 +2231,13 @@ class Runtime {
             context_.lexical().value(), script.pattern(pattern).bound_names.as_slice())).unwrap();
         return context_.lexical().value();
     }
+    auto next_iteration(const Script &script, ScopeId scope) -> EnvironmentId {
+        context_
+            .set_lexical(realm().environment().next_iteration(script.scope(scope),
+                                                              context_.lexical().value()))
+            .unwrap();
+        return context_.lexical().value();
+    }
 
     struct BytecodeBindings {
         const Value &receiver;
@@ -2251,6 +2258,13 @@ class Runtime {
         }
         auto enter_catch(const Script &script, PatternId pattern) -> EnvironmentId {
             return runtime.enter_catch_scope(script, pattern);
+        }
+        auto next_iteration(const Script &script, ScopeId scope) -> EnvironmentId {
+            return runtime.next_iteration(script, scope);
+        }
+        auto create_closure(const Script &script, ExpressionId expression,
+                            const Option<JsString> &name) -> Result<Completion, Diagnostic> {
+            return runtime.evaluate_leaf(script, expression, name);
         }
 
         auto load_this(Span) -> Result<Completion, Diagnostic> {
@@ -2933,10 +2947,7 @@ class Runtime {
                 runtime.instantiate_functions(script, script.scope(scope), environment).unwrap();
         }
         void next_iteration(const Script &script, ScopeId scope) {
-            runtime.context_
-                .set_lexical(
-                    runtime.realm().environment().next_iteration(script.scope(scope), lexical()))
-                .unwrap();
+            runtime.next_iteration(script, scope);
         }
         void enter_for_head(const Script &script, ScopeId scope) {
             const auto &info = script.scope(scope);

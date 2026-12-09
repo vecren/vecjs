@@ -318,8 +318,17 @@ class Script {
     auto expression(ExpressionId id) const -> const Expression & {
         return data_->expressions[id.index];
     }
+    auto has_expression(ExpressionId id) const -> bool { return id.index < data_->expressions.len(); }
+    auto identifier_name(ExpressionId id) const -> const JsString * {
+        const auto &data = expression(id).data;
+        return data.is_Identifier() ? &data.as_Identifier().name : nullptr;
+    }
     auto pattern(PatternId id) const -> const Pattern & { return data_->patterns[id.index]; }
     auto has_pattern(PatternId id) const -> bool { return id.index < data_->patterns.len(); }
+    auto binding_identifier(PatternId id) const -> const JsString * {
+        const auto &data = pattern(id).data;
+        return data.is_Target() ? identifier_name(data.as_Target().expression) : nullptr;
+    }
     auto statement(StatementId id) const -> const Statement & {
         return data_->statements[id.index];
     }

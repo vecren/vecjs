@@ -65,13 +65,8 @@ class BindingExecution {
         return script_.pattern(frames_[frames_.len() - usize(1)].pattern).span;
     }
     auto inferred_name(PatternId target) const -> Option<JsString> {
-        const auto &pattern = script_.pattern(target).data;
-        if (pattern.is_Target()) {
-            const auto &expression = script_.expression(pattern.as_Target().expression).data;
-            if (expression.is_Identifier())
-                return Some(JsString(expression.as_Identifier().name));
-        }
-        return None();
+        const auto *name = script_.binding_identifier(target);
+        return name ? Some(JsString(*name)) : None<JsString>();
     }
     template <class Context>
     void evaluate(Context &context, ExpressionId expression, Position after,

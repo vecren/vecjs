@@ -261,7 +261,10 @@ class BodyCompiler {
             if (end.is_some())
                 emit(Op::Drop, span);
         }
-        if (!expression(assignment.value))
+        const auto *name = op == Punctuator::Assign || end.is_some()
+                               ? script_.identifier_name(assignment.target)
+                               : nullptr;
+        if (!expression(assignment.value, name))
             return false;
         if (op != Punctuator::Assign && end.is_none())
             emit(Op::Compound, span, operand(op));
@@ -344,8 +347,10 @@ class BodyCompiler {
                           script_.is_tail_call(*function_, id);
         const auto eval = callee.data.is_Identifier() &&
                           callee.data.as_Identifier().name == JsString::from_utf8("eval"_str);
-        if ((eval && (uses_local_slots() || !visible_.is_empty() || tail)) ||
-            !load_callee(call.callee, callee) || !arguments(call.arguments.as_slice()))
+        if (eval &&
+            (tail || ((uses_local_slots() || !visible_.is_empty()) && !require_binding_context())))
+            return false;
+        if (!load_callee(call.callee, callee) || !arguments(call.arguments.as_slice()))
             return false;
         const auto op = eval ? Op::CallEval : tail ? Op::TailCall : Op::Call;
         emit(op, span, call.arguments.len());
@@ -359,7 +364,7 @@ class BodyCompiler {
         emit(Op::MakeArray, span, elements.len());
         return true;
     }
-    auto expression(ExpressionId id) -> bool {
+    auto expression(ExpressionId id, const JsString *name = nullptr) -> bool {
         if (depth_ == ParseOptions{}.max_depth)
             return false;
         const Depth depth(depth_);
@@ -372,6 +377,19 @@ class BodyCompiler {
                 return false;
             constant(data.as_Literal().value, span);
             return true;
+        case ExpressionData::Tag::Function: {
+            if (!require_binding_context())
+                return false;
+            unsigned flags{};
+            if (name) {
+                const auto index = add_constant(Value::String(*name));
+                if (index >= usize(u32::MAX.to_primitive()))
+                    return false;
+                flags = static_cast<unsigned>(index.to_primitive()) + 1;
+            }
+            emit(Op::CreateClosure, span, id.index, flags);
+            return true;
+        }
         case ExpressionData::Tag::Identifier:
             return load_name(data.as_Identifier().name, span, false);
         case ExpressionData::Tag::This:
@@ -404,7 +422,7 @@ class BodyCompiler {
             return true;
         }
         case ExpressionData::Tag::Parenthesized:
-            return expression(data.as_Parenthesized().inner);
+            return expression(data.as_Parenthesized().inner, name);
         case ExpressionData::Tag::Unary: {
             const auto &unary = data.as_Unary();
             const auto &target = unwrap_parentheses(unary.operand);
@@ -480,11 +498,12 @@ class BodyCompiler {
             if (is_var && declaration.initializer.is_none())
                 continue;
             const auto &pattern = script_.pattern(declaration.pattern).data;
+            const auto *name_hint = script_.binding_identifier(declaration.pattern);
             if (!pattern.is_Target() || (!is_var && managed_scopes_)) {
                 if (!require_binding_context())
                     return false;
                 if (declaration.initializer.is_some()) {
-                    if (!expression(*declaration.initializer))
+                    if (!expression(*declaration.initializer, name_hint))
                         return false;
                 } else {
                     constant(Value{}, span);
@@ -501,7 +520,7 @@ class BodyCompiler {
                 (uses_local_slots() || !is_var || !resolve_name(name, target.span)))
                 return false;
             if (declaration.initializer.is_some()) {
-                if (!expression(*declaration.initializer))
+                if (!expression(*declaration.initializer, name_hint))
                     return false;
             } else {
                 constant(Value{}, span);
@@ -597,15 +616,16 @@ class BodyCompiler {
     }
     auto for_loop(const StatementData &data, Span span, Vec<JsString> labels = {}) -> bool {
         const auto &loop = data.as_For();
-        if (managed_scopes_ && !script_.scope(loop.scope).lexical_names.is_empty())
-            return false;
         const auto outer = scope_mark();
         if (!enter_scope(loop.scope, span))
             return false;
+        const bool per_iteration = loop.per_iteration && scope_depth_ > outer.depth;
         const auto outer_completion = completion_;
         completion_ = None();
         if (loop.initializer.is_some() && !statement(*loop.initializer))
             return false;
+        if (per_iteration)
+            emit(Op::NextIteration, span, loop.scope.index);
         completion_ = outer_completion;
         begin_loop_completion(span);
         push_control(rstd::move(labels), ControlKind::Loop);
@@ -619,6 +639,8 @@ class BodyCompiler {
         if (!statement(loop.body))
             return false;
         const auto update_at = instructions_.len();
+        if (per_iteration)
+            emit(Op::NextIteration, span, loop.scope.index);
         if (loop.update.is_some()) {
             if (!expression(*loop.update))
                 return false;

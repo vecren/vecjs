@@ -53,8 +53,10 @@ enum class Op {
     IteratorClose,
     EnterScope,
     EnterCatch,
+    NextIteration,
     ExitScope,
     BindPattern,
+    CreateClosure,
     Await,
     Yield,
     YieldStar,
@@ -113,6 +115,7 @@ enum class Operand {
     IteratorStep,
     Scope,
     Pattern,
+    Closure,
 };
 
 struct InstructionInfo {
@@ -172,8 +175,10 @@ constexpr InstructionInfo instruction_info[] = {
     {"IteratorClose"_str, Operand::IteratorSlot, usize(0), usize(0)},
     {"EnterScope"_str, Operand::Scope, usize(0), usize(0)},
     {"EnterCatch"_str, Operand::Pattern, usize(0), usize(0)},
+    {"NextIteration"_str, Operand::Scope, usize(0), usize(0)},
     {"ExitScope"_str, Operand::None, usize(0), usize(0)},
     {"BindPattern"_str, Operand::Pattern, usize(1), usize(0)},
+    {"CreateClosure"_str, Operand::Closure, usize(0), usize(1)},
     {"Await"_str, Operand::None, usize(1), usize(1)},
     {"Yield"_str, Operand::None, usize(1), usize(1)},
     {"YieldStar"_str, Operand::None, usize(1), usize(1)},
@@ -310,8 +315,9 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     auto operand = instruction.operand;
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
         info.operand != Operand::LeaveTarget && info.operand != Operand::IteratorStep &&
-        instruction.op != Op::IteratorOpen && instruction.op != Op::BindPattern &&
-        instruction.op != Op::EnterScope && instruction.flags != 0)
+        info.operand != Operand::Closure && instruction.op != Op::IteratorOpen &&
+        instruction.op != Op::BindPattern && instruction.op != Op::EnterScope &&
+        instruction.flags != 0)
         return false;
     switch (info.operand) {
     case Operand::None:
@@ -353,6 +359,14 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
         return script && script->has_scope(ScopeId{operand}) && instruction.flags <= 1;
     case Operand::Pattern:
         return script && script->has_pattern(PatternId{operand}) && instruction.flags <= 1;
+    case Operand::Closure: {
+        const auto expression = ExpressionId{operand};
+        const auto name = usize(instruction.flags);
+        return script && script->has_expression(expression) &&
+               script->expression(expression).data.is_Function() &&
+               (name == usize() ||
+                (name <= constants.len() && constants[name - usize(1)].is_String()));
+    }
     }
     return false;
 }
@@ -569,6 +583,15 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             } else if (instruction.op == Op::ExitScope) {
                 scope = scope_parent[scope];
                 --scope_depth;
+            } else if (instruction.op == Op::NextIteration) {
+                if (scope == usize())
+                    return Err(
+                        invalid(source, instruction.span, "missing bytecode loop scope"_str));
+                const auto &entry = instructions[scope - usize(1)];
+                if (entry.op != Op::EnterScope || entry.flags != 0 ||
+                    entry.operand != instruction.operand)
+                    return Err(
+                        invalid(source, instruction.span, "invalid bytecode loop scope"_str));
             }
         }
         if ((instruction.op == Op::Await && !can_await) ||
@@ -945,6 +968,13 @@ auto disassemble(const Code &code) -> String {
             output.push_str(rstd::format(" pattern={}", instruction.operand).as_str());
             if (instruction.op == Op::BindPattern && instruction.flags != 0)
                 output.push_str(" init"_str);
+            break;
+        case Operand::Closure:
+            output.push_str(rstd::format(" expression={}", instruction.operand).as_str());
+            if (instruction.flags != 0) {
+                const auto &name = code.constants()[usize(instruction.flags - 1)].as_String().value;
+                output.push_str(rstd::format(" ({})", name.to_utf8_lossy().as_str()).as_str());
+            }
             break;
         case Operand::NameConstant: {
             const auto &name = code.constants()[instruction.operand].as_String().value;

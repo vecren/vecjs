@@ -492,10 +492,24 @@ class Frame {
                 (void)scopes_.pop();
                 restore_scope(context);
                 break;
+            case Op::NextIteration:
+                scopes_[scopes_.len() - usize(1)] =
+                    context.next_iteration(code_->script(), ScopeId{argument});
+                break;
             case Op::BindPattern:
                 binding_ = Some(BindingRequest{code_->script(), PatternId{argument},
                                                context.snapshot(), pop(), instruction.flags != 0});
                 return Ok(Completion::normal());
+            case Op::CreateClosure: {
+                Option<JsString> name;
+                if (instruction.flags != 0)
+                    name = Some(JsString(
+                        code_->constants()[usize(instruction.flags - 1)].as_String().value));
+                auto closure =
+                    rstd_try(context.create_closure(code_->script(), ExpressionId{argument}, name));
+                push(*closure.value());
+                break;
+            }
             case Op::Return:
                 return Ok(Completion::return_(pop()));
             case Op::Throw:

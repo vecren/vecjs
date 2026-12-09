@@ -355,9 +355,9 @@ class ExpressionExecution {
                     return finish(context, frame.value);
             }
             Option<JsString> name;
-            const auto &target = script_.expression(assignment.target).data;
-            if ((op == Punctuator::Assign || logical(op)) && target.is_Identifier())
-                name = Some(JsString(target.as_Identifier().name));
+            const auto *identifier = script_.identifier_name(assignment.target);
+            if ((op == Punctuator::Assign || logical(op)) && identifier)
+                name = Some(JsString(*identifier));
             frame.position = Position::AssignRight;
             push(assignment.value, ExpressionMode::Value, rstd::move(name));
             break;
