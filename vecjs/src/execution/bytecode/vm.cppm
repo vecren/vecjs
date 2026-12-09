@@ -7,6 +7,7 @@ import :execution.bytecode.code;
 import :execution.completion;
 import :execution.context.data;
 import :execution.environment.reference;
+import :execution.enumeration.state;
 import :execution.interpreter.request;
 import :execution.interpreter.suspension;
 import :core.array.iterator.record;
@@ -30,8 +31,15 @@ class Frame {
     };
     struct LoopIterator {
         IteratorRecordData record;
-        Option<Value> current;
         bool asynchronous;
+    };
+    class LoopSource {
+        RSTD_ENUM(LoopSource, (Iterator, (LoopIterator data;)),
+                  (Enumeration, (PropertyEnumerationState state;)))
+    };
+    struct LoopIteration {
+        LoopSource source;
+        Option<Value> current;
     };
     struct IteratorAwait {
         usize slot;
@@ -47,8 +55,9 @@ class Frame {
     Vec<Value> values_;
     Vec<bool> initialized_;
     Vec<Reference> references_;
+    Vec<Vec<Value>> argument_lists_;
     Vec<PendingExit> pending_exits_;
-    Vec<Option<LoopIterator>> iterators_;
+    Vec<Option<LoopIteration>> iterators_;
     Vec<EnvironmentId> scopes_;
     Option<EnvironmentId> outer_scope_;
     usize pc_{};
@@ -58,6 +67,8 @@ class Frame {
     Option<IteratorAwait> iterator_await_;
     Option<BindingRequest> binding_;
     Option<Completion> binding_result_;
+    Option<ClassRequest> class_;
+    Option<Completion> class_result_;
     bool awaiting_yield_return_{};
 
     auto operand(usize depth) const -> const Value & { return values_[values_.len() - depth]; }
@@ -70,6 +81,21 @@ class Frame {
     void replace_operands(usize count, Value value) {
         values_.truncate(values_.len() - count);
         push(rstd::move(value));
+    }
+
+    auto argument_list() -> Vec<Value> & {
+        return argument_lists_[argument_lists_.len() - usize(1)];
+    }
+    auto call_arguments(Instruction instruction) const -> slice<Value> {
+        if (instruction.flags != 0)
+            return argument_lists_[argument_lists_.len() - usize(1)].as_slice();
+        return values_.as_slice()
+            .get(values_.len() - instruction.operand, instruction.operand)
+            .unwrap();
+    }
+    void consume_argument_list(Instruction instruction) {
+        if (instruction.flags != 0)
+            (void)argument_lists_.pop();
     }
 
     auto pending_exit() -> PendingExit & { return pending_exits_[pending_exits_.len() - usize(1)]; }
@@ -145,6 +171,7 @@ class Frame {
             pending_exits_.pop();
         values_.truncate(code_->slots().len());
         references_.clear();
+        argument_lists_.clear();
         if (handler && handler->is_finally()) {
             pending_exits_.push(
                 PendingExit{handler, rstd::move(completion), rstd::move(destination)});
@@ -237,6 +264,23 @@ class Frame {
                 references_.push(context.property_reference(operand(usize(2)), operand(usize(1))));
                 values_.truncate(values_.len() - usize(2));
                 break;
+            case Op::ResolvePrivate: {
+                const auto &name = code_->constants()[argument].as_String().value;
+                references_.push(context.private_reference(pop(), name));
+                break;
+            }
+            case Op::PrivateIn: {
+                const auto &name = code_->constants()[argument].as_String().value;
+                auto result = rstd_try(context.private_in(name, operand(usize(1)), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                replace_operands(usize(1), *result.value());
+                break;
+            }
+            case Op::ResolveSuper:
+                references_.push(context.super_reference(operand(usize(2)), operand(usize(1))));
+                values_.truncate(values_.len() - usize(2));
+                break;
             case Op::LoadReference: {
                 auto result = rstd_try(context.load_reference(reference(), span));
                 if (result.abrupt())
@@ -244,12 +288,37 @@ class Frame {
                 push(*result.value());
                 break;
             }
+            case Op::ReadReference:
+            case Op::ReadReferenceForCall: {
+                const bool for_call = instruction.op == Op::ReadReferenceForCall;
+                Value receiver;
+                auto result =
+                    rstd_try(context.read(reference(), span, for_call ? &receiver : nullptr));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                push(*result.value());
+                if (for_call)
+                    push(rstd::move(receiver));
+                (void)references_.pop();
+                break;
+            }
+            case Op::DropReference:
+                (void)references_.pop();
+                break;
             case Op::StoreReference: {
                 auto result =
                     rstd_try(context.store_reference(reference(), operand(usize(1)), span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 (void)references_.pop();
+                break;
+            }
+            case Op::DeleteReference: {
+                auto result = rstd_try(context.delete_reference(reference(), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                (void)references_.pop();
+                push(*result.value());
                 break;
             }
             case Op::UpdateReference: {
@@ -274,8 +343,8 @@ class Frame {
                 bool for_call = instruction.op == Op::LoadNameForCall;
                 const auto &name = code_->constants()[argument].as_String().value;
                 Value receiver;
-                auto result =
-                    rstd_try(context.load_name(name, span, for_call ? &receiver : nullptr));
+                auto result = rstd_try(context.load_name(name, span, for_call ? &receiver : nullptr,
+                                                         instruction.flags != 0));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 push(*result.value());
@@ -303,7 +372,7 @@ class Frame {
                 const auto stack = values_.as_slice();
                 const auto consumed = argument + usize(2);
                 const auto start = stack.len() - consumed;
-                const auto arguments = stack.get(start + usize(2), argument).unwrap();
+                const auto arguments = call_arguments(instruction);
                 const auto &callee = stack[start];
                 const auto &receiver = stack[start + usize(1)];
                 if (instruction.op == Op::TailCall)
@@ -313,7 +382,24 @@ class Frame {
                                            : context.call(callee, receiver, arguments, span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
+                consume_argument_list(instruction);
                 replace_operands(consumed, *result.value());
+                break;
+            }
+            case Op::BeginArguments:
+                argument_lists_.push(Vec<Value>{});
+                break;
+            case Op::AppendArgument:
+                argument_list().push(pop());
+                break;
+            case Op::SpreadArguments: {
+                auto result =
+                    rstd_try(context.spread_values(operand(usize(1)), span, [&](Value item) {
+                        argument_list().push(rstd::move(item));
+                    }));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                (void)pop();
                 break;
             }
             case Op::MakeArray: {
@@ -325,14 +411,78 @@ class Frame {
                 replace_operands(argument, *result.value());
                 break;
             }
+            case Op::AppendArray:
+                context.append_array(operand(usize(2)), operand(usize(1)));
+                (void)pop();
+                break;
+            case Op::ArrayHole: {
+                auto result = context.array_hole(operand(usize(1)));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                break;
+            }
+            case Op::SpreadArray: {
+                auto result =
+                    rstd_try(context.spread_array(operand(usize(2)), operand(usize(1)), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                (void)pop();
+                break;
+            }
+            case Op::CreateObject:
+                push(context.make_object());
+                break;
+            case Op::ToPropertyKey: {
+                auto result = rstd_try(context.to_property_key(operand(usize(1)), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                replace_operands(usize(1), *result.value());
+                break;
+            }
+            case Op::DefineObjectProperty:
+            case Op::DefineObjectPrototype:
+                context.define_literal_property(operand(usize(3)), operand(usize(2)),
+                                                operand(usize(1)),
+                                                instruction.op == Op::DefineObjectPrototype);
+                values_.truncate(values_.len() - usize(2));
+                break;
+            case Op::DefineObjectMethod: {
+                auto result = context.define_literal_method(code_->script(), ExpressionId{argument},
+                                                            operand(usize(2)), operand(usize(1)));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                (void)pop();
+                break;
+            }
+            case Op::SpreadObject: {
+                auto result =
+                    rstd_try(context.copy_properties(operand(usize(2)), operand(usize(1)), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                (void)pop();
+                break;
+            }
+            case Op::AppendTemplate: {
+                const auto &suffix = code_->constants()[argument].as_String().value;
+                auto result = rstd_try(
+                    context.append_template(operand(usize(2)), operand(usize(1)), suffix, span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                replace_operands(usize(2), *result.value());
+                break;
+            }
+            case Op::GetTemplateObject:
+                push(rstd_try(context.template_object(code_->script(), ExpressionId{argument})));
+                break;
             case Op::Construct: {
                 const auto stack = values_.as_slice();
                 const auto consumed = argument + usize(1);
                 const auto start = stack.len() - consumed;
-                const auto arguments = stack.get(start + usize(1), argument).unwrap();
+                const auto arguments = call_arguments(instruction);
                 auto result = rstd_try(context.construct(stack[start], arguments, span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
+                consume_argument_list(instruction);
                 replace_operands(consumed, *result.value());
                 break;
             }
@@ -342,6 +492,13 @@ class Frame {
             case Op::Dup:
                 push(operand(usize(1)));
                 break;
+            case Op::Swap: {
+                auto top = pop();
+                auto next = pop();
+                push(rstd::move(top));
+                push(rstd::move(next));
+                break;
+            }
             case Op::Unary: {
                 auto operation = static_cast<UnaryOperator>(argument.to_primitive());
                 auto result = rstd_try(context.unary(operation, operand(usize(1)), span));
@@ -398,6 +555,12 @@ class Frame {
                     jump(context, argument);
                 break;
             }
+            case Op::JumpIfNullishCallee: {
+                const auto &callee = operand(usize(2));
+                if (callee.is_Null() || callee.is_Undefined())
+                    jump(context, argument);
+                break;
+            }
             case Op::Leave: {
                 auto completion = Completion::normal(pop());
                 transfer(context, completion, Some(Destination{argument, instruction.flags}));
@@ -419,12 +582,29 @@ class Frame {
                 if (iterator.is_some())
                     return Err(Diagnostic{DiagnosticKind::HostError, span,
                                           "bytecode iterator slot is occupied"_str});
-                const bool async = instruction.flags != 0;
+                const auto mode = static_cast<IterationMode>(instruction.flags);
+                if (mode == IterationMode::PropertyNames) {
+                    PropertyEnumerationState state;
+                    const auto &source = operand(usize(1));
+                    if (!source.is_Undefined() && !source.is_Null()) {
+                        auto object = rstd_try(context.to_object(source, span));
+                        if (object.abrupt())
+                            return Ok(rstd::move(object));
+                        state = PropertyEnumerationState(object.value()->as_Object().id);
+                    }
+                    iterator =
+                        Some(LoopIteration{LoopSource::Enumeration(rstd::move(state)), None()});
+                    (void)pop();
+                    break;
+                }
+                const bool async = mode == IterationMode::Async;
                 auto acquired = rstd_try(context.get_iterator(operand(usize(1)), async, span));
                 if (acquired.is_Abrupt())
                     return Ok(rstd::move(acquired.as_Abrupt().completion));
                 iterator =
-                    Some(LoopIterator{rstd::move(acquired.as_Iterator().record), None(), async});
+                    Some(LoopIteration{LoopSource::Iterator(LoopIterator{
+                                           rstd::move(acquired.as_Iterator().record), async}),
+                                       None()});
                 (void)pop();
                 break;
             }
@@ -434,9 +614,25 @@ class Frame {
                 if (iterator.is_none() || iterator->current.is_some())
                     return Err(Diagnostic{DiagnosticKind::HostError, span,
                                           "bytecode iterator is not ready to advance"_str});
-                const bool async = iterator->asynchronous;
-                auto step = rstd_try(async ? context.async_iterator_next(iterator->record, span)
-                                           : context.iterator_step(iterator->record, span));
+                auto &source = iterator->source;
+                if (source.is_Enumeration()) {
+                    auto step = rstd_try(context.enumerate(source.as_Enumeration().state, span));
+                    if (step.is_Abrupt())
+                        return Ok(rstd::move(step.as_Abrupt().value));
+                    if (step.is_Done()) {
+                        iterator = None();
+                        jump(context, argument);
+                    } else if (step.is_Key()) {
+                        iterator->current = Some(Value::String(rstd::move(step.as_Key().name)));
+                    } else {
+                        --pc_;
+                    }
+                    break;
+                }
+                auto &data = source.as_Iterator().data;
+                const bool async = data.asynchronous;
+                auto step = rstd_try(async ? context.async_iterator_next(data.record, span)
+                                           : context.iterator_step(data.record, span));
                 if (async && !step.abrupt()) {
                     await_iterator(IteratorAwait{slot, argument, false}, *step.value());
                     return Ok(Completion::normal());
@@ -461,8 +657,13 @@ class Frame {
                 if (pending_exits_.is_empty())
                     return Err(Diagnostic{DiagnosticKind::HostError, span,
                                           "bytecode iterator close has no pending completion"_str});
-                if (iterator->asynchronous) {
-                    auto closing = rstd_try(context.close_async_iterator(iterator->record, span));
+                if (iterator->source.is_Enumeration()) {
+                    iterator = None();
+                    break;
+                }
+                auto &data = iterator->source.as_Iterator().data;
+                if (data.asynchronous) {
+                    auto closing = rstd_try(context.close_async_iterator(data.record, span));
                     if (!closing.abrupt() && closing.value().is_some()) {
                         await_iterator(IteratorAwait{argument, {}, true}, *closing.value());
                         return Ok(Completion::normal());
@@ -472,7 +673,7 @@ class Frame {
                                       rstd::move(closing), rstd::move(pending_exit().completion)));
                 } else {
                     auto closed = rstd_try(context.close_iterator(
-                        iterator->record, rstd::move(pending_exit().completion), span));
+                        data.record, rstd::move(pending_exit().completion), span));
                     finish_iterator_close(argument, rstd::move(closed));
                 }
                 break;
@@ -488,6 +689,16 @@ class Frame {
                 scopes_.push(rstd::move(environment));
                 break;
             }
+            case Op::EnterWith: {
+                if (outer_scope_.is_none())
+                    outer_scope_ = Some(context.snapshot().lexical);
+                auto result = rstd_try(context.enter_with(operand(usize(1)), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                (void)pop();
+                scopes_.push(context.snapshot().lexical);
+                break;
+            }
             case Op::ExitScope:
                 (void)scopes_.pop();
                 restore_scope(context);
@@ -500,14 +711,58 @@ class Frame {
                 binding_ = Some(BindingRequest{code_->script(), PatternId{argument},
                                                context.snapshot(), pop(), instruction.flags != 0});
                 return Ok(Completion::normal());
-            case Op::CreateClosure: {
+            case Op::CreateClosure:
+            case Op::CreatePropertyClosure: {
                 Option<JsString> name;
-                if (instruction.flags != 0)
+                if (instruction.op == Op::CreatePropertyClosure)
+                    name = Some(context.property_name(operand(usize(1))));
+                else if (instruction.flags != 0)
                     name = Some(JsString(
                         code_->constants()[usize(instruction.flags - 1)].as_String().value));
                 auto closure =
                     rstd_try(context.create_closure(code_->script(), ExpressionId{argument}, name));
                 push(*closure.value());
+                break;
+            }
+            case Op::LoadImportMeta: {
+                auto result = rstd_try(context.import_meta(span));
+                push(*result.value());
+                break;
+            }
+            case Op::DynamicImport: {
+                auto result =
+                    rstd_try(context.dynamic_import(operand(usize(2)), operand(usize(1)), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                replace_operands(usize(2), *result.value());
+                break;
+            }
+            case Op::InitializeName:
+                context.initialize_name(code_->constants()[argument].as_String().value, pop());
+                break;
+            case Op::CreateClass:
+            case Op::CreateClassWithKey: {
+                Option<JsString> name;
+                if (instruction.op == Op::CreateClassWithKey)
+                    name = Some(context.property_name(operand(usize(1))));
+                else if (instruction.flags != 0)
+                    name = Some(JsString(
+                        code_->constants()[usize(instruction.flags - 1)].as_String().value));
+                class_ = Some(ClassRequest{code_->script(), ClassId{argument}, context.snapshot(),
+                                           rstd::move(name)});
+                return Ok(Completion::normal());
+            }
+            case Op::PrepareSuperCall:
+                push(context.prepare_super_call());
+                break;
+            case Op::SuperCall: {
+                const auto consumed = argument + usize(1);
+                auto result = rstd_try(
+                    context.super_call(operand(consumed), call_arguments(instruction), span));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                consume_argument_list(instruction);
+                replace_operands(consumed, *result.value());
                 break;
             }
             case Op::Return:
@@ -549,7 +804,7 @@ class Frame {
         : code_(&code), values_(Vec<Value>::with_capacity(code.slots().len() + code.max_stack())),
           initialized_(Vec<bool>::with_capacity(code.slots().len())),
           references_(Vec<Reference>::with_capacity(code.max_references())),
-          iterators_(Vec<Option<LoopIterator>>::with_capacity(code.iterator_slots())) {
+          iterators_(Vec<Option<LoopIteration>>::with_capacity(code.iterator_slots())) {
         for (const auto &slot : code.slots()) {
             push(Value{});
             initialized_.push(slot.kind == SlotKind::Parameter || slot.kind == SlotKind::Var);
@@ -580,18 +835,27 @@ class Frame {
     auto has_binding() const -> bool { return binding_.is_some(); }
     auto take_binding() -> BindingRequest { return binding_.take().unwrap(); }
     void resume_binding(Completion result) { binding_result_ = Some(rstd::move(result)); }
+    auto has_class() const -> bool { return class_.is_some(); }
+    auto take_class() -> ClassRequest { return class_.take().unwrap(); }
+    void resume_class(Completion result) { class_result_ = Some(rstd::move(result)); }
 
     template <class V, class E> void trace(V &value, E &environment) const {
         for (const auto &slot : values_)
             value(slot);
         for (const auto &reference : references_)
             reference.trace(value, environment);
+        for (const auto &arguments : argument_lists_)
+            for (const auto &argument : arguments)
+                value(argument);
         for (const auto &pending : pending_exits_)
             pending.completion.trace(value);
         for (const auto &iterator : iterators_) {
             if (iterator.is_none())
                 continue;
-            iterator->record.trace(value);
+            if (iterator->source.is_Iterator())
+                iterator->source.as_Iterator().data.record.trace(value);
+            else
+                iterator->source.as_Enumeration().state.trace(value);
             if (iterator->current.is_some())
                 value(*iterator->current);
         }
@@ -613,16 +877,27 @@ class Frame {
             binding_->trace(value, environment);
         if (binding_result_.is_some())
             binding_result_->trace(value);
+        if (class_.is_some())
+            class_->trace(value, environment);
+        if (class_result_.is_some())
+            class_result_->trace(value);
     }
 
   private:
     template <class Context> auto run_frame(Context &context) -> Result<Completion, Diagnostic> {
-        rstd_assert(!suspended() && !has_binding());
+        rstd_assert(!suspended() && !has_binding() && !has_class());
         if (!scopes_.is_empty())
             restore_scope(context);
         if (binding_result_.is_some()) {
             auto completion = binding_result_.take().unwrap();
             if (completion.abrupt() && !transfer(context, completion))
+                return Ok(rstd::move(completion));
+        }
+        if (class_result_.is_some()) {
+            auto completion = class_result_.take().unwrap();
+            if (!completion.abrupt())
+                push(*completion.value());
+            else if (!transfer(context, completion))
                 return Ok(rstd::move(completion));
         }
         if (received_.is_some()) {
@@ -709,6 +984,9 @@ class Execution {
     auto has_binding() const -> bool { return frame_.has_binding(); }
     auto take_binding() -> BindingRequest { return frame_.take_binding(); }
     void resume_binding(Completion completion) { frame_.resume_binding(rstd::move(completion)); }
+    auto has_class() const -> bool { return frame_.has_class(); }
+    auto take_class() -> ClassRequest { return frame_.take_class(); }
+    void resume_class(Completion completion) { frame_.resume_class(rstd::move(completion)); }
     void set_parameter(usize slot, Value value) { frame_.set_parameter(slot, rstd::move(value)); }
 
     template <class V, class E> void trace(V &value, E &environment) const {

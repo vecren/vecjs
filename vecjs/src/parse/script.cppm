@@ -1833,7 +1833,7 @@ class Parser {
                         JsString::from_utf8("default"_str), None<ExpressionId>()});
                     return Ok(Some(add_statement(begin, StatementData::Function(function))));
                 }
-                auto local = JsString::from_utf8("*default*"_str);
+                auto local = default_export_binding_name();
                 declare(local, info.span, DeclarationKind::Let);
                 script_.data_.get()->scopes[scope_.index].functions.push(
                     FunctionDeclaration{local, info.span, function, true});
@@ -1853,20 +1853,20 @@ class Parser {
                     return Ok(Some(add_statement(begin, StatementData::Class(definition))));
                 }
                 auto expression = add(begin, ExpressionData::Class(definition));
-                declare(JsString::from_utf8("*default*"_str), info.span, DeclarationKind::Let);
+                declare(default_export_binding_name(), info.span, DeclarationKind::Let);
                 script_.data_.get()->export_entries.push(
                     ExportEntry{ExportKind::DefaultExpression, None<usize>(), JsString{},
-                                JsString::from_utf8("*default*"_str),
+                                default_export_binding_name(),
                                 JsString::from_utf8("default"_str), Some(expression)});
                 return Ok(Some(add_statement(begin, StatementData::ExportDefault(expression))));
             }
             auto value = rstd_try(expression(2));
             rstd_try(semicolon());
-            declare(JsString::from_utf8("*default*"_str), script_.expression(value).span,
+            declare(default_export_binding_name(), script_.expression(value).span,
                     DeclarationKind::Let);
             script_.data_.get()->export_entries.push(
                 ExportEntry{ExportKind::DefaultExpression, None<usize>(), JsString{},
-                            JsString::from_utf8("*default*"_str),
+                            default_export_binding_name(),
                             JsString::from_utf8("default"_str), Some(value)});
             return Ok(Some(add_statement(begin, StatementData::ExportDefault(value))));
         }

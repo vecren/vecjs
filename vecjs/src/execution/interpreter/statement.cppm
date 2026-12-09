@@ -660,8 +660,8 @@ class StatementExecution {
             if (result_.abrupt())
                 finish(context, rstd::move(result_));
             else {
-                context.initialize_class_binding(
-                    context.lexical(), JsString::from_utf8("*default*"_str), *result_.value());
+                context.initialize_class_binding(context.lexical(), default_export_binding_name(),
+                                                 *result_.value());
                 finish(context, Completion::normal());
             }
             break;

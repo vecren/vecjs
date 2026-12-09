@@ -65,6 +65,10 @@ struct ImportEntry {
     JsString local_name;
 };
 enum class ExportKind { Local, Indirect, Star, Namespace, DefaultExpression };
+inline auto default_export_binding_name() -> JsString {
+    using namespace rstd::literals;
+    return JsString::from_utf8("*default*"_str);
+}
 struct ExportEntry {
     ExportKind kind;
     Option<usize> request;
@@ -350,6 +354,7 @@ class Script {
         return false;
     }
     auto class_info(ClassId id) const -> const ClassInfo & { return data_->classes[id.index]; }
+    auto has_class(ClassId id) const -> bool { return id.index < data_->classes.len(); }
     auto strict() const -> bool { return data_->strict; }
     auto is_module() const -> bool { return data_->module; }
     auto has_top_level_await() const -> bool { return data_->top_level_await; }

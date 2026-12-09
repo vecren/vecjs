@@ -15,18 +15,6 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace vecjs {
-struct SuperCallState {
-    EnvironmentId environment;
-    Value constructor;
-    Value callee;
-    Value new_target;
-    template <class V, class E> void trace(V &value, E &env) const {
-        env(environment);
-        value(constructor);
-        value(callee);
-        value(new_target);
-    }
-};
 class ExpressionExecution {
     enum class Position {
         Enter,
@@ -89,7 +77,6 @@ class ExpressionExecution {
         Vec<Value> arguments;
         Option<IteratorRecordData> iterator;
         Option<AsyncIteratorDelegationData> async_delegate;
-        Option<SuperCallState> super_call;
         usize index{};
         usize argument{};
         rstd::uint64_t length{};
@@ -300,8 +287,8 @@ class ExpressionExecution {
             return finish(context, OperandResult::Reference(context.private_reference(
                                        value(), data.as_PrivateMember().name)));
         case Position::SuperKey:
-            return finish(context, OperandResult::Reference(context.super_reference(
-                                       frame.value, frame.receiver, value())));
+            return finish(context, OperandResult::Reference(
+                                       context.super_reference(frame.receiver, value())));
         case Position::PrivateIn:
             return finish(
                 context, rstd_try(context.private_in(data.as_PrivateIn().name, value(), location)));
@@ -483,8 +470,8 @@ class ExpressionExecution {
                 return Ok(rstd::empty{});
             }
             auto result = data.is_SuperCall()
-                              ? rstd_try(context.super_call(*frame.super_call,
-                                                            frame.arguments.as_slice(), location))
+                              ? rstd_try(context.super_call(frame.value, frame.arguments.as_slice(),
+                                                            location))
                               : rstd_try(context.invoke(
                                     frame.value, frame.receiver, frame.arguments.as_slice(),
                                     frame.direct_eval, data.is_New(), location));
@@ -616,13 +603,12 @@ class ExpressionExecution {
             break;
         }
         case Position::TemplateAfter: {
-            auto converted = rstd_try(context.to_string(value(), location));
-            if (converted.abrupt())
-                return finish(context, rstd::move(converted));
-            frame.value =
-                Value::String(frame.value.as_String()
-                                  .value.concat(converted.value()->as_String().value)
-                                  .concat(*data.as_Template().parts[++frame.index].cooked));
+            const auto &suffix = *data.as_Template().parts[++frame.index].cooked;
+            auto appended =
+                rstd_try(context.append_template(frame.value, value(), suffix, location));
+            if (appended.abrupt())
+                return finish(context, rstd::move(appended));
+            frame.value = *appended.value();
             frame.position = Position::TemplateNext;
             break;
         }
@@ -671,7 +657,6 @@ class ExpressionExecution {
                 if (receiver.abrupt())
                     return finish(context, rstd::move(receiver));
                 frame.receiver = *receiver.value();
-                frame.value = context.home_object();
                 frame.position = Position::SuperKey;
                 push(data.as_SuperProperty().key);
                 break;
@@ -729,7 +714,7 @@ class ExpressionExecution {
                      data.is_New() ? ExpressionMode::Value : ExpressionMode::Operand);
                 break;
             case ExpressionData::Tag::SuperCall:
-                frame.super_call = Some(context.prepare_super_call());
+                frame.value = context.prepare_super_call();
                 frame.position = Position::CallStart;
                 break;
             case ExpressionData::Tag::Array:
@@ -892,8 +877,6 @@ class ExpressionExecution {
                 frame.iterator->trace(value);
             if (frame.async_delegate.is_some())
                 frame.async_delegate->trace(value);
-            if (frame.super_call.is_some())
-                frame.super_call->trace(value, environment);
         }
     }
     template <class Context>

@@ -25,6 +25,7 @@ enum class Op {
     ResolveProperty,
     LoadReference,
     StoreReference,
+    DeleteReference,
     UpdateReference,
     MakeArray,
     Call,
@@ -38,6 +39,7 @@ enum class Op {
     UpdateSlot,
     Drop,
     Dup,
+    Swap,
     Unary,
     Binary,
     Relation,
@@ -45,6 +47,7 @@ enum class Op {
     Jump,
     JumpIfFalse,
     JumpIfNullish,
+    JumpIfNullishCallee,
     Leave,
     EndFinally,
     IteratorOpen,
@@ -53,10 +56,39 @@ enum class Op {
     IteratorClose,
     EnterScope,
     EnterCatch,
+    EnterWith,
     NextIteration,
     ExitScope,
     BindPattern,
     CreateClosure,
+    LoadImportMeta,
+    DynamicImport,
+    InitializeName,
+    CreatePropertyClosure,
+    BeginArguments,
+    AppendArgument,
+    SpreadArguments,
+    AppendArray,
+    ArrayHole,
+    SpreadArray,
+    CreateObject,
+    ToPropertyKey,
+    DefineObjectProperty,
+    DefineObjectPrototype,
+    DefineObjectMethod,
+    SpreadObject,
+    AppendTemplate,
+    GetTemplateObject,
+    CreateClass,
+    CreateClassWithKey,
+    ResolvePrivate,
+    PrivateIn,
+    ResolveSuper,
+    ReadReference,
+    ReadReferenceForCall,
+    DropReference,
+    PrepareSuperCall,
+    SuperCall,
     Await,
     Yield,
     YieldStar,
@@ -83,6 +115,7 @@ struct ExceptionHandler {
 };
 
 enum class SuspensionMode { None, Await, Yield, AsyncGenerator };
+enum class IterationMode { Sync, Async, PropertyNames };
 
 enum class SlotKind { Parameter, Var, Let, Const };
 
@@ -116,6 +149,8 @@ enum class Operand {
     Scope,
     Pattern,
     Closure,
+    TemplateSite,
+    Class,
 };
 
 struct InstructionInfo {
@@ -146,6 +181,8 @@ constexpr InstructionInfo instruction_info[] = {
      usize(1)},
     {"StoreReference"_str, Operand::None, usize(1), usize(1), InstructionInfo::Flow::Next,
      usize(1)},
+    {"DeleteReference"_str, Operand::None, usize(0), usize(1), InstructionInfo::Flow::Next,
+     usize(1)},
     {"UpdateReference"_str, Operand::UpdateReference, usize(0), usize(1),
      InstructionInfo::Flow::Next, usize(1)},
     {"MakeArray"_str, Operand::ArrayLength, usize(0), usize(1)},
@@ -160,6 +197,7 @@ constexpr InstructionInfo instruction_info[] = {
     {"UpdateSlot"_str, Operand::UpdateSlot, usize(0), usize(1)},
     {"Drop"_str, Operand::None, usize(1), usize(0)},
     {"Dup"_str, Operand::None, usize(1), usize(2)},
+    {"Swap"_str, Operand::None, usize(2), usize(2)},
     {"Unary"_str, Operand::Unary, usize(1), usize(1)},
     {"Binary"_str, Operand::Binary, usize(2), usize(1)},
     {"Relation"_str, Operand::Relation, usize(2), usize(1)},
@@ -167,6 +205,7 @@ constexpr InstructionInfo instruction_info[] = {
     {"Jump"_str, Operand::Target, usize(0), usize(0), InstructionInfo::Flow::Jump},
     {"JumpIfFalse"_str, Operand::Target, usize(1), usize(0), InstructionInfo::Flow::Branch},
     {"JumpIfNullish"_str, Operand::Target, usize(1), usize(0), InstructionInfo::Flow::Branch},
+    {"JumpIfNullishCallee"_str, Operand::Target, usize(2), usize(2), InstructionInfo::Flow::Branch},
     {"Leave"_str, Operand::LeaveTarget, usize(1), usize(0), InstructionInfo::Flow::Jump},
     {"EndFinally"_str, Operand::None, usize(0), usize(0), InstructionInfo::Flow::Exit},
     {"IteratorOpen"_str, Operand::IteratorSlot, usize(1), usize(0)},
@@ -175,10 +214,42 @@ constexpr InstructionInfo instruction_info[] = {
     {"IteratorClose"_str, Operand::IteratorSlot, usize(0), usize(0)},
     {"EnterScope"_str, Operand::Scope, usize(0), usize(0)},
     {"EnterCatch"_str, Operand::Pattern, usize(0), usize(0)},
+    {"EnterWith"_str, Operand::None, usize(1), usize(0)},
     {"NextIteration"_str, Operand::Scope, usize(0), usize(0)},
     {"ExitScope"_str, Operand::None, usize(0), usize(0)},
     {"BindPattern"_str, Operand::Pattern, usize(1), usize(0)},
     {"CreateClosure"_str, Operand::Closure, usize(0), usize(1)},
+    {"LoadImportMeta"_str, Operand::None, usize(0), usize(1)},
+    {"DynamicImport"_str, Operand::None, usize(2), usize(1)},
+    {"InitializeName"_str, Operand::NameConstant, usize(1), usize(0)},
+    {"CreatePropertyClosure"_str, Operand::Closure, usize(1), usize(2)},
+    {"BeginArguments"_str, Operand::None, usize(0), usize(0)},
+    {"AppendArgument"_str, Operand::None, usize(1), usize(0)},
+    {"SpreadArguments"_str, Operand::None, usize(1), usize(0)},
+    {"AppendArray"_str, Operand::None, usize(2), usize(1)},
+    {"ArrayHole"_str, Operand::None, usize(1), usize(1)},
+    {"SpreadArray"_str, Operand::None, usize(2), usize(1)},
+    {"CreateObject"_str, Operand::None, usize(0), usize(1)},
+    {"ToPropertyKey"_str, Operand::None, usize(1), usize(1)},
+    {"DefineObjectProperty"_str, Operand::None, usize(3), usize(1)},
+    {"DefineObjectPrototype"_str, Operand::None, usize(3), usize(1)},
+    {"DefineObjectMethod"_str, Operand::Closure, usize(2), usize(1)},
+    {"SpreadObject"_str, Operand::None, usize(2), usize(1)},
+    {"AppendTemplate"_str, Operand::NameConstant, usize(2), usize(1)},
+    {"GetTemplateObject"_str, Operand::TemplateSite, usize(0), usize(1)},
+    {"CreateClass"_str, Operand::Class, usize(0), usize(1)},
+    {"CreateClassWithKey"_str, Operand::Class, usize(1), usize(2)},
+    {"ResolvePrivate"_str, Operand::NameConstant, usize(1), usize(0), InstructionInfo::Flow::Next,
+     usize(0), usize(1)},
+    {"PrivateIn"_str, Operand::NameConstant, usize(1), usize(1)},
+    {"ResolveSuper"_str, Operand::None, usize(2), usize(0), InstructionInfo::Flow::Next, usize(0),
+     usize(1)},
+    {"ReadReference"_str, Operand::None, usize(0), usize(1), InstructionInfo::Flow::Next, usize(1)},
+    {"ReadReferenceForCall"_str, Operand::None, usize(0), usize(2), InstructionInfo::Flow::Next,
+     usize(1)},
+    {"DropReference"_str, Operand::None, usize(0), usize(0), InstructionInfo::Flow::Next, usize(1)},
+    {"PrepareSuperCall"_str, Operand::None, usize(0), usize(1)},
+    {"SuperCall"_str, Operand::ArgumentCount, usize(1), usize(1)},
     {"Await"_str, Operand::None, usize(1), usize(1)},
     {"Yield"_str, Operand::None, usize(1), usize(1)},
     {"YieldStar"_str, Operand::None, usize(1), usize(1)},
@@ -315,9 +386,10 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     auto operand = instruction.operand;
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
         info.operand != Operand::LeaveTarget && info.operand != Operand::IteratorStep &&
-        info.operand != Operand::Closure && instruction.op != Op::IteratorOpen &&
+        info.operand != Operand::ArgumentCount && instruction.op != Op::CreateClosure &&
+        instruction.op != Op::CreateClass && instruction.op != Op::IteratorOpen &&
         instruction.op != Op::BindPattern && instruction.op != Op::EnterScope &&
-        instruction.flags != 0)
+        instruction.op != Op::LoadName && instruction.flags != 0)
         return false;
     switch (info.operand) {
     case Operand::None:
@@ -325,9 +397,11 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     case Operand::Constant:
         return operand < constants.len();
     case Operand::NameConstant:
-        return operand < constants.len() && constants[operand].is_String();
+        return operand < constants.len() && constants[operand].is_String() &&
+               instruction.flags <= 1;
     case Operand::ArgumentCount:
-        return operand <= usize::MAX - info.pop;
+        return instruction.flags == 0 ? operand <= usize::MAX - info.pop
+                                      : instruction.flags == 1 && operand == usize();
     case Operand::ArrayLength:
         return operand <= usize(u32::MAX.to_primitive());
     case Operand::Slot:
@@ -352,7 +426,8 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
                 (slot <= slots.len() && slots[slot - usize(1)].kind == SlotKind::Var));
     }
     case Operand::IteratorSlot:
-        return operand < iterator_slots && instruction.flags <= 1;
+        return operand < iterator_slots &&
+               instruction.flags <= static_cast<unsigned>(IterationMode::PropertyNames);
     case Operand::IteratorStep:
         return operand < instructions && usize(instruction.flags) < iterator_slots;
     case Operand::Scope:
@@ -364,6 +439,17 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
         const auto name = usize(instruction.flags);
         return script && script->has_expression(expression) &&
                script->expression(expression).data.is_Function() &&
+               (name == usize() ||
+                (name <= constants.len() && constants[name - usize(1)].is_String()));
+    }
+    case Operand::TemplateSite: {
+        const auto expression = ExpressionId{operand};
+        return script && script->has_expression(expression) &&
+               script->expression(expression).data.is_Template();
+    }
+    case Operand::Class: {
+        const auto name = usize(instruction.flags);
+        return script && script->has_class(ClassId{operand}) &&
                (name == usize() ||
                 (name <= constants.len() && constants[name - usize(1)].is_String()));
     }
@@ -384,6 +470,7 @@ auto has_jump_target(InstructionInfo::Flow flow) -> bool {
 struct StackDepth {
     usize values{};
     usize references{};
+    usize argument_lists{};
 
     auto operator==(const StackDepth &) const -> bool = default;
 };
@@ -571,12 +658,14 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             !is_valid_operand(instruction, slots, constants, instructions.len(), iterator_slots,
                               script))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
-        if (instruction.scope_depth != scope_depth ||
+        if ((!script && instruction.op == Op::EnterWith) ||
+            instruction.scope_depth != scope_depth ||
             (instruction.op == Op::ExitScope && scope_depth == 0))
             return Err(invalid(source, instruction.span, "invalid bytecode scope depth"_str));
         if (script) {
             scope_at.push(usize(scope));
-            if (instruction.op == Op::EnterScope || instruction.op == Op::EnterCatch) {
+            if (instruction.op == Op::EnterScope || instruction.op == Op::EnterCatch ||
+                instruction.op == Op::EnterWith) {
                 scope_parent[pc + usize(1)] = scope;
                 scope = pc + usize(1);
                 ++scope_depth;
@@ -595,7 +684,8 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             }
         }
         if ((instruction.op == Op::Await && !can_await) ||
-            (instruction.op == Op::IteratorOpen && instruction.flags != 0 && !can_await) ||
+            (instruction.op == Op::IteratorOpen &&
+             instruction.flags == static_cast<unsigned>(IterationMode::Async) && !can_await) ||
             ((instruction.op == Op::Yield || instruction.op == Op::YieldStar) && !can_yield) ||
             (instruction.op == Op::TailCall && suspension != SuspensionMode::None))
             return Err(
@@ -662,10 +752,19 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         auto pop = info.pop;
         if (info.operand == Operand::ArgumentCount || info.operand == Operand::ArrayLength)
             pop += instruction.operand;
-        if (before.values < pop || before.references < info.reference_pop)
+        const bool consumes_list = info.operand == Operand::ArgumentCount && instruction.flags != 0;
+        const bool edits_list =
+            instruction.op == Op::AppendArgument || instruction.op == Op::SpreadArguments;
+        if (before.values < pop || before.references < info.reference_pop ||
+            ((consumes_list || edits_list) && before.argument_lists == usize()))
             return Err(invalid(source, instruction.span, "bytecode stack underflow"_str));
         StackDepth after{before.values - pop + info.push,
-                         before.references - info.reference_pop + info.reference_push};
+                         before.references - info.reference_pop + info.reference_push,
+                         before.argument_lists};
+        if (consumes_list)
+            --after.argument_lists;
+        if (instruction.op == Op::BeginArguments)
+            ++after.argument_lists;
         if (after.values > maximum.values)
             maximum.values = after.values;
         if (after.references > maximum.references)
@@ -951,8 +1050,13 @@ auto disassemble(const Code &code) -> String {
             break;
         case Operand::IteratorSlot:
             output.push_str(rstd::format(" iterator={}", instruction.operand).as_str());
-            if (instruction.op == Op::IteratorOpen && instruction.flags != 0)
-                output.push_str(" async"_str);
+            if (instruction.op == Op::IteratorOpen) {
+                const auto mode = static_cast<IterationMode>(instruction.flags);
+                if (mode == IterationMode::Async)
+                    output.push_str(" async"_str);
+                else if (mode == IterationMode::PropertyNames)
+                    output.push_str(" keys"_str);
+            }
             break;
         case Operand::IteratorStep:
             output.push_str(
@@ -970,7 +1074,15 @@ auto disassemble(const Code &code) -> String {
                 output.push_str(" init"_str);
             break;
         case Operand::Closure:
+        case Operand::TemplateSite:
             output.push_str(rstd::format(" expression={}", instruction.operand).as_str());
+            if (instruction.flags != 0) {
+                const auto &name = code.constants()[usize(instruction.flags - 1)].as_String().value;
+                output.push_str(rstd::format(" ({})", name.to_utf8_lossy().as_str()).as_str());
+            }
+            break;
+        case Operand::Class:
+            output.push_str(rstd::format(" definition={}", instruction.operand).as_str());
             if (instruction.flags != 0) {
                 const auto &name = code.constants()[usize(instruction.flags - 1)].as_String().value;
                 output.push_str(rstd::format(" ({})", name.to_utf8_lossy().as_str()).as_str());
@@ -984,7 +1096,10 @@ auto disassemble(const Code &code) -> String {
             break;
         }
         case Operand::ArgumentCount:
-            output.push_str(rstd::format(" argc={}", instruction.operand).as_str());
+            if (instruction.flags == 0)
+                output.push_str(rstd::format(" argc={}", instruction.operand).as_str());
+            else
+                output.push_str(" spread"_str);
             break;
         case Operand::ArrayLength:
             output.push_str(rstd::format(" length={}", instruction.operand).as_str());

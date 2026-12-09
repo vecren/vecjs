@@ -53,6 +53,8 @@ class InterpreterExecution {
                 auto result = rstd_try(context.advance_bytecode(state));
                 if (state.has_binding()) {
                     push_binding(state.take_binding(), frame.outer_depth);
+                } else if (state.has_class()) {
+                    push_class(state.take_class(), frame.outer_depth);
                 } else if (!state.suspended()) {
                     completion_ = rstd::move(result);
                     rstd_assert(frames_.len() == usize(1));
@@ -138,6 +140,8 @@ class InterpreterExecution {
                     auto &parent = frames_[frames_.len() - usize(1)].state;
                     if (parent.is_Statement())
                         parent.as_Statement().value.resume_class(rstd::move(result));
+                    else if (parent.is_Bytecode())
+                        parent.as_Bytecode().value.resume_class(rstd::move(result));
                     else
                         parent.as_Expression().value.resume_class(rstd::move(result));
                 }
