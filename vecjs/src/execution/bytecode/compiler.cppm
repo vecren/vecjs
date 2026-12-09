@@ -291,7 +291,8 @@ class BodyCompiler {
         return true;
     }
     auto is_implicit_arguments(const JsString &name) const -> bool {
-        return uses_local_slots() && name == JsString::from_utf8("arguments"_str);
+        return uses_local_slots() && !is_arrow(script_.function(*function_).kind) &&
+               name == JsString::from_utf8("arguments"_str);
     }
     auto resolve_name(const JsString &name, Span span) -> bool {
         if (is_implicit_arguments(name))
@@ -980,14 +981,14 @@ class BodyCompiler {
 
     auto compile_function(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
         const auto &function = script_.function(*function_);
-        if (!function.simple_parameters || function.has_parameter_expressions)
-            return Ok(None<Rc<Code>>());
         switch (function.kind) {
         case FunctionKind::Ordinary:
         case FunctionKind::Method:
+        case FunctionKind::Arrow:
             break;
         case FunctionKind::Async:
         case FunctionKind::AsyncMethod:
+        case FunctionKind::AsyncArrow:
             suspension_mode_ = SuspensionMode::Await;
             break;
         case FunctionKind::Generator:
@@ -1003,6 +1004,7 @@ class BodyCompiler {
         }
         const auto &scope = root_scope();
         function_environment_ = managed_scopes_ || !scope.functions.is_empty() ||
+                                !function.simple_parameters || function.has_parameter_expressions ||
                                 suspension_mode_ != SuspensionMode::None;
         if (function_environment_ && !scope.lexical_names.is_empty() && !require_binding_context())
             return Ok(None<Rc<Code>>());

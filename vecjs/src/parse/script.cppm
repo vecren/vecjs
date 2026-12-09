@@ -400,8 +400,7 @@ class Parser {
         auto function_scope = scope_;
         Vec<StatementId> body;
         bool own_strict = false;
-        if ((kind == FunctionKind::Arrow || kind == FunctionKind::AsyncArrow) &&
-            !is(Punctuator::LeftBrace)) {
+        if (is_arrow(kind) && !is(Punctuator::LeftBrace)) {
             auto value = rstd_try(expression(2));
             body.push(add_statement(script_.expression(value).span.begin,
                                     StatementData::Return(Some(value))));
@@ -418,10 +417,7 @@ class Parser {
             }
             if (bounds.is_some() && current_.span.begin != bounds->body_end)
                 return Err(error("invalid dynamic function body boundary"_str));
-            rstd_try(advance(declaration || kind == FunctionKind::Arrow ||
-                                     kind == FunctionKind::AsyncArrow
-                                 ? LexicalGoal::RegExp
-                                 : LexicalGoal::Div));
+            rstd_try(advance(declaration || is_arrow(kind) ? LexicalGoal::RegExp : LexicalGoal::Div));
         }
         auto span = Span{begin, previous_end_};
         if (own_strict && !simple)
@@ -663,9 +659,7 @@ class Parser {
     }
     auto bare_arrow(ExpressionId id) const -> bool {
         const auto &data = script_.expression(id).data;
-        return data.is_Function() &&
-               (script_.function(data.as_Function().function).kind == FunctionKind::Arrow ||
-                script_.function(data.as_Function().function).kind == FunctionKind::AsyncArrow);
+        return data.is_Function() && is_arrow(script_.function(data.as_Function().function).kind);
     }
     auto ends_with_arrow(ExpressionId id) const -> bool {
         for (;;) {

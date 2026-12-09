@@ -1172,15 +1172,31 @@ class Heap {
         auto record = rstd_try(declarative_environment(*environment));
         return Ok(Some(FunctionBindings(*record->function_bindings())));
     }
+    auto resolve_this_binding(EnvironmentId id) const -> Result<Option<Value>, EnvironmentError> {
+        for (;;) {
+            auto *record = rstd_try(storage_.get()->resolve(id).map_err(
+                [](HeapError e) { return EnvironmentError::Storage(e); }));
+            if (record->is_Declarative()) {
+                const auto &environment = record->as_Declarative().record;
+                if (environment.is_module())
+                    return Ok(Some(Value{}));
+                if (environment.function_bindings().is_some()) {
+                    auto value = rstd_try(environment.get_this_binding().map_err(
+                        [](BindingError e) { return EnvironmentError::Binding(e); }));
+                    return Ok(Some(rstd::move(value)));
+                }
+            }
+            auto outer = record->outer();
+            if (outer.is_none())
+                return Ok(None<Value>());
+            id = *outer;
+        }
+    }
     auto get_this_binding(EnvironmentId id) const -> Result<Value, EnvironmentError> {
-        auto environment = rstd_try(function_environment(id).map_err(
-            [](HeapError e) { return EnvironmentError::Storage(e); }));
-        if (environment.is_none())
+        auto binding = rstd_try(resolve_this_binding(id));
+        if (binding.is_none())
             return Err(EnvironmentError::Binding(BindingError::Missing));
-        return declarative_environment(*environment)
-            .unwrap()
-            ->get_this_binding()
-            .map_err([](BindingError e) { return EnvironmentError::Binding(e); });
+        return Ok(binding.unwrap());
     }
     auto bind_this_value(EnvironmentId id, Value value) -> Result<Value, EnvironmentError> {
         rstd_try(storage_.get()->validate(value).map_err(

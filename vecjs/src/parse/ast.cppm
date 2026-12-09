@@ -91,6 +91,9 @@ enum class FunctionKind {
     FieldInitializer,
     StaticBlock
 };
+constexpr auto is_arrow(FunctionKind kind) -> bool {
+    return kind == FunctionKind::Arrow || kind == FunctionKind::AsyncArrow;
+}
 enum class ObjectEntryKind { Data, Prototype, Method, CoverInitialized };
 enum class RelationalOperator { In, InstanceOf };
 class ObjectEntry {

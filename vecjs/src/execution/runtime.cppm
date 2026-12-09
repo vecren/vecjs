@@ -339,19 +339,22 @@ class Runtime {
             .unwrap();
         return Completion::throw_(error.value());
     }
-    auto get_this_binding(EnvironmentId environment) -> Completion {
-        auto value = heap_.get_this_binding(environment);
-        if (value.is_ok())
-            return Completion::normal(value.unwrap());
-        rstd_assert(value.unwrap_err().is_Binding());
+    auto this_binding_error(const EnvironmentError &error) -> Completion {
+        rstd_assert(error.is_Binding());
         return binding_error(
             {BindingFailureKind::ReferenceError, JsString{}, "this is not initialized"_str});
     }
-    auto this_value(bool module) -> Completion {
-        auto lexical = context_.lexical().value();
-        if (heap_.function_bindings(lexical).unwrap().is_some())
-            return get_this_binding(lexical);
-        return Completion::normal(module ? Value{} : realm().global().value());
+    auto get_this_binding(EnvironmentId environment) -> Completion {
+        auto value = heap_.get_this_binding(environment);
+        return value.is_ok() ? Completion::normal(value.unwrap())
+                             : this_binding_error(value.unwrap_err());
+    }
+    auto this_value() -> Completion {
+        auto found = heap_.resolve_this_binding(context_.lexical().value());
+        if (found.is_err())
+            return this_binding_error(found.unwrap_err());
+        auto binding = found.unwrap();
+        return Completion::normal(binding.is_some() ? binding.unwrap() : realm().global().value());
     }
     auto current_new_target() -> Value {
         auto bindings = heap_.function_bindings(context_.lexical().value()).unwrap();
@@ -2002,6 +2005,7 @@ class Runtime {
         }
         auto code = target.as_ECMAScript().code;
         const auto &function = code.script.function(code.function);
+        const bool lexical_this = is_arrow(function.kind);
         if (code.is_class_constructor() && new_target.is_Undefined())
             return Ok(type_error("class constructor requires new"_str));
         bool derived = code.constructor_kind == ConstructorKind::Derived;
@@ -2016,8 +2020,7 @@ class Runtime {
                                         ? GeneratorKind::Sync
                                         : GeneratorKind::None);
         context_.set_private_environment(code.private_environment);
-        if (function.kind != FunctionKind::Arrow && function.kind != FunctionKind::AsyncArrow &&
-            !context_.strict()) {
+        if (!lexical_this && !context_.strict()) {
             if (receiver.is_Null() || receiver.is_Undefined())
                 receiver = realm().global().value();
             else if (!receiver.is_Object()) {
@@ -2033,23 +2036,24 @@ class Runtime {
             if (prepared.is_some() && !(**prepared).needs_function_environment()) {
                 context_.set_lexical(heap_.root(code.environment).unwrap()).unwrap();
                 context_.set_variable(None()).unwrap();
+                if (lexical_this)
+                    return evaluate_bytecode_body(**prepared, arguments, nullptr, &transfer);
                 auto receiver_root = heap_.root(receiver).unwrap();
                 BytecodeBindings bindings{receiver, new_target};
-                return evaluate_bytecode_body(**prepared, arguments, &bindings, &transfer, false);
+                return evaluate_bytecode_body(**prepared, arguments, &bindings, &transfer);
             }
         }
         if (options_.bytecode && prepared.is_none())
             ++bytecode_stats_.fallbacks;
         context_
-            .set_lexical(
-                (function.kind == FunctionKind::Arrow || function.kind == FunctionKind::AsyncArrow)
-                    ? heap_.make_environment(Some(code.environment)).unwrap()
-                    : heap_
-                          .make_function_environment(
-                              code.environment,
-                              {receiver, rstd::move(new_target), code.home_object, !derived,
-                               Some(ObjectId(callee.as_Object().id)), derived})
-                          .unwrap())
+            .set_lexical(lexical_this
+                             ? heap_.make_environment(Some(code.environment)).unwrap()
+                             : heap_
+                                   .make_function_environment(
+                                       code.environment,
+                                       {receiver, rstd::move(new_target), code.home_object,
+                                        !derived, Some(ObjectId(callee.as_Object().id)), derived})
+                                   .unwrap())
             .unwrap();
         auto function_environment = EnvironmentRoot(context_.lexical());
         context_.set_variable(Some(EnvironmentRoot(context_.lexical()))).unwrap();
@@ -2087,7 +2091,7 @@ class Runtime {
         bool generator = function.kind == FunctionKind::Generator ||
                          function.kind == FunctionKind::GeneratorMethod;
         if (prepared.is_some() && !asynchronous && !generator && !async_generator)
-            return evaluate_bytecode_body(**prepared, {}, nullptr, &transfer, false);
+            return evaluate_bytecode_body(**prepared, {}, nullptr, &transfer);
         auto body = prepared.is_some() ? InterpreterExecution(bytecode::Execution(
                                              Rc<bytecode::Code>(*prepared), context_.snapshot()))
                                        : InterpreterExecution(StatementExecution::function(
@@ -2247,7 +2251,6 @@ class Runtime {
         Runtime &runtime;
         const BytecodeBindings *bindings;
         Option<CallRequest> *transfer;
-        bool module;
 
         auto snapshot() const -> ExecutionContext { return runtime.context_.snapshot(); }
         void set_lexical(EnvironmentId environment) {
@@ -2268,8 +2271,7 @@ class Runtime {
         }
 
         auto load_this(Span) -> Result<Completion, Diagnostic> {
-            return Ok(bindings ? Completion::normal(bindings->receiver)
-                               : runtime.this_value(module));
+            return Ok(bindings ? Completion::normal(bindings->receiver) : runtime.this_value());
         }
         auto load_new_target(Span) -> Result<Completion, Diagnostic> {
             return Ok(Completion::normal(bindings ? Value(bindings->new_target)
@@ -2410,14 +2412,14 @@ class Runtime {
     };
 
     auto run_bytecode(const bytecode::Code &code, slice<Value> arguments,
-                      const BytecodeBindings *bindings, Option<CallRequest> *transfer,
-                      bool module = false) -> Result<Completion, Diagnostic> {
+                      const BytecodeBindings *bindings, Option<CallRequest> *transfer)
+        -> Result<Completion, Diagnostic> {
         bytecode::Frame frame(code);
         auto slots = code.slots();
         for (usize i; i < slots.len() && slots[i].kind == bytecode::SlotKind::Parameter; ++i)
             frame.set_parameter(i, argument_at(arguments, i));
         auto roots = heap_.retain_active(frame);
-        BytecodeContext context{*this, bindings, transfer, module};
+        BytecodeContext context{*this, bindings, transfer};
         ++bytecode_stats_.calls;
         if (!code.has_binding_context())
             return frame.run(context);
@@ -2432,9 +2434,9 @@ class Runtime {
     }
 
     auto evaluate_bytecode_body(const bytecode::Code &code, slice<Value> arguments,
-                                const BytecodeBindings *bindings, Option<CallRequest> *transfer,
-                                bool module) -> Result<Completion, Diagnostic> {
-        auto result = rstd_try(run_bytecode(code, arguments, bindings, transfer, module));
+                                const BytecodeBindings *bindings, Option<CallRequest> *transfer)
+        -> Result<Completion, Diagnostic> {
+        auto result = rstd_try(run_bytecode(code, arguments, bindings, transfer));
         if (result.kind() == CompletionKind::Return)
             return Ok(Completion::normal(*result.value()));
         return Ok(rstd::move(result));
@@ -2444,7 +2446,7 @@ class Runtime {
             auto prepared = rstd_try(prepare_bytecode(script, None()));
             if (prepared.is_some()) {
                 ++bytecode_stats_.script_calls;
-                return evaluate_bytecode_body(**prepared, {}, nullptr, nullptr, script.is_module());
+                return evaluate_bytecode_body(**prepared, {}, nullptr, nullptr);
             }
             ++bytecode_stats_.fallbacks;
         }
@@ -2468,9 +2470,8 @@ class Runtime {
         }
         const auto &scope = code.script.scope(function.scope);
         auto arguments_name = string("arguments"_str);
-        bool arguments_needed = function.kind != FunctionKind::Arrow &&
-                                function.kind != FunctionKind::AsyncArrow &&
-                                !heap_.has_binding(parameters, arguments_name).unwrap();
+        bool arguments_needed =
+            !is_arrow(function.kind) && !heap_.has_binding(parameters, arguments_name).unwrap();
         if (!function.has_parameter_expressions) {
             for (const auto &declaration : scope.functions)
                 if (declaration.name == arguments_name)
@@ -2724,7 +2725,7 @@ class Runtime {
                                              .value()));
         }
         case ExpressionData::Tag::This:
-            return Ok(this_value(script.is_module()));
+            return Ok(this_value());
         case ExpressionData::Tag::NewTarget:
             return Ok(Completion::normal(current_new_target()));
         default:
@@ -2814,7 +2815,7 @@ class Runtime {
                     ++runtime.bytecode_stats_.script_calls;
             } else if (state.resuming())
                 ++runtime.bytecode_stats_.resumptions;
-            BytecodeContext context{runtime, nullptr, nullptr, state.script_body()};
+            BytecodeContext context{runtime, nullptr, nullptr};
             auto result = rstd_try(state.run(context));
             if (state.script_body() && result.kind() == CompletionKind::Return)
                 return Ok(Completion::normal());
