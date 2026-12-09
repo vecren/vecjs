@@ -601,6 +601,12 @@ class Heap {
         return Ok(Root(storage_, rstd::move(value)));
     }
 
+    auto root_if_traced(const Value &value) -> Result<Option<Root>, HeapError> {
+        if (!value.is_Object() && !value.is_Symbol())
+            return Ok(None<Root>());
+        return Ok(Some(rstd_try(root(value))));
+    }
+
     auto root(Rc<PromiseGroup> group) -> Result<PromiseGroupRoot, HeapError> {
         Option<HeapError> failure;
         auto validate = [&](Value value) {

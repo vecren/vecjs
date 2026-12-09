@@ -2411,8 +2411,10 @@ class Runtime {
         };
         template <class State> auto retain(const State &state) -> Roots {
             Roots roots;
-            auto value = [&](Value value) {
-                roots.values.push(runtime.heap_.root(rstd::move(value)).unwrap());
+            auto value = [&](const Value &value) {
+                auto root = runtime.heap_.root_if_traced(value).unwrap();
+                if (root.is_some())
+                    roots.values.push(rstd::move(*root));
             };
             auto environment = [&](EnvironmentId id) {
                 roots.environments.push(runtime.heap_.root(id).unwrap());
