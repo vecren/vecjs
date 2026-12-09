@@ -413,12 +413,16 @@ auto root_data(Rc<PromiseGroup> value) -> RootData {
     return RootData::PromiseGroup(rstd::move(value));
 }
 
+auto needs_tracing(const Value &value) -> bool { return value.is_Object() || value.is_Symbol(); }
+
 struct HeapStorage {
     rstd::uint64_t id;
     Vec<ObjectSlot> objects;
     Vec<EnvironmentSlot> environments;
     Vec<Option<RootData>> roots;
     Vec<usize> free_roots;
+    Vec<RootData> scoped_roots;
+    usize root_scope_depth{};
 
     HeapStorage() {
         static rstd::uint64_t next_id = 1;
@@ -550,6 +554,41 @@ using Root = RootHandle<Value>;
 using EnvironmentRoot = RootHandle<EnvironmentId>;
 using PromiseGroupRoot = RootHandle<Rc<PromiseGroup>>;
 
+class ScopedRoots {
+    Rc<HeapStorage> storage_;
+    usize start_;
+    usize depth_;
+
+    template <class State>
+    ScopedRoots(Rc<HeapStorage> storage, const State &state)
+        : storage_(rstd::move(storage)), start_(storage_.get()->scoped_roots.len()),
+          depth_(++storage_.get()->root_scope_depth) {
+        auto &heap = *storage_.get();
+        auto value = [&](const Value &edge) {
+            if (needs_tracing(edge)) {
+                heap.validate(edge).unwrap();
+                heap.scoped_roots.push(root_data(edge));
+            }
+        };
+        auto environment = [&](EnvironmentId id) {
+            heap.environment_index(id).unwrap();
+            heap.scoped_roots.push(root_data(id));
+        };
+        state.trace(value, environment);
+    }
+    friend class Heap;
+
+  public:
+    ScopedRoots(const ScopedRoots &) = delete;
+    auto operator=(const ScopedRoots &) -> ScopedRoots & = delete;
+    ~ScopedRoots() {
+        auto &heap = *storage_.get();
+        rstd_assert(heap.root_scope_depth == depth_);
+        heap.scoped_roots.truncate(start_);
+        --heap.root_scope_depth;
+    }
+};
+
 class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
 
@@ -602,9 +641,14 @@ class Heap {
     }
 
     auto root_if_traced(const Value &value) -> Result<Option<Root>, HeapError> {
-        if (!value.is_Object() && !value.is_Symbol())
+        if (!needs_tracing(value))
             return Ok(None<Root>());
         return Ok(Some(rstd_try(root(value))));
+    }
+
+    // Destroy scopes in reverse creation order on each heap.
+    template <class State> auto retain_scoped(const State &state) -> ScopedRoots {
+        return ScopedRoots(storage_, state);
     }
 
     auto root(Rc<PromiseGroup> group) -> Result<PromiseGroupRoot, HeapError> {
@@ -3028,6 +3072,8 @@ class Heap {
         for (const auto &root : storage_.get()->roots)
             if (root.is_some())
                 work.push(RootData(*root));
+        for (const auto &root : storage_.get()->scoped_roots)
+            work.push(RootData(root));
         auto alive = [&](collection::WeakIdentity identity) {
             auto id = identity.value;
             if (id.heap == 0)

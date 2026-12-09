@@ -437,7 +437,6 @@ class BindingExecution {
             rstd_try(context.tick(span()));
             rstd_try(advance(context));
             context_ = context.snapshot();
-            roots = context.retain(*this);
             return Ok(rstd::empty{});
         }();
         running_ = false;

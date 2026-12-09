@@ -278,7 +278,6 @@ class InterpreterExecution {
             operand_ = OperandResult::Value(Value{});
             return Err(rstd::move(error));
         }
-        roots = context.retain(*this);
         return Ok(frames_.is_empty());
     }
 };

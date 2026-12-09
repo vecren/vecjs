@@ -140,10 +140,11 @@ class ExpressionExecution {
     template <class Context>
     auto finish(Context &context, OperandResult result) -> Result<rstd::empty, Diagnostic> {
         result_ = rstd::move(result);
-        auto roots = context.retain(*this);
         if (frames_[frames_.len() - usize(1)].mode == ExpressionMode::Value &&
-            result_.is_Reference())
+            result_.is_Reference()) {
+            auto roots = context.retain(*this);
             result_ = OperandResult::from_completion(rstd_try(context.get(result_, span())));
+        }
         (void)frames_.pop().unwrap();
         return Ok(rstd::empty{});
     }
@@ -924,7 +925,6 @@ class ExpressionExecution {
             rstd_try(context.tick(span()));
             rstd_try(advance(context));
             context_ = context.snapshot();
-            roots = context.retain(*this);
             return Ok(rstd::empty{});
         }();
         running_ = false;

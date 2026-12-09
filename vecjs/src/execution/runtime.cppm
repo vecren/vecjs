@@ -2405,22 +2405,8 @@ class Runtime {
     };
     struct ExecutionAdapter {
         Runtime &runtime;
-        struct Roots {
-            Vec<Root> values;
-            Vec<EnvironmentRoot> environments;
-        };
-        template <class State> auto retain(const State &state) -> Roots {
-            Roots roots;
-            auto value = [&](const Value &value) {
-                auto root = runtime.heap_.root_if_traced(value).unwrap();
-                if (root.is_some())
-                    roots.values.push(rstd::move(*root));
-            };
-            auto environment = [&](EnvironmentId id) {
-                roots.environments.push(runtime.heap_.root(id).unwrap());
-            };
-            state.trace(value, environment);
-            return roots;
+        template <class State> auto retain(const State &state) -> ScopedRoots {
+            return runtime.heap_.retain_scoped(state);
         }
         auto activate(const ExecutionContext &context, unsigned depth, Span span)
             -> Result<ExecutionActivation, Diagnostic> {
@@ -2974,12 +2960,10 @@ class Runtime {
         auto id = generator.as_Object().id;
         ExecutionAdapter context{*this};
         OperationContext operations{*this};
-        auto roots = context.retain(state);
         for (;;) {
-            while (!state.completed() && !state.suspended()) {
+            while (!state.completed() && !state.suspended())
                 rstd_try(state.step(context));
-                roots = context.retain(state);
-            }
+            auto roots = context.retain(state);
             if (state.completed()) {
                 auto completion = rstd::move(state).take_completion();
                 auto value =
@@ -3006,14 +2990,12 @@ class Runtime {
                     return Ok(Completion::normal(Value{}));
                 }
                 state.resume(rstd::move(*next));
-                roots = context.retain(state);
                 continue;
             }
             auto promise = rstd_try(builtins::promise::resolve(
                 operations, realm().promise_constructor().value(), suspension.value, span));
             if (promise.abrupt()) {
                 state.resume(rstd::move(promise));
-                roots = context.retain(state);
                 continue;
             }
             auto awaited = heap_.root(*promise.value()).unwrap();
@@ -3110,13 +3092,11 @@ class Runtime {
         auto cap = heap_.async_capability(record.as_Object().id).unwrap();
         ExecutionAdapter context{*this};
         OperationContext operations{*this};
-        auto roots = context.retain(state);
         auto run = [&]() -> Result<Completion, Diagnostic> {
             for (;;) {
-                while (!state.completed() && !state.suspended()) {
+                while (!state.completed() && !state.suspended())
                     rstd_try(state.step(context));
-                    roots = context.retain(state);
-                }
+                auto roots = context.retain(state);
                 if (state.completed()) {
                     auto completion = rstd::move(state).take_completion();
                     auto value =
@@ -3195,7 +3175,6 @@ class Runtime {
                 received.kind() == CompletionKind::Return ? *received.value() : Value{}, true));
         }
         ExecutionAdapter context{*this};
-        auto roots = context.retain(*state);
         if (state->suspended())
             state->resume(rstd::move(received));
         while (!state->completed() && !state->suspended()) {
@@ -3204,8 +3183,8 @@ class Runtime {
                 heap_.finish_generator(generator.as_Object().id).unwrap();
                 return Err(advanced.unwrap_err());
             }
-            roots = context.retain(*state);
         }
+        auto roots = context.retain(*state);
         if (state->suspended()) {
             auto yielded = state->suspension();
             auto result = yielded.iterator_result

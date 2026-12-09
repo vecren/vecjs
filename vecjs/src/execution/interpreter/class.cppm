@@ -391,7 +391,6 @@ class ClassExecution {
             rstd_try(advance(context));
             if (frame_.is_some())
                 frame_->request.context = context.snapshot();
-            roots = context.retain(*this);
             return Ok(rstd::empty{});
         }();
         running_ = false;
