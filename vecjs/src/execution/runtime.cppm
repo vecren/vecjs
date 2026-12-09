@@ -2173,6 +2173,39 @@ class Runtime {
         return Ok(IteratorRecordResult::Iterator(iteration::store(acquired.as_Iterator().record)));
     }
 
+    auto iterator_step(IteratorRecordData &data, Span span) -> Result<Completion, Diagnostic> {
+        OperationContext context{*this};
+        auto record = iteration::retain(heap_, data).unwrap();
+        auto result = iteration::step_value(context, record, span);
+        data = iteration::store(record);
+        return result;
+    }
+    auto close_iterator(IteratorRecordData &data, Completion completion, Span span)
+        -> Result<Completion, Diagnostic> {
+        OperationContext context{*this};
+        auto record = iteration::retain(heap_, data).unwrap();
+        return iteration::close(context, record, rstd::move(completion), span);
+    }
+    auto async_iterator_next(IteratorRecordData &record, Span span)
+        -> Result<Completion, Diagnostic> {
+        OperationContext context{*this};
+        return builtins::async_iterator::next(context, record, span);
+    }
+    auto async_iterator_value(Value result, Span span) -> Result<Completion, Diagnostic> {
+        OperationContext context{*this};
+        return builtins::async_iterator::step_value(context, result, span);
+    }
+    auto close_async_iterator(IteratorRecordData &record, Span span)
+        -> Result<Completion, Diagnostic> {
+        OperationContext context{*this};
+        return builtins::async_iterator::close(context, record, span);
+    }
+    auto finish_async_iterator_close(Completion result, Completion pending) -> Completion {
+        OperationContext context{*this};
+        return builtins::async_iterator::finish_close(context, rstd::move(result),
+                                                     rstd::move(pending));
+    }
+
     auto delegate(IteratorRecordData &record, Completion received, Span span)
         -> Result<IteratorDelegationResult, Diagnostic> {
         auto retained = iteration::retain(heap_, record).unwrap();
@@ -2308,6 +2341,27 @@ class Runtime {
         auto get_iterator(Value value, bool async, Span span)
             -> Result<IteratorRecordResult, Diagnostic> {
             return runtime.iterator_record(rstd::move(value), async, span);
+        }
+        auto iterator_step(IteratorRecordData &data, Span span) -> Result<Completion, Diagnostic> {
+            return runtime.iterator_step(data, span);
+        }
+        auto close_iterator(IteratorRecordData &data, Completion completion, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.close_iterator(data, rstd::move(completion), span);
+        }
+        auto async_iterator_next(IteratorRecordData &record, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.async_iterator_next(record, span);
+        }
+        auto async_iterator_value(Value result, Span span) -> Result<Completion, Diagnostic> {
+            return runtime.async_iterator_value(rstd::move(result), span);
+        }
+        auto close_async_iterator(IteratorRecordData &record, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.close_async_iterator(record, span);
+        }
+        auto finish_async_iterator_close(Completion result, Completion pending) -> Completion {
+            return runtime.finish_async_iterator_close(rstd::move(result), rstd::move(pending));
         }
         template <class IteratorState>
         auto delegate(IteratorState &state, Completion received, Span span)
@@ -2944,32 +2998,23 @@ class Runtime {
         }
         auto async_iterator_next(IteratorRecordData &record, Span span)
             -> Result<Completion, Diagnostic> {
-            OperationContext context{runtime};
-            return builtins::async_iterator::next(context, record, span);
+            return runtime.async_iterator_next(record, span);
         }
         auto async_iterator_value(Value result, Span span) -> Result<Completion, Diagnostic> {
-            OperationContext context{runtime};
-            return builtins::async_iterator::step_value(context, result, span);
+            return runtime.async_iterator_value(rstd::move(result), span);
         }
         auto close_async_iterator(IteratorRecordData &record, Span span)
             -> Result<Completion, Diagnostic> {
-            OperationContext context{runtime};
-            return builtins::async_iterator::close(context, record, span);
+            return runtime.close_async_iterator(record, span);
         }
         auto finish_async_iterator_close(Completion result, Completion pending) -> Completion {
-            OperationContext context{runtime};
-            return builtins::async_iterator::finish_close(context, rstd::move(result),
-                                                          rstd::move(pending));
+            return runtime.finish_async_iterator_close(rstd::move(result), rstd::move(pending));
         }
         auto get_iterator(Value value, Span span) -> Result<IteratorRecordResult, Diagnostic> {
             return runtime.iterator_record(rstd::move(value), false, span);
         }
         auto iterator_step(IteratorRecordData &data, Span span) -> Result<Completion, Diagnostic> {
-            OperationContext context{runtime};
-            auto record = iteration::retain(runtime.heap_, data).unwrap();
-            auto result = iteration::step_value(context, record, span);
-            data = iteration::store(record);
-            return result;
+            return runtime.iterator_step(data, span);
         }
         auto iterator_skip(IteratorRecordData &data, Span span) -> Result<Completion, Diagnostic> {
             OperationContext context{runtime};
@@ -3002,9 +3047,7 @@ class Runtime {
         }
         auto close_iterator(IteratorRecordData &data, Completion completion, Span span)
             -> Result<Completion, Diagnostic> {
-            OperationContext context{runtime};
-            auto record = iteration::retain(runtime.heap_, data).unwrap();
-            return iteration::close(context, record, rstd::move(completion), span);
+            return runtime.close_iterator(data, rstd::move(completion), span);
         }
         auto get(OperandResult &operand, Span span) -> Result<Completion, Diagnostic> {
             return runtime.get_operand(operand, span);

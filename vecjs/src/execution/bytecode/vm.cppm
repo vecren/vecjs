@@ -27,6 +27,16 @@ class Frame {
         Completion completion;
         Option<Destination> destination;
     };
+    struct LoopIterator {
+        IteratorRecordData record;
+        Option<Value> current;
+        bool asynchronous;
+    };
+    struct IteratorAwait {
+        usize slot;
+        usize done;
+        bool closing;
+    };
     class Delegation {
         RSTD_ENUM(Delegation, (Sync, (IteratorRecordData data;)),
                   (Async, (AsyncIteratorDelegationData data;)))
@@ -37,10 +47,12 @@ class Frame {
     Vec<bool> initialized_;
     Vec<Reference> references_;
     Vec<PendingExit> pending_exits_;
+    Vec<Option<LoopIterator>> iterators_;
     usize pc_{};
     Option<ExecutionSuspension> suspension_;
     Option<Completion> received_;
     Option<Delegation> delegation_;
+    Option<IteratorAwait> iterator_await_;
     bool awaiting_yield_return_{};
 
     auto operand(usize depth) const -> const Value & { return values_[values_.len() - depth]; }
@@ -53,6 +65,47 @@ class Frame {
     void replace_operands(usize count, Value value) {
         values_.truncate(values_.len() - count);
         push(rstd::move(value));
+    }
+
+    auto pending_exit() -> PendingExit & { return pending_exits_[pending_exits_.len() - usize(1)]; }
+
+    auto finish_iterator_step(usize slot, usize done, Completion result) -> Completion {
+        auto &iterator = iterators_[slot];
+        if (result.abrupt() || result.value().is_none()) {
+            iterator = None();
+            if (result.abrupt())
+                return result;
+            pc_ = done;
+        } else {
+            iterator->current = Some(Value(*result.value()));
+        }
+        return Completion::normal();
+    }
+    void finish_iterator_close(usize slot, Completion closed) {
+        iterators_[slot] = None();
+        auto &pending = pending_exit();
+        if (closed.abrupt())
+            pending.destination = None();
+        pending.completion = rstd::move(closed);
+    }
+    void await_iterator(IteratorAwait action, Value value) {
+        iterator_await_ = Some(rstd::move(action));
+        suspension_ = Some(ExecutionSuspension{rstd::move(value), false, SuspensionKind::Await});
+    }
+
+    template <class Context>
+    auto resume_iterator(Context &context, Completion received, Span span)
+        -> Result<Completion, Diagnostic> {
+        auto action = iterator_await_.take().unwrap();
+        if (action.closing) {
+            finish_iterator_close(action.slot,
+                                  context.finish_async_iterator_close(
+                                      rstd::move(received), rstd::move(pending_exit().completion)));
+            return Ok(Completion::normal());
+        }
+        if (!received.abrupt())
+            received = rstd_try(context.async_iterator_value(*received.value(), span));
+        return Ok(finish_iterator_step(action.slot, action.done, rstd::move(received)));
     }
 
     auto transfer(Completion &completion, Option<Destination> destination = None()) -> bool {
@@ -338,6 +391,69 @@ class Frame {
                 transfer(pending.completion, rstd::move(pending.destination));
                 break;
             }
+            case Op::IteratorOpen: {
+                auto &iterator = iterators_[argument];
+                if (iterator.is_some())
+                    return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                          "bytecode iterator slot is occupied"_str});
+                const bool async = instruction.flags != 0;
+                auto acquired = rstd_try(context.get_iterator(operand(usize(1)), async, span));
+                if (acquired.is_Abrupt())
+                    return Ok(rstd::move(acquired.as_Abrupt().completion));
+                iterator =
+                    Some(LoopIterator{rstd::move(acquired.as_Iterator().record), None(), async});
+                (void)pop();
+                break;
+            }
+            case Op::IteratorStep: {
+                const auto slot = usize(instruction.flags);
+                auto &iterator = iterators_[slot];
+                if (iterator.is_none() || iterator->current.is_some())
+                    return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                          "bytecode iterator is not ready to advance"_str});
+                const bool async = iterator->asynchronous;
+                auto step = rstd_try(async ? context.async_iterator_next(iterator->record, span)
+                                           : context.iterator_step(iterator->record, span));
+                if (async && !step.abrupt()) {
+                    await_iterator(IteratorAwait{slot, argument, false}, *step.value());
+                    return Ok(Completion::normal());
+                }
+                auto result = finish_iterator_step(slot, argument, rstd::move(step));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                break;
+            }
+            case Op::IteratorValue: {
+                auto &iterator = iterators_[argument];
+                if (iterator.is_none() || iterator->current.is_none())
+                    return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                          "bytecode iterator has no current value"_str});
+                push(iterator->current.take().unwrap());
+                break;
+            }
+            case Op::IteratorClose: {
+                auto &iterator = iterators_[argument];
+                if (iterator.is_none())
+                    break;
+                if (pending_exits_.is_empty())
+                    return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                          "bytecode iterator close has no pending completion"_str});
+                if (iterator->asynchronous) {
+                    auto closing = rstd_try(context.close_async_iterator(iterator->record, span));
+                    if (!closing.abrupt() && closing.value().is_some()) {
+                        await_iterator(IteratorAwait{argument, {}, true}, *closing.value());
+                        return Ok(Completion::normal());
+                    }
+                    finish_iterator_close(
+                        argument, context.finish_async_iterator_close(
+                                      rstd::move(closing), rstd::move(pending_exit().completion)));
+                } else {
+                    auto closed = rstd_try(context.close_iterator(
+                        iterator->record, rstd::move(pending_exit().completion), span));
+                    finish_iterator_close(argument, rstd::move(closed));
+                }
+                break;
+            }
             case Op::Return:
                 return Ok(Completion::return_(pop()));
             case Op::Throw:
@@ -376,11 +492,14 @@ class Frame {
     explicit Frame(const Code &code)
         : code_(&code), values_(Vec<Value>::with_capacity(code.slots().len() + code.max_stack())),
           initialized_(Vec<bool>::with_capacity(code.slots().len())),
-          references_(Vec<Reference>::with_capacity(code.max_references())) {
+          references_(Vec<Reference>::with_capacity(code.max_references())),
+          iterators_(Vec<Option<LoopIterator>>::with_capacity(code.iterator_slots())) {
         for (const auto &slot : code.slots()) {
             push(Value{});
             initialized_.push(slot.kind == SlotKind::Parameter || slot.kind == SlotKind::Var);
         }
+        for (usize i{}; i < code.iterator_slots(); ++i)
+            iterators_.push(None());
     }
     Frame(const Frame &) = delete;
     auto operator=(const Frame &) -> Frame & = delete;
@@ -410,6 +529,13 @@ class Frame {
             reference.trace(value, environment);
         for (const auto &pending : pending_exits_)
             pending.completion.trace(value);
+        for (const auto &iterator : iterators_) {
+            if (iterator.is_none())
+                continue;
+            iterator->record.trace(value);
+            if (iterator->current.is_some())
+                value(*iterator->current);
+        }
         if (suspension_.is_some())
             value(suspension_->value);
         if (received_.is_some())
@@ -427,7 +553,12 @@ class Frame {
         rstd_assert(!suspended());
         if (received_.is_some()) {
             auto received = received_.take().unwrap();
-            if (delegation_.is_some()) {
+            if (iterator_await_.is_some()) {
+                rstd_try(context.tick(span()));
+                auto completion = rstd_try(resume_iterator(context, rstd::move(received), span()));
+                if (completion.abrupt() && !transfer(completion))
+                    return Ok(rstd::move(completion));
+            } else if (delegation_.is_some()) {
                 rstd_try(context.tick(span()));
                 auto completion =
                     rstd_try(advance_delegation(context, rstd::move(received), span()));

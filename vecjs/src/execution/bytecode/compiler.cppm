@@ -15,12 +15,13 @@ class BodyCompiler {
         usize branch;
         Vec<usize> reset;
     };
+    enum class ControlKind { Label, Loop, Iterator };
     struct Control {
         usize scope_size;
         unsigned finally_depth;
         Option<usize> completion;
         Vec<JsString> labels;
-        bool iteration;
+        ControlKind kind;
         Vec<ControlExit> breaks;
         Vec<ControlExit> continues;
     };
@@ -33,11 +34,11 @@ class BodyCompiler {
     Vec<usize> visible_;
     Vec<Control> controls_;
     Vec<ExceptionHandler> handlers_;
+    unsigned iterator_slots_{};
     usize function_slots_{};
     Option<usize> completion_;
     SuspensionMode suspension_mode_{SuspensionMode::None};
     bool function_environment_{};
-    bool catch_slot_active_{};
     unsigned finally_depth_{};
     unsigned depth_{};
 
@@ -94,9 +95,10 @@ class BodyCompiler {
         visible_.push(slots_.len());
         slots_.push(Slot{JsString(name), kind});
     }
-    auto enter_scope(ScopeId id, Span span) -> bool {
+    auto enter_scope(ScopeId id, Span span, bool local_bindings = false) -> bool {
         const auto &scope = script_.scope(id);
-        if (!scope.functions.is_empty() || (!uses_local_slots() && !scope.lexical_names.is_empty()))
+        if (!scope.functions.is_empty() ||
+            (!uses_local_slots() && !local_bindings && !scope.lexical_names.is_empty()))
             return false;
         for (const auto &binding : scope.lexical_names) {
             if (binding.kind != DeclarationKind::Let && binding.kind != DeclarationKind::Const)
@@ -309,7 +311,7 @@ class BodyCompiler {
                           script_.is_tail_call(*function_, id);
         const auto eval = callee.data.is_Identifier() &&
                           callee.data.as_Identifier().name == JsString::from_utf8("eval"_str);
-        if ((eval && (uses_local_slots() || catch_slot_active_ || tail)) ||
+        if ((eval && (uses_local_slots() || !visible_.is_empty() || tail)) ||
             !load_callee(call.callee, callee) || !arguments(call.arguments.as_slice()))
             return false;
         const auto op = eval ? Op::CallEval : tail ? Op::TailCall : Op::Call;
@@ -468,46 +470,46 @@ class BodyCompiler {
                 return false;
         return true;
     }
-    void push_control(Vec<JsString> labels, bool iteration) {
-        controls_.push(Control{
-            visible_.len(), finally_depth_, completion_, rstd::move(labels), iteration, {}, {}});
+    void push_control(Vec<JsString> labels, ControlKind kind) {
+        controls_.push(
+            Control{visible_.len(), finally_depth_, completion_, rstd::move(labels), kind, {}, {}});
     }
-    void finish_control(Option<usize> continue_at = None()) {
-        auto control = controls_.pop().unwrap();
+    void finish_exits(Vec<ControlExit> &exits, Option<usize> target, bool fallthrough) {
         Option<usize> skip;
-        auto append_reset = [&](ControlExit &exit) {
+        for (auto &exit : exits) {
             if (exit.reset.is_empty())
-                return;
+                continue;
             const auto span = instructions_[exit.branch].span;
-            if (skip.is_none())
+            if (fallthrough && skip.is_none())
                 skip = Some(emit(Op::Jump, span));
             patch(exit.branch, instructions_.len());
             for (auto slot : exit.reset)
                 emit(Op::ResetSlot, span, slot);
             exit.branch = emit(Op::Jump, span);
-        };
-        for (auto &exit : control.continues) {
-            append_reset(exit);
-            patch(exit.branch, *continue_at);
         }
-        for (auto &exit : control.breaks)
-            append_reset(exit);
         if (skip.is_some())
             patch(*skip, instructions_.len());
-        for (const auto &exit : control.breaks)
-            patch(exit.branch, instructions_.len());
+        for (const auto &exit : exits)
+            patch(exit.branch, target.is_some() ? *target : instructions_.len());
+    }
+    void finish_control(Option<usize> continue_at = None()) {
+        auto control = controls_.pop().unwrap();
+        finish_exits(control.continues, continue_at, true);
+        finish_exits(control.breaks, None(), true);
     }
     auto control_jump(bool break_, const Option<JsString> &target, Span span) -> bool {
         for (auto i = controls_.len(); i != usize();) {
             auto &control = controls_[--i];
-            bool matches = target.is_none() && control.iteration;
+            const bool iteration = control.kind != ControlKind::Label;
+            bool matches = target.is_none() && iteration;
             if (target.is_some())
                 for (const auto &label : control.labels)
                     matches |= label == *target;
-            if (!matches || (!break_ && !control.iteration))
+            if (!matches || (!break_ && !iteration))
                 continue;
             auto &branches = break_ ? control.breaks : control.continues;
-            if (control.finally_depth == finally_depth_ && control.completion == completion_) {
+            if (control.finally_depth == finally_depth_ && control.completion == completion_ &&
+                (!break_ || control.kind != ControlKind::Iterator)) {
                 reset_slots(control.scope_size, span);
                 branches.push(ControlExit{emit(Op::Jump, span), {}});
             } else {
@@ -526,7 +528,7 @@ class BodyCompiler {
     auto conditional_loop(const StatementData &data, Span span, Vec<JsString> labels = {}) -> bool {
         const auto &loop = data.as_Loop();
         const auto outer = begin_loop_completion(span);
-        push_control(rstd::move(labels), true);
+        push_control(rstd::move(labels), ControlKind::Loop);
         const auto begin = instructions_.len();
         if (loop.do_first && !statement(loop.body))
             return false;
@@ -553,7 +555,7 @@ class BodyCompiler {
             return false;
         completion_ = outer_completion;
         begin_loop_completion(span);
-        push_control(rstd::move(labels), true);
+        push_control(rstd::move(labels), ControlKind::Loop);
         const auto test_at = instructions_.len();
         Option<usize> end;
         if (loop.test.is_some()) {
@@ -577,6 +579,65 @@ class BodyCompiler {
         end_loop_completion(outer_completion, span);
         return true;
     }
+    auto bind_iteration(const ForBinding &binding, usize iterator, Span span) -> bool {
+        const bool declaration = binding.is_Declaration();
+        const auto &pattern = script_.pattern(declaration ? binding.as_Declaration().pattern
+                                                          : binding.as_Assignment().pattern);
+        if (!pattern.data.is_Target())
+            return false;
+        const auto &target = unwrap_parentheses(pattern.data.as_Target().expression);
+        const bool initialize =
+            declaration && binding.as_Declaration().kind != DeclarationKind::Var;
+        const auto slot =
+            target_slot(target, declaration && !initialize ? function_slots_ : visible_.len());
+        if (slot.is_none() && (initialize || !resolve_target(target)))
+            return false;
+        emit(Op::IteratorValue, span, iterator);
+        if (slot.is_some())
+            emit(initialize ? Op::InitSlot : Op::StoreSlot, span, *slot);
+        else
+            emit(Op::StoreReference, span);
+        if (!initialize)
+            emit(Op::Drop, span);
+        return true;
+    }
+    auto for_of_loop(const StatementData &data, Span span, Vec<JsString> labels = {}) -> bool {
+        const auto &loop = data.as_ForOf();
+        if (iterator_slots_ == u32::MAX.to_primitive() ||
+            (loop.asynchronous && suspension_mode_ != SuspensionMode::Await &&
+             suspension_mode_ != SuspensionMode::AsyncGenerator))
+            return false;
+        const auto outer = visible_.len();
+        if (!enter_scope(loop.scope, span, true) || !expression(loop.iterable))
+            return false;
+        const auto iterator = iterator_slots_++;
+        emit(Op::IteratorOpen, span, usize(iterator), loop.asynchronous ? 1 : 0);
+        const auto outer_completion = begin_loop_completion(span);
+        ++finally_depth_;
+        push_control(rstd::move(labels), ControlKind::Iterator);
+        const auto start = instructions_.len();
+        reset_slots(outer, span);
+        const auto done = emit(Op::IteratorStep, span, {}, iterator);
+        if (!bind_iteration(loop.binding, usize(iterator), span) || !statement(loop.body))
+            return false;
+        emit(Op::Jump, span, start);
+        auto control = controls_.pop().unwrap();
+        finish_exits(control.continues, Some(usize(start)), false);
+        patch(done, instructions_.len());
+        auto exhausted = leave_with_completion(completion_, span);
+        if (exhausted.is_none())
+            return false;
+        const auto cleanup = instructions_.len();
+        emit(Op::IteratorClose, span, usize(iterator));
+        emit(Op::EndFinally, span);
+        handlers_.push(ExceptionHandler{start, cleanup, cleanup, instructions_.len()});
+        --finally_depth_;
+        finish_exits(control.breaks, None(), false);
+        patch(*exhausted, instructions_.len());
+        leave_scope(outer, span);
+        end_loop_completion(outer_completion, span);
+        return true;
+    }
     auto labeled_statement(const Statement &labeled) -> bool {
         Vec<JsString> labels;
         const auto *node = &labeled;
@@ -591,7 +652,9 @@ class BodyCompiler {
             return conditional_loop(node->data, node->span, rstd::move(labels));
         if (node->data.is_For())
             return for_loop(node->data, node->span, rstd::move(labels));
-        push_control(rstd::move(labels), false);
+        if (node->data.is_ForOf())
+            return for_of_loop(node->data, node->span, rstd::move(labels));
+        push_control(rstd::move(labels), ControlKind::Label);
         if (!statement(body))
             return false;
         finish_control();
@@ -636,7 +699,6 @@ class BodyCompiler {
         clear_protected_slots(first_slot, span);
         clear_completion(span);
         const auto visible_size = visible_.len();
-        const auto previous_catch = catch_slot_active_;
         if (handler.parameter.is_some()) {
             const auto &pattern = script_.pattern(*handler.parameter);
             if (!pattern.data.is_Target() || pattern.bound_names.len() != usize(1))
@@ -646,13 +708,11 @@ class BodyCompiler {
             add_slot(binding.name, SlotKind::Let);
             emit(Op::ResetSlot, binding.span, slot);
             emit(Op::InitSlot, binding.span, slot);
-            catch_slot_active_ = true;
         } else {
             emit(Op::Drop, span);
         }
         if (!statement(handler.body))
             return false;
-        catch_slot_active_ = previous_catch;
         leave_scope(visible_size, span);
         patch(skip, instructions_.len());
         return true;
@@ -741,6 +801,8 @@ class BodyCompiler {
             return conditional_loop(data, span);
         case StatementData::Tag::For:
             return for_loop(data, span);
+        case StatementData::Tag::ForOf:
+            return for_of_loop(data, span);
         case StatementData::Tag::Try:
             return try_statement(data, span);
         case StatementData::Tag::Label:
@@ -763,7 +825,8 @@ class BodyCompiler {
     auto assemble(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
         auto code = Code::create(script_.source().clone(), rstd::move(instructions_),
                                  rstd::move(constants_), rstd::move(slots_), optimize,
-                                 function_environment_, rstd::move(handlers_), suspension_mode_);
+                                 function_environment_, rstd::move(handlers_), suspension_mode_,
+                                 usize(iterator_slots_));
         if (code.is_err())
             return Err(code.unwrap_err());
         return Ok(Some(code.unwrap()));

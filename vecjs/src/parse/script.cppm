@@ -2055,6 +2055,7 @@ class Parser {
             if (asynchronous) {
                 if (!await_allowed_)
                     return Err(error("for-await is not allowed here"_str));
+                ++awaits_;
                 rstd_try(advance(LexicalGoal::Div));
             }
             rstd_try(expect(Punctuator::LeftParen, LexicalGoal::RegExp));

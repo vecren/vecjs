@@ -47,6 +47,10 @@ enum class Op {
     JumpIfNullish,
     Leave,
     EndFinally,
+    IteratorOpen,
+    IteratorStep,
+    IteratorValue,
+    IteratorClose,
     Await,
     Yield,
     YieldStar,
@@ -100,6 +104,8 @@ enum class Operand {
     Compound,
     Target,
     LeaveTarget,
+    IteratorSlot,
+    IteratorStep,
 };
 
 struct InstructionInfo {
@@ -153,6 +159,10 @@ constexpr InstructionInfo instruction_info[] = {
     {"JumpIfNullish"_str, Operand::Target, usize(1), usize(0), InstructionInfo::Flow::Branch},
     {"Leave"_str, Operand::LeaveTarget, usize(1), usize(0), InstructionInfo::Flow::Jump},
     {"EndFinally"_str, Operand::None, usize(0), usize(0), InstructionInfo::Flow::Exit},
+    {"IteratorOpen"_str, Operand::IteratorSlot, usize(1), usize(0)},
+    {"IteratorStep"_str, Operand::IteratorStep, usize(0), usize(0), InstructionInfo::Flow::Branch},
+    {"IteratorValue"_str, Operand::IteratorSlot, usize(0), usize(1)},
+    {"IteratorClose"_str, Operand::IteratorSlot, usize(0), usize(0)},
     {"Await"_str, Operand::None, usize(1), usize(1)},
     {"Yield"_str, Operand::None, usize(1), usize(1)},
     {"YieldStar"_str, Operand::None, usize(1), usize(1)},
@@ -284,11 +294,12 @@ auto operator_name(Operand kind, usize operand) -> Option<ref<str>> {
 }
 
 auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> constants,
-                      usize instructions) -> bool {
+                      usize instructions, usize iterator_slots) -> bool {
     auto info = instruction_info[static_cast<unsigned>(instruction.op)];
     auto operand = instruction.operand;
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
-        info.operand != Operand::LeaveTarget && instruction.flags != 0)
+        info.operand != Operand::LeaveTarget && info.operand != Operand::IteratorStep &&
+        instruction.op != Op::IteratorOpen && instruction.flags != 0)
         return false;
     switch (info.operand) {
     case Operand::None:
@@ -322,6 +333,10 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
                (slot == usize() ||
                 (slot <= slots.len() && slots[slot - usize(1)].kind == SlotKind::Var));
     }
+    case Operand::IteratorSlot:
+        return operand < iterator_slots && instruction.flags <= 1;
+    case Operand::IteratorStep:
+        return operand < instructions && usize(instruction.flags) < iterator_slots;
     }
     return false;
 }
@@ -474,10 +489,12 @@ auto build_handlers(const Source &source, slice<Instruction> instructions,
 }
 
 auto verify(const Source &source, slice<Instruction> instructions, slice<Value> constants,
-            slice<Slot> slots, const HandlerTable &table, SuspensionMode suspension)
-    -> Result<StackDepth, Diagnostic> {
+            slice<Slot> slots, const HandlerTable &table, SuspensionMode suspension,
+            usize iterator_slots) -> Result<StackDepth, Diagnostic> {
     if (instructions.is_empty())
         return Err(invalid(source, {}, "empty bytecode body"_str));
+    if (iterator_slots > instructions.len())
+        return Err(invalid(source, {}, "too many bytecode iterator slots"_str));
     if (static_cast<unsigned>(suspension) > static_cast<unsigned>(SuspensionMode::AsyncGenerator))
         return Err(invalid(source, {}, "invalid bytecode suspension mode"_str));
 
@@ -513,9 +530,10 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             instruction.span.end > source.text().length())
             return Err(invalid(source, {}, "invalid bytecode source span"_str));
         if (static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::Throw) ||
-            !is_valid_operand(instruction, slots, constants, instructions.len()))
+            !is_valid_operand(instruction, slots, constants, instructions.len(), iterator_slots))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
         if ((instruction.op == Op::Await && !can_await) ||
+            (instruction.op == Op::IteratorOpen && instruction.flags != 0 && !can_await) ||
             ((instruction.op == Op::Yield || instruction.op == Op::YieldStar) && !can_yield) ||
             (instruction.op == Op::TailCall && suspension != SuspensionMode::None))
             return Err(
@@ -525,6 +543,8 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             if (!region || region->finally_end != pc + usize(1))
                 return Err(invalid(source, instruction.span, "EndFinally outside its region"_str));
         }
+        if (instruction.op == Op::IteratorClose && !table.cleanup(pc))
+            return Err(invalid(source, instruction.span, "IteratorClose outside cleanup"_str));
         if (instruction.op == Op::TailCall && table.covering(pc).is_some())
             return Err(invalid(source, instruction.span, "tail call in protected bytecode"_str));
     }
@@ -723,36 +743,40 @@ class Code {
     bool needs_function_environment_;
     HandlerTable handler_table_;
     SuspensionMode suspension_;
+    usize iterator_slots_;
 
   public:
     Code(Verified, Source source, Vec<Instruction> instructions, Vec<Value> constants,
          Vec<Slot> slots, StackDepth maximum, bool needs_function_environment,
-         HandlerTable handler_table, SuspensionMode suspension)
+         HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots)
         : source_(rstd::move(source)), instructions_(rstd::move(instructions)),
           constants_(rstd::move(constants)), slots_(rstd::move(slots)), maximum_(maximum),
           needs_function_environment_(needs_function_environment),
-          handler_table_(rstd::move(handler_table)), suspension_(suspension) {}
+          handler_table_(rstd::move(handler_table)), suspension_(suspension),
+          iterator_slots_(iterator_slots) {}
     Code(const Code &) = delete;
     auto operator=(const Code &) -> Code & = delete;
 
     static auto create(Source source, Vec<Instruction> instructions, Vec<Value> constants,
                        Vec<Slot> slots, bool optimize = false,
                        bool needs_function_environment = false, Vec<ExceptionHandler> handlers = {},
-                       SuspensionMode suspension = SuspensionMode::None)
+                       SuspensionMode suspension = SuspensionMode::None, usize iterator_slots = {})
         -> Result<Rc<Code>, Diagnostic> {
         auto handler_table =
             rstd_try(build_handlers(source, instructions.as_slice(), rstd::move(handlers)));
-        auto maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
-                                       slots.as_slice(), handler_table, suspension));
+        auto maximum =
+            rstd_try(verify(source, instructions.as_slice(), constants.as_slice(), slots.as_slice(),
+                            handler_table, suspension, iterator_slots));
         // Instruction compaction does not yet remap protected ranges or handler targets.
         if (optimize && handler_table.entries.is_empty()) {
             instructions = optimize_instructions(rstd::move(instructions), constants.as_slice());
             maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
-                                      slots.as_slice(), handler_table, suspension));
+                                      slots.as_slice(), handler_table, suspension, iterator_slots));
         }
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                 rstd::move(constants), rstd::move(slots), maximum,
-                                needs_function_environment, rstd::move(handler_table), suspension));
+                                needs_function_environment, rstd::move(handler_table), suspension,
+                                iterator_slots));
     }
 
     auto source() const -> const Source & { return source_; }
@@ -761,6 +785,7 @@ class Code {
     auto slots() const -> slice<Slot> { return slots_.as_slice(); }
     auto max_stack() const -> usize { return maximum_.values; }
     auto max_references() const -> usize { return maximum_.references; }
+    auto iterator_slots() const -> usize { return iterator_slots_; }
     auto needs_function_environment() const -> bool { return needs_function_environment_; }
     auto suspension_mode() const -> SuspensionMode { return suspension_; }
     auto handlers() const -> slice<ExceptionHandler> { return handler_table_.entries.as_slice(); }
@@ -822,6 +847,16 @@ auto disassemble(const Code &code) -> String {
             output.push_str(rstd::format(" {}", instruction.operand).as_str());
             if (instruction.flags != 0)
                 output.push_str(rstd::format(" slot={}", u32(instruction.flags - 1)).as_str());
+            break;
+        case Operand::IteratorSlot:
+            output.push_str(rstd::format(" iterator={}", instruction.operand).as_str());
+            if (instruction.op == Op::IteratorOpen && instruction.flags != 0)
+                output.push_str(" async"_str);
+            break;
+        case Operand::IteratorStep:
+            output.push_str(
+                rstd::format(" iterator={} done={}", u32(instruction.flags), instruction.operand)
+                    .as_str());
             break;
         case Operand::NameConstant: {
             const auto &name = code.constants()[instruction.operand].as_String().value;
