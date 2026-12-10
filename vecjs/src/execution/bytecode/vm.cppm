@@ -20,10 +20,6 @@ using namespace rstd::literals;
 
 export namespace vecjs::bytecode {
 
-class CallResult {
-    RSTD_ENUM(CallResult, (Number, (double value;)), (Completed, (Completion value;)))
-};
-
 class Frame {
     struct Destination {
         usize pc;
@@ -58,6 +54,7 @@ class Frame {
 
     const Code *code_;
     Vec<Value> values_;
+    usize stack_top_;
     Vec<bool> initialized_;
     Vec<Reference> references_;
     Vec<Vec<Value>> argument_lists_;
@@ -76,21 +73,41 @@ class Frame {
     Option<Completion> class_result_;
     bool awaiting_yield_return_{};
 
-    auto operand(usize depth) const -> const Value & { return values_[values_.len() - depth]; }
+    // Verified code fixes the slot layout and maximum operand depth.
+    auto value_slot(usize index) -> Value & { return values_[index]; }
+    auto active_values() const -> slice<Value> {
+        return slice<Value>::from_raw_parts(values_.data(), stack_top_);
+    }
+    auto operand(usize depth) const -> const Value & {
+        return values_[stack_top_ - depth];
+    }
     auto reference() -> Reference & { return references_[references_.len() - usize(1)]; }
 
-    void push(Value value) { values_.push(rstd::move(value)); }
+    void push(const Value &value) { value_slot(stack_top_++) = value; }
+    void push(Value &&value) { value_slot(stack_top_++) = rstd::move(value); }
 
-    auto pop() -> Value { return values_.pop().unwrap(); }
+    auto pop() -> Value {
+        auto &slot = value_slot(--stack_top_);
+        Value value(rstd::move(slot));
+        slot.release_owned_payload();
+        return value;
+    }
 
-    void replace_operands(usize count, Value value) {
+    void drop() { value_slot(--stack_top_).release_owned_payload(); }
+
+    void truncate_stack(usize top) {
+        while (stack_top_ > top)
+            drop();
+    }
+
+    void replace_operands(usize count, Value &&value) {
         if (count == usize()) {
             push(rstd::move(value));
             return;
         }
-        const auto start = values_.len() - count;
-        values_[start] = rstd::move(value);
-        values_.truncate(start + usize(1));
+        const auto start = stack_top_ - count;
+        value_slot(start) = rstd::move(value);
+        truncate_stack(start + usize(1));
     }
 
     auto argument_list() -> Vec<Value> & {
@@ -99,9 +116,7 @@ class Frame {
     auto call_arguments(Instruction instruction) const -> slice<Value> {
         if (instruction.flags != 0)
             return argument_lists_[argument_lists_.len() - usize(1)].as_slice();
-        return values_.as_slice()
-            .get(values_.len() - instruction.operand, instruction.operand)
-            .unwrap();
+        return active_values().get(stack_top_ - instruction.operand, instruction.operand).unwrap();
     }
     void consume_argument_list(Instruction instruction) {
         if (instruction.flags != 0)
@@ -183,7 +198,7 @@ class Frame {
         while (!pending_exits_.is_empty() &&
                !pending_exits_[pending_exits_.len() - usize(1)].region->in_finally(next_pc))
             pending_exits_.pop();
-        values_.truncate(code_->slots().len());
+        truncate_stack(code_->slots().len());
         references_.clear();
         argument_lists_.clear();
         if (handler && handler->is_finally()) {
@@ -192,7 +207,7 @@ class Frame {
         } else if (handler) {
             push(*completion.value());
         } else if (destination->slot != 0) {
-            values_[usize(destination->slot - 1)] = *completion.value();
+            value_slot(usize(destination->slot - 1)) = *completion.value();
         }
         jump(context, next_pc);
         return true;
@@ -236,24 +251,24 @@ class Frame {
             case Op::LoadSlot:
                 if (!initialized_[argument])
                     return Ok(context.uninitialized_local(slots[argument].name));
-                push(values_[argument]);
+                push(value_slot(argument));
                 break;
             case Op::StoreSlot:
                 if (!initialized_[argument])
                     return Ok(context.uninitialized_local(slots[argument].name));
                 if (slots[argument].kind == SlotKind::Const)
                     return Ok(context.immutable_local(slots[argument].name));
-                values_[argument] = operand(usize(1));
+                value_slot(argument) = operand(usize(1));
                 break;
             case Op::InitSlot:
                 if (initialized_[argument])
                     return Err(Diagnostic{DiagnosticKind::HostError, span,
                                           "bytecode slot is already initialized"_str});
-                values_[argument] = pop();
+                value_slot(argument) = pop();
                 initialized_[argument] = true;
                 break;
             case Op::ResetSlot:
-                values_[argument] = Value{};
+                value_slot(argument) = Value{};
                 initialized_[argument] = false;
                 break;
             case Op::LoadThis:
@@ -276,7 +291,7 @@ class Frame {
             }
             case Op::ResolveProperty:
                 references_.push(context.property_reference(operand(usize(2)), operand(usize(1))));
-                values_.truncate(values_.len() - usize(2));
+                truncate_stack(stack_top_ - usize(2));
                 break;
             case Op::ResolvePrivate: {
                 const auto &name = code_->constants()[argument].as_String().value;
@@ -293,12 +308,12 @@ class Frame {
             }
             case Op::ResolveSuper:
                 references_.push(context.super_reference(operand(usize(2)), operand(usize(1))));
-                values_.truncate(values_.len() - usize(2));
+                truncate_stack(stack_top_ - usize(2));
                 break;
             case Op::LoadReference: {
                 auto result = rstd_try(context.load_reference(reference(), span));
                 if (result.abrupt())
-                    return Ok(rstd::move(result));
+                    return Ok(rstd::move(result).into_completion());
                 push(rstd::move(result).take_value());
                 break;
             }
@@ -309,7 +324,7 @@ class Frame {
                 auto result =
                     rstd_try(context.read(reference(), span, for_call ? &receiver : nullptr));
                 if (result.abrupt())
-                    return Ok(rstd::move(result));
+                    return Ok(rstd::move(result).into_completion());
                 push(rstd::move(result).take_value());
                 if (for_call)
                     push(rstd::move(receiver));
@@ -338,7 +353,7 @@ class Frame {
             case Op::UpdateReference: {
                 auto previous = rstd_try(context.load_reference(reference(), span));
                 if (previous.abrupt())
-                    return Ok(rstd::move(previous));
+                    return Ok(rstd::move(previous).into_completion());
                 push(rstd::move(previous).take_value());
                 auto numeric = rstd_try(context.to_numeric(operand(usize(1)), span));
                 if (numeric.abrupt())
@@ -361,7 +376,7 @@ class Frame {
                 auto result = rstd_try(context.load_name(name, span, for_call ? &receiver : nullptr,
                                                          instruction.flags != 0));
                 if (result.abrupt())
-                    return Ok(rstd::move(result));
+                    return Ok(rstd::move(result).into_completion());
                 push(rstd::move(result).take_value());
                 if (for_call)
                     push(rstd::move(receiver));
@@ -374,7 +389,7 @@ class Frame {
                 auto result = rstd_try(context.load_property(operand(usize(2)), operand(usize(1)),
                                                              span, for_call ? &receiver : nullptr));
                 if (result.abrupt())
-                    return Ok(rstd::move(result));
+                    return Ok(rstd::move(result).into_completion());
                 replace_operands(usize(2), rstd::move(result).take_value());
                 if (for_call)
                     push(rstd::move(receiver));
@@ -388,7 +403,7 @@ class Frame {
                     context.load_named_property(operand(usize(1)), code_->named_property(argument),
                                                 for_call ? &receiver : nullptr));
                 if (result.abrupt())
-                    return Ok(rstd::move(result));
+                    return Ok(rstd::move(result).into_completion());
                 replace_operands(usize(1), rstd::move(result).take_value());
                 if (for_call)
                     push(rstd::move(receiver));
@@ -398,7 +413,7 @@ class Frame {
             case Op::CallEval:
             case Op::TailCall: {
                 // Reentrant calls borrow the live operand stack until they return.
-                const auto stack = values_.as_slice();
+                const auto stack = active_values();
                 const auto consumed = argument + usize(2);
                 const auto start = stack.len() - consumed;
                 const auto arguments = call_arguments(instruction);
@@ -409,16 +424,10 @@ class Frame {
                 auto result = rstd_try(instruction.op == Op::CallEval
                                            ? context.call_eval(callee, receiver, arguments, span)
                                            : context.call(callee, receiver, arguments, span));
-                if (result.is_Number()) {
-                    consume_argument_list(instruction);
-                    replace_operands(consumed, Value::Number(result.as_Number().value));
-                    break;
-                }
-                auto &completion = result.as_Completed().value;
-                if (completion.abrupt())
-                    return Ok(rstd::move(completion));
+                if (result.abrupt())
+                    return Ok(rstd::move(result).into_completion());
                 consume_argument_list(instruction);
-                replace_operands(consumed, rstd::move(completion).take_value());
+                replace_operands(consumed, rstd::move(result).take_value());
                 break;
             }
             case Op::BeginArguments:
@@ -434,11 +443,11 @@ class Frame {
                     }));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
-                (void)pop();
+                drop();
                 break;
             }
             case Op::MakeArray: {
-                const auto stack = values_.as_slice();
+                const auto stack = active_values();
                 const auto elements = stack.get(stack.len() - argument, argument).unwrap();
                 auto result = rstd_try(context.make_array(elements, span));
                 if (result.abrupt())
@@ -448,7 +457,7 @@ class Frame {
             }
             case Op::AppendArray:
                 context.append_array(operand(usize(2)), operand(usize(1)));
-                (void)pop();
+                drop();
                 break;
             case Op::ArrayHole: {
                 auto result = context.array_hole(operand(usize(1)));
@@ -461,7 +470,7 @@ class Frame {
                     rstd_try(context.spread_array(operand(usize(2)), operand(usize(1)), span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
-                (void)pop();
+                drop();
                 break;
             }
             case Op::CreateObject:
@@ -479,14 +488,14 @@ class Frame {
                 context.define_literal_property(operand(usize(3)), operand(usize(2)),
                                                 operand(usize(1)),
                                                 instruction.op == Op::DefineObjectPrototype);
-                values_.truncate(values_.len() - usize(2));
+                truncate_stack(stack_top_ - usize(2));
                 break;
             case Op::DefineObjectMethod: {
                 auto result = context.define_literal_method(code_->script(), ExpressionId{argument},
                                                             operand(usize(2)), operand(usize(1)));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
-                (void)pop();
+                drop();
                 break;
             }
             case Op::SpreadObject: {
@@ -494,7 +503,7 @@ class Frame {
                     rstd_try(context.copy_properties(operand(usize(2)), operand(usize(1)), span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
-                (void)pop();
+                drop();
                 break;
             }
             case Op::AppendTemplate: {
@@ -510,7 +519,7 @@ class Frame {
                 push(rstd_try(context.template_object(code_->script(), ExpressionId{argument})));
                 break;
             case Op::Construct: {
-                const auto stack = values_.as_slice();
+                const auto stack = active_values();
                 const auto consumed = argument + usize(1);
                 const auto start = stack.len() - consumed;
                 const auto arguments = call_arguments(instruction);
@@ -522,16 +531,14 @@ class Frame {
                 break;
             }
             case Op::Drop:
-                (void)pop();
+                drop();
                 break;
             case Op::Dup:
                 push(operand(usize(1)));
                 break;
             case Op::Swap: {
-                auto top = pop();
-                auto next = pop();
-                push(rstd::move(top));
-                push(rstd::move(next));
+                rstd::swap(value_slot(stack_top_ - usize(1)),
+                           value_slot(stack_top_ - usize(2)));
                 break;
             }
             case Op::Unary: {
@@ -547,15 +554,15 @@ class Frame {
                 auto operation = static_cast<Punctuator>(argument.to_primitive());
                 if (instruction.op == Op::Compound)
                     operation = operators::assignment_operation(operation);
-                auto right = values_.len() - usize(1);
-                auto &left = values_[right - usize(1)];
-                if (left.is_Number() && values_[right].is_Number()) {
-                    operators::apply_number_binary(operation, left,
-                                                   values_[right].as_Number().value);
-                    values_.truncate(right);
+                const auto right = stack_top_ - usize(1);
+                auto &left = value_slot(right - usize(1));
+                const auto &rhs = value_slot(right);
+                if (left.is_Number() && rhs.is_Number()) {
+                    operators::apply_number_binary(operation, left, rhs.as_Number().value);
+                    stack_top_ = right;
                     break;
                 }
-                auto result = rstd_try(context.binary(operation, left, values_[right], span));
+                auto result = rstd_try(context.binary(operation, left, rhs, span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 replace_operands(usize(2), rstd::move(result).take_value());
@@ -575,36 +582,41 @@ class Frame {
                     return Ok(context.uninitialized_local(slots[argument].name));
                 const bool increment = (instruction.flags & 1u) != 0;
                 const bool prefix = (instruction.flags & 2u) != 0;
-                if (values_[argument].is_Number()) {
+                auto &target = value_slot(argument);
+                if (target.is_Number()) {
                     if (slots[argument].kind == SlotKind::Const)
                         return Ok(context.immutable_local(slots[argument].name));
-                    auto &slot = values_[argument].as_Number().value;
+                    auto &slot = target.as_Number().value;
                     auto previous = slot;
                     auto next = operators::update_number(previous, increment);
                     slot = next;
                     push(Value::Number(prefix ? next : previous));
                     break;
                 }
-                auto result = rstd_try(context.to_numeric(values_[argument], span));
+                auto result = rstd_try(context.to_numeric(target, span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 auto next = context.update_numeric(*result.value(), increment);
                 if (slots[argument].kind == SlotKind::Const)
                     return Ok(context.immutable_local(slots[argument].name));
-                values_[argument] = next;
+                target = next;
                 push(prefix ? rstd::move(next) : rstd::move(result).take_value());
                 break;
             }
             case Op::Jump:
                 jump(context, argument);
                 break;
-            case Op::JumpIfFalse:
-                if (!pop().to_boolean())
+            case Op::JumpIfFalse: {
+                const bool condition = operand(usize(1)).to_boolean();
+                drop();
+                if (!condition)
                     jump(context, argument);
                 break;
+            }
             case Op::JumpIfNullish: {
-                auto condition = pop();
-                if (condition.is_Null() || condition.is_Undefined())
+                const auto tag = operand(usize(1)).tag();
+                drop();
+                if (tag == Value::Tag::Null || tag == Value::Tag::Undefined)
                     jump(context, argument);
                 break;
             }
@@ -647,7 +659,7 @@ class Frame {
                     }
                     iterator =
                         Some(LoopIteration{LoopSource::Enumeration(rstd::move(state)), None()});
-                    (void)pop();
+                    drop();
                     break;
                 }
                 const bool async = mode == IterationMode::Async;
@@ -658,7 +670,7 @@ class Frame {
                     Some(LoopIteration{LoopSource::Iterator(LoopIterator{
                                            rstd::move(acquired.as_Iterator().record), async}),
                                        None()});
-                (void)pop();
+                drop();
                 break;
             }
             case Op::IteratorStep: {
@@ -748,7 +760,7 @@ class Frame {
                 auto result = rstd_try(context.enter_with(operand(usize(1)), span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
-                (void)pop();
+                drop();
                 scopes_.push(context.snapshot().lexical);
                 break;
             }
@@ -838,7 +850,7 @@ class Frame {
                 delegation_ =
                     Some(async ? Delegation::Async(AsyncIteratorDelegationData{rstd::move(record)})
                                : Delegation::Sync(rstd::move(record)));
-                (void)pop();
+                drop();
                 auto completion =
                     rstd_try(advance_delegation(context, Completion::normal(Value{}), span));
                 if (completion.abrupt() || suspended())
@@ -855,13 +867,15 @@ class Frame {
   public:
     explicit Frame(const Code &code)
         : code_(&code), values_(Vec<Value>::with_capacity(code.slots().len() + code.max_stack())),
+          stack_top_(code.slots().len()),
           initialized_(Vec<bool>::with_capacity(code.slots().len())),
           references_(Vec<Reference>::with_capacity(code.max_references())),
           iterators_(Vec<Option<LoopIteration>>::with_capacity(code.iterator_slots())) {
-        for (const auto &slot : code.slots()) {
-            push(Value{});
+        const auto slot_count = stack_top_ + code.max_stack();
+        for (usize index{}; index < slot_count; ++index)
+            values_.emplace_back();
+        for (const auto &slot : code.slots())
             initialized_.push(slot.kind == SlotKind::Parameter || slot.kind == SlotKind::Var);
-        }
         for (usize i{}; i < code.iterator_slots(); ++i)
             iterators_.push(None());
     }
@@ -872,7 +886,7 @@ class Frame {
 
     void set_parameter(usize slot, Value value) {
         rstd_assert(code_->slots()[slot].kind == SlotKind::Parameter);
-        values_[slot] = rstd::move(value);
+        value_slot(slot) = rstd::move(value);
     }
 
     auto span() const -> Span {
@@ -893,7 +907,7 @@ class Frame {
     void resume_class(Completion result) { class_result_ = Some(rstd::move(result)); }
 
     template <class V, class E> void trace(V &value, E &environment) const {
-        for (const auto &slot : values_)
+        for (const auto &slot : active_values())
             value(slot);
         for (const auto &reference : references_)
             reference.trace(value, environment);

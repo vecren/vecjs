@@ -197,24 +197,25 @@ class GlobalEnvironment {
 
     template <class Context>
     auto read_linked_binding(Context &context, DeclarativeBindingSlot slot, const JsString &name,
-                             Value *receiver) -> Completion {
+                             Value *receiver) -> ValueResult {
         auto result = heap_.get_binding(slot, name);
         if (result.is_err())
-            return context.binding_error(failure(result.unwrap_err(), name));
+            return ValueResult::from_completion(
+                context.binding_error(failure(result.unwrap_err(), name)));
         if (receiver)
             *receiver = Value{};
-        return Completion::normal(rstd::move(result).unwrap());
+        return ValueResult::normal(rstd::move(result).unwrap());
     }
 
     template <class Context>
     auto read_resolution(Context &context, ReferenceResult &resolved, bool allow_unresolvable,
-                         Value *receiver, Span span) -> Result<Completion, Diagnostic> {
+                         Value *receiver, Span span) -> Result<ValueResult, Diagnostic> {
         if (resolved.is_Abrupt())
-            return Ok(rstd::move(resolved.as_Abrupt().completion));
+            return Ok(ValueResult::from_completion(rstd::move(resolved.as_Abrupt().completion)));
         const auto &reference = resolved.as_Reference().value;
         if (allow_unresolvable && reference.base.is_Unresolvable())
-            return Ok(Completion::normal(Value{}));
-        auto result = rstd_try(get(context, reference, span));
+            return Ok(ValueResult::normal(Value{}));
+        auto result = rstd_try(get_value(context, reference, span));
         if (receiver && !result.abrupt())
             *receiver = reference.with_base();
         return Ok(rstd::move(result));
@@ -223,14 +224,14 @@ class GlobalEnvironment {
     template <class Context>
     auto load_global(Context &context, EnvironmentId start, const JsString &name, bool strict,
                      bool allow_unresolvable, Value *receiver, Span span)
-        -> Result<Completion, Diagnostic> {
+        -> Result<ValueResult, Diagnostic> {
         auto value = own_global_data(name);
         if (value.is_some()) {
             // Account for both HasProperty checks and the property read.
             rstd_try(charge_lookup(context, span, 3));
             if (receiver)
                 *receiver = Value{};
-            return Ok(Completion::normal(rstd::move(*value)));
+            return Ok(ValueResult::normal(rstd::move(*value)));
         }
         auto root = heap_.root(start).unwrap();
         auto resolved = rstd_try(resolve_global(context, name, strict, span));
@@ -299,13 +300,13 @@ class GlobalEnvironment {
     }
 
     template <class Context>
-    auto get(Context &context, const Reference &reference, Span span)
-        -> Result<Completion, Diagnostic> {
+    auto get_value(Context &context, const Reference &reference, Span span)
+        -> Result<ValueResult, Diagnostic> {
         if (!reference.base.is_ObjectEnvironment()) {
             auto result = get(reference);
             if (result.is_err())
-                return Ok(context.binding_error(result.unwrap_err()));
-            return Ok(Completion::normal(result.unwrap().as_Value().value));
+                return Ok(ValueResult::from_completion(context.binding_error(result.unwrap_err())));
+            return Ok(ValueResult::normal(rstd::move(result.unwrap().as_Value().value)));
         }
         const auto &environment = reference.base.as_ObjectEnvironment();
         if (!environment.with_environment && environment.object == object_id()) {
@@ -313,25 +314,34 @@ class GlobalEnvironment {
             if (value.is_some()) {
                 rstd_try(context.tick(span));
                 rstd_try(context.tick(span));
-                return Ok(Completion::normal(rstd::move(*value)));
+                return Ok(ValueResult::normal(rstd::move(*value)));
             }
         }
         auto object = Value::Object(environment.object);
         auto found = rstd_try(context.has(object, PropertyKey(reference.name), span));
         if (found.abrupt())
-            return Ok(rstd::move(found));
+            return Ok(ValueResult::from_completion(rstd::move(found)));
         if (!found.value()->to_boolean()) {
             if (reference.strict)
-                return Ok(context.binding_error(
-                    {BindingFailureKind::ReferenceError, reference.name, "is not defined"_str}));
-            return Ok(Completion::normal(Value{}));
+                return Ok(ValueResult::from_completion(context.binding_error(
+                    {BindingFailureKind::ReferenceError, reference.name, "is not defined"_str})));
+            return Ok(ValueResult::normal(Value{}));
         }
-        return context.get(object, PropertyKey(reference.name), span);
+        auto result = rstd_try(context.get(object, PropertyKey(reference.name), span));
+        return Ok(ValueResult::from_completion(rstd::move(result)));
     }
 
     template <class Context>
-    auto load(Context &context, EnvironmentId start, const JsString &name, bool strict,
-              bool allow_unresolvable, Value *receiver, Span span) -> Result<Completion, Diagnostic> {
+    auto get(Context &context, const Reference &reference, Span span)
+        -> Result<Completion, Diagnostic> {
+        auto result = rstd_try(get_value(context, reference, span));
+        return Ok(rstd::move(result).into_completion());
+    }
+
+    template <class Context>
+    auto load_value(Context &context, EnvironmentId start, const JsString &name, bool strict,
+                    bool allow_unresolvable, Value *receiver, Span span)
+        -> Result<ValueResult, Diagnostic> {
         auto identity = name.storage_identity();
         auto index = ((reinterpret_cast<rstd::size_t>(identity) >> 4) ^ start.slot.to_primitive()) %
                      binding_link_count;
@@ -354,6 +364,12 @@ class GlobalEnvironment {
                 return read_resolution(context, *resolved, allow_unresolvable, receiver, span);
         }
         return load_global(context, start, name, strict, allow_unresolvable, receiver, span);
+    }
+    template <class Context>
+    auto load(Context &context, EnvironmentId start, const JsString &name, bool strict,
+              bool allow_unresolvable, Value *receiver, Span span) -> Result<Completion, Diagnostic> {
+        auto result = rstd_try(load_value(context, start, name, strict, allow_unresolvable, receiver, span));
+        return Ok(rstd::move(result).into_completion());
     }
     template <class Context>
     auto put(Context &context, const Reference &reference, Value value, Span span)

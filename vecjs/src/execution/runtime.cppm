@@ -727,13 +727,14 @@ class Runtime {
         return realm().global().value();
     }
     auto finish_property_read(PropertyRead access, Value receiver, Span span)
-        -> Result<Completion, Diagnostic> {
+        -> Result<ValueResult, Diagnostic> {
         if (access.is_Value())
-            return Ok(Completion::normal(access.as_Value().value));
-        auto getter = access.as_Getter().function;
+            return Ok(ValueResult::normal(rstd::move(access.as_Value().value)));
+        auto getter = rstd::move(access.as_Getter().function);
         if (getter.is_Undefined())
-            return Ok(Completion::normal(Value{}));
-        return invoke(getter, receiver, {}, span);
+            return Ok(ValueResult::normal(Value{}));
+        auto result = rstd_try(invoke(rstd::move(getter), rstd::move(receiver), {}, span));
+        return Ok(ValueResult::from_completion(rstd::move(result)));
     }
     auto namespace_export_value(const ModuleNamespaceExport &entry) -> Completion {
         if (entry.namespace_object.is_some())
@@ -744,15 +745,15 @@ class Runtime {
         return value.is_err() ? binding_error(value.unwrap_err())
                               : Completion::normal(value.unwrap().as_Value().value);
     }
-    auto get_property(ObjectId object, const PropertyKey &key, Value receiver, Span span)
-        -> Result<Completion, Diagnostic> {
+    auto read_property(ObjectId object, const PropertyKey &key, Value receiver, Span span)
+        -> Result<ValueResult, Diagnostic> {
         // Ticking and inspecting the prototype chain do not collect the heap.
         for (;;) {
             rstd_try(tick(span));
             auto lookup = heap_.lookup_property(object, key, PropertyQuery::Read).unwrap();
             switch (lookup.tag()) {
             case PropertyLookup::Tag::Value:
-                return Ok(Completion::normal(rstd::move(lookup.as_Value().value)));
+                return Ok(ValueResult::normal(rstd::move(lookup.as_Value().value)));
             case PropertyLookup::Tag::Getter: {
                 auto current_root = heap_.root(Value::Object(object)).unwrap();
                 return finish_property_read(
@@ -763,19 +764,21 @@ class Runtime {
                 auto current_root = heap_.root(Value::Object(object)).unwrap();
                 DepthGuard depth(depth_);
                 OperationContext context{*this};
-                return proxy_operations::get(context, lookup.as_Proxy().snapshot, key,
-                                             rstd::move(receiver), span);
+                auto result = rstd_try(proxy_operations::get(
+                    context, lookup.as_Proxy().snapshot, key, rstd::move(receiver), span));
+                return Ok(ValueResult::from_completion(rstd::move(result)));
             }
             case PropertyLookup::Tag::ModuleNamespace: {
                 auto current_root = heap_.root(Value::Object(object)).unwrap();
                 auto receiver_root = heap_.root_if_traced(receiver).unwrap();
                 auto entry = heap_.module_namespace_export(object, key).unwrap();
-                return Ok(entry.is_some() ? namespace_export_value(*entry)
-                                          : Completion::normal(Value{}));
+                return Ok(entry.is_some()
+                              ? ValueResult::from_completion(namespace_export_value(*entry))
+                              : ValueResult::normal(Value{}));
             }
             case PropertyLookup::Tag::Prototype:
                 if (lookup.as_Prototype().object.is_none())
-                    return Ok(Completion::normal(Value{}));
+                    return Ok(ValueResult::normal(Value{}));
                 object = *lookup.as_Prototype().object;
                 break;
             case PropertyLookup::Tag::Presence:
@@ -866,53 +869,63 @@ class Runtime {
     }
 
     auto get_primitive_property(const Value &base, const PropertyKey &key, Value receiver, Span span)
-        -> Result<Completion, Diagnostic> {
+        -> Result<ValueResult, Diagnostic> {
         rstd_try(tick(span));
         if (base.is_String()) {
             auto own = Heap::primitive_string_property(base.as_String().value, key);
             if (own.is_some())
-                return Ok(Completion::normal(rstd::move(*own)));
+                return Ok(ValueResult::normal(rstd::move(*own)));
         }
-        return get_property(realm().primitive_prototype(base.tag()), key, rstd::move(receiver),
-                            span);
+        return read_property(realm().primitive_prototype(base.tag()), key, rstd::move(receiver),
+                             span);
     }
     auto get_value_property(const Value &base, const PropertyKey &key, Value receiver, Span span)
-        -> Result<Completion, Diagnostic> {
+        -> Result<ValueResult, Diagnostic> {
         if (base.is_Object())
-            return get_property(base.as_Object().id, key, rstd::move(receiver), span);
-        if (base.is_Null() || base.is_Undefined())
-            return to_object(base, span);
+            return read_property(base.as_Object().id, key, rstd::move(receiver), span);
+        if (base.is_Null() || base.is_Undefined()) {
+            auto result = rstd_try(to_object(base, span));
+            return Ok(ValueResult::from_completion(rstd::move(result)));
+        }
         return get_primitive_property(base, key, rstd::move(receiver), span);
     }
-    auto get_reference(Reference &reference, Span span = {}) -> Result<Completion, Diagnostic> {
+    auto read_reference(Reference &reference, Span span) -> Result<ValueResult, Diagnostic> {
         auto roots = heap_.retain_scoped(reference);
         if (reference.base.is_Private()) {
             const auto &member = reference.base.as_Private();
             if (!member.base.is_Object())
-                return Ok(type_error("private receiver is not an object"_str));
+                return Ok(ValueResult::from_completion(
+                    type_error("private receiver is not an object"_str)));
             auto access = heap_.private_get_access(member.base.as_Object().id, member.name);
             if (access.is_err()) {
                 auto error = access.unwrap_err();
                 rstd_assert(error == HeapError::MissingPrivateElement ||
                             error == HeapError::MissingPrivateGetter);
-                return Ok(type_error("private element cannot be read"_str));
+                return Ok(ValueResult::from_completion(
+                    type_error("private element cannot be read"_str)));
             }
             return finish_property_read(access.unwrap(), member.base, span);
         }
         if (reference.base.is_Property()) {
             auto &property = reference.base.as_Property();
             if (!property.key.is_String() && !property.key.is_Symbol()) {
-                if (property.base.is_Null() || property.base.is_Undefined())
-                    return to_object(property.base, span);
+                if (property.base.is_Null() || property.base.is_Undefined()) {
+                    auto result = rstd_try(to_object(property.base, span));
+                    return Ok(ValueResult::from_completion(rstd::move(result)));
+                }
                 auto converted = rstd_try(prepare_property_key(property.key, span));
                 if (converted.abrupt())
-                    return Ok(rstd::move(converted));
+                    return Ok(ValueResult::from_completion(rstd::move(converted)));
             }
             auto key = PropertyKey::from_value(property.key);
             return get_value_property(property.base, key, reference_receiver(reference), span);
         }
         OperationContext context{*this};
-        return realm().environment().get(context, reference, span);
+        return realm().environment().get_value(context, reference, span);
+    }
+    auto get_reference(Reference &reference, Span span = {}) -> Result<Completion, Diagnostic> {
+        auto result = rstd_try(read_reference(reference, span));
+        return Ok(rstd::move(result).into_completion());
     }
     auto get_reference(Reference &&reference, Span span = {}) -> Result<Completion, Diagnostic> {
         return get_reference(reference, span);
@@ -968,7 +981,9 @@ class Runtime {
         }
         auto get(Value object, const PropertyKey &key, Value receiver, Span span)
             -> Result<Completion, Diagnostic> {
-            return runtime.get_property(object.as_Object().id, key, receiver, span);
+            auto result = rstd_try(runtime.read_property(object.as_Object().id, key,
+                                                        rstd::move(receiver), span));
+            return Ok(rstd::move(result).into_completion());
         }
         auto set(Value object, const PropertyKey &key, Value value, Value receiver, Span span)
             -> Result<Completion, Diagnostic> {
@@ -1925,7 +1940,7 @@ class Runtime {
         }
     };
     auto call_bytecode(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
-        -> Result<bytecode::CallResult, Diagnostic> {
+        -> Result<ValueResult, Diagnostic> {
         if (!arguments.is_empty() && arguments[usize()].is_Number() && !heap_.collection_due()) {
             auto lookup = heap_.call_target(callee);
             if (lookup.is_ok()) {
@@ -1939,16 +1954,16 @@ class Runtime {
                             return Err(Diagnostic{
                                 DiagnosticKind::HostError, span,
                                 "function Realm does not belong to this Runtime"_str});
-                        return Ok(bytecode::CallResult::Number(
-                            native.numeric->invoke_numbers(arguments)));
+                        return Ok(ValueResult::normal(
+                            Value::Number(native.numeric->invoke_numbers(arguments))));
                     }
                 }
                 auto completion = rstd_try(invoke(callee, receiver, arguments, span, {}, &target));
-                return Ok(bytecode::CallResult::Completed(rstd::move(completion)));
+                return Ok(ValueResult::from_completion(rstd::move(completion)));
             }
         }
         auto completion = rstd_try(invoke(callee, receiver, arguments, span));
-        return Ok(bytecode::CallResult::Completed(rstd::move(completion)));
+        return Ok(ValueResult::from_completion(rstd::move(completion)));
     }
     auto invoke(Value callee, Value receiver, slice<Value> arguments, Span span,
                 Value new_target = {}, CallTarget *prepared_target = nullptr)
@@ -2316,7 +2331,7 @@ class Runtime {
             return Ok(get_this_binding(function_environment.value()));
         }
         if (result.kind() == CompletionKind::Return)
-            return Ok(Completion::normal(*result.value()));
+            return Ok(Completion::normal(rstd::move(result).take_value()));
         if (result.abrupt())
             return Ok(rstd::move(result));
         return Ok(Completion::normal(Value{}));
@@ -2571,8 +2586,8 @@ class Runtime {
                                                          runtime.context_.lexical().value(), name,
                                                          runtime.context_.strict(), span);
         }
-        auto load_reference(Reference &reference, Span span) -> Result<Completion, Diagnostic> {
-            return runtime.get_reference(reference, span);
+        auto load_reference(Reference &reference, Span span) -> Result<ValueResult, Diagnostic> {
+            return runtime.read_reference(reference, span);
         }
         auto property_reference(Value base, Value key) -> Reference {
             return Reference::property(rstd::move(base), rstd::move(key),
@@ -2613,25 +2628,25 @@ class Runtime {
             return runtime.dynamic_import(rstd::move(specifier), rstd::move(options), span);
         }
         auto read(Reference reference, Span span, Value *receiver)
-            -> Result<Completion, Diagnostic> {
-            auto result = rstd_try(runtime.get_reference(reference, span));
+            -> Result<ValueResult, Diagnostic> {
+            auto result = rstd_try(runtime.read_reference(reference, span));
             if (receiver && !result.abrupt())
                 *receiver = runtime.call_receiver(reference);
             return Ok(rstd::move(result));
         }
         auto load_name(const JsString &name, Span span, Value *receiver, bool allow_unresolvable)
-            -> Result<Completion, Diagnostic> {
+            -> Result<ValueResult, Diagnostic> {
             OperationContext operations{runtime};
-            return runtime.realm().environment().load(
+            return runtime.realm().environment().load_value(
                 operations, runtime.context_.lexical().value(), name, runtime.context_.strict(),
                 allow_unresolvable, receiver, span);
         }
         auto load_property(Value base, Value key, Span span, Value *receiver)
-            -> Result<Completion, Diagnostic> {
+            -> Result<ValueResult, Diagnostic> {
             return read(property_reference(rstd::move(base), rstd::move(key)), span, receiver);
         }
         auto load_named_property(const Value &base, const bytecode::NamedProperty &property,
-                                 Value *receiver) -> Result<Completion, Diagnostic> {
+                                 Value *receiver) -> Result<ValueResult, Diagnostic> {
             // The instruction already charged the literal key's span.
             rstd_try(runtime.tick(property.access_span));
             auto result =
@@ -2641,7 +2656,7 @@ class Runtime {
             return Ok(rstd::move(result));
         }
         auto call(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
-            -> Result<bytecode::CallResult, Diagnostic> {
+            -> Result<ValueResult, Diagnostic> {
             return runtime.call_bytecode(callee, receiver, arguments, span);
         }
         auto construct(Value callee, slice<Value> arguments, Span span)
@@ -2649,12 +2664,12 @@ class Runtime {
             return runtime.invoke_constructor(callee, callee, arguments, span);
         }
         auto call_eval(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
-            -> Result<bytecode::CallResult, Diagnostic> {
+            -> Result<ValueResult, Diagnostic> {
             auto completion = rstd_try(
                 runtime.is_realm_eval(callee)
                     ? runtime.perform_eval(argument_at(arguments, {}), true, span)
                     : runtime.invoke(callee, receiver, arguments, span));
-            return Ok(bytecode::CallResult::Completed(rstd::move(completion)));
+            return Ok(ValueResult::from_completion(rstd::move(completion)));
         }
         auto make_array(slice<Value> elements, Span) -> Result<Completion, Diagnostic> {
             auto array = runtime.make_array_literal();
@@ -2825,7 +2840,7 @@ class Runtime {
         -> Result<Completion, Diagnostic> {
         auto result = rstd_try(run_bytecode(code, arguments, bindings, transfer));
         if (result.kind() == CompletionKind::Return)
-            return Ok(Completion::normal(*result.value()));
+            return Ok(Completion::normal(rstd::move(result).take_value()));
         return Ok(rstd::move(result));
     }
     auto evaluate_script_body(const Script &script) -> Result<Completion, Diagnostic> {

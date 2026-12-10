@@ -1,3 +1,6 @@
+module;
+#include <rstd/macro.hpp>
+
 export module vecjs:execution.completion;
 export import :core.value.core;
 import rstd;
@@ -46,6 +49,30 @@ class Completion {
         if (value_.is_none())
             value_ = Some(rstd::move(value));
         return rstd::move(*this);
+    }
+};
+
+class ValueResult {
+    Value value_;
+    bool thrown_{};
+
+    ValueResult(Value &&value, bool thrown) : value_(rstd::move(value)), thrown_(thrown) {}
+
+  public:
+    static auto normal(Value value) -> ValueResult {
+        return {rstd::move(value), false};
+    }
+    static auto from_completion(Completion &&completion) -> ValueResult {
+        const bool thrown = completion.kind() == CompletionKind::Throw;
+        rstd_assert(thrown || completion.kind() == CompletionKind::Normal);
+        return {completion.value().is_some() ? rstd::move(completion).take_value() : Value{},
+                thrown};
+    }
+    auto abrupt() const -> bool { return thrown_; }
+    auto take_value() && -> Value { return rstd::move(value_); }
+    auto into_completion() && -> Completion {
+        return thrown_ ? Completion::throw_(rstd::move(value_))
+                       : Completion::normal(rstd::move(value_));
     }
 };
 
