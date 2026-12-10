@@ -20,6 +20,11 @@ struct Reference {
     JsString name;
     bool strict;
     auto property_reference() const -> bool { return base.is_Property() || base.is_Private(); }
+    auto with_base() const -> Value {
+        if (base.is_ObjectEnvironment() && base.as_ObjectEnvironment().with_environment)
+            return Value::Object(base.as_ObjectEnvironment().object);
+        return Value{};
+    }
     template <class VisitValue, class VisitEnvironment>
     void trace(VisitValue &visit_value, VisitEnvironment &visit_environment) const {
         if (base.is_Property()) {

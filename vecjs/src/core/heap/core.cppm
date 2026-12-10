@@ -1409,6 +1409,16 @@ class Heap {
         return Ok(Some(DataProperty{property->key, property->value, property->writable,
                                     property->enumerable, property->configurable}));
     }
+    auto own_ordinary_data_value(ObjectId id, const PropertyKey &key) const
+        -> Result<Option<Value>, HeapError> {
+        const auto *object = rstd_try(storage_->resolve(id));
+        if (!object->data.is_Ordinary())
+            return Ok(None<Value>());
+        auto index = object->properties.find(key);
+        if (index.is_none() || object->properties[*index].accessor)
+            return Ok(None<Value>());
+        return Ok(Some(Value(object->properties[*index].value)));
+    }
 
   private:
     auto ordinary_define(ObjectId id, const PropertyKey &key, const PropertyDescriptor &descriptor)

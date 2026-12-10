@@ -595,10 +595,7 @@ class Runtime {
     auto call_receiver(const Reference &reference) const -> Value {
         if (reference.property_reference())
             return reference_receiver(reference);
-        if (reference.base.is_ObjectEnvironment() &&
-            reference.base.as_ObjectEnvironment().with_environment)
-            return Value::Object(reference.base.as_ObjectEnvironment().object);
-        return Value{};
+        return reference.with_base();
     }
     auto delete_reference(Reference &reference, Span span) -> Result<Completion, Diagnostic> {
         auto roots = root_reference(reference);
@@ -2502,12 +2499,10 @@ class Runtime {
         }
         auto load_name(const JsString &name, Span span, Value *receiver, bool allow_unresolvable)
             -> Result<Completion, Diagnostic> {
-            auto resolved = rstd_try(resolve_name(name, span));
-            if (resolved.is_Abrupt())
-                return Ok(rstd::move(resolved.as_Abrupt().completion));
-            if (allow_unresolvable && resolved.as_Reference().value.base.is_Unresolvable())
-                return Ok(Completion::normal(Value{}));
-            return read(rstd::move(resolved.as_Reference().value), span, receiver);
+            OperationContext operations{runtime};
+            return runtime.realm().environment().load(
+                operations, runtime.context_.lexical().value(), name, runtime.context_.strict(),
+                allow_unresolvable, receiver, span);
         }
         auto load_property(Value base, Value key, Span span, Value *receiver)
             -> Result<Completion, Diagnostic> {
