@@ -64,6 +64,7 @@ class JsString {
     }
 
     auto units() const -> slice<u16> { return units_ ? units_->as_slice() : slice<u16>{}; }
+    auto storage_identity() const -> const void * { return units_.get(); }
 
     auto length() const -> usize { return units().len(); }
     auto empty() const -> bool { return length() == usize(); }

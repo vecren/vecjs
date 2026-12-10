@@ -53,11 +53,11 @@ auto invoke_numeric(Context &context, const NumericBuiltin &function, slice<Valu
 
 template <class Context>
 auto to_object(Context &context, Value value, Span) -> Result<Completion, Diagnostic> {
+    if (value.is_Object())
+        return normal(value);
     auto &heap = context.heap();
     auto intrinsics = context.intrinsics();
     switch (value.tag()) {
-    case Value::Tag::Object:
-        return normal(value);
     case Value::Tag::Boolean:
         return normal(
             heap.make_boolean(value.as_Boolean().value, Some(intrinsics.boolean_prototype))

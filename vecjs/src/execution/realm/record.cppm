@@ -106,6 +106,22 @@ class RealmRecord {
     auto date_prototype() const -> const Root & { return date_prototype_; }
     auto string_prototype() const -> const Root & { return string_prototype_; }
     auto symbol_prototype() const -> const Root & { return symbol_prototype_; }
+    auto primitive_prototype(Value::Tag tag) const -> ObjectId {
+        switch (tag) {
+        case Value::Tag::Boolean:
+            return id(boolean_prototype_);
+        case Value::Tag::Number:
+            return id(number_prototype_);
+        case Value::Tag::BigInt:
+            return id(bigint_prototype_);
+        case Value::Tag::String:
+            return id(string_prototype_);
+        case Value::Tag::Symbol:
+            return id(symbol_prototype_);
+        default:
+            rstd::unreachable();
+        }
+    }
     auto iterator_prototype() const -> const Root & { return iterator_prototype_; }
     auto generator_function_prototype() const -> const Root & {
         return generator_function_prototype_;

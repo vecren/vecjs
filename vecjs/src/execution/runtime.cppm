@@ -634,17 +634,23 @@ class Runtime {
             return Ok(type_error("cannot delete property"_str));
         return Ok(Completion::normal(Value::Boolean(removed)));
     }
+    auto prepare_property_key(Value &key, Span span) -> Result<Completion, Diagnostic> {
+        auto converted = rstd_try(to_property_key(key, span));
+        if (converted.abrupt())
+            return Ok(rstd::move(converted));
+        key = *converted.value();
+        return Ok(Completion::normal());
+    }
     auto prepare_property(Reference &reference, Span span) -> Result<Completion, Diagnostic> {
         auto &property = reference.base.as_Property();
         auto object = rstd_try(to_object(property.base, span));
-        if (object.abrupt())
+        if (object.abrupt() || property.key.is_String() || property.key.is_Symbol())
             return Ok(rstd::move(object));
-        if (!property.key.is_String() && !property.key.is_Symbol()) {
-            auto converted = rstd_try(to_property_key(property.key, span));
-            if (converted.abrupt())
-                return Ok(rstd::move(converted));
-            property.key = *converted.value();
-        }
+        auto wrapper_root =
+            property.base.is_Object() ? None<Root>() : Some(heap_.root(*object.value()).unwrap());
+        auto converted = rstd_try(prepare_property_key(property.key, span));
+        if (converted.abrupt())
+            return Ok(rstd::move(converted));
         return Ok(rstd::move(object));
     }
     auto instance_of(Value target, Value value, Span span) -> Result<Completion, Diagnostic> {
@@ -737,37 +743,41 @@ class Runtime {
     }
     auto get_property(ObjectId object, const PropertyKey &key, Value receiver, Span span)
         -> Result<Completion, Diagnostic> {
-        auto current = heap_.root(Value::Object(object)).unwrap();
-        auto receiver_root = heap_.root(receiver).unwrap();
+        // Ticking and inspecting the prototype chain do not collect the heap.
         for (;;) {
             rstd_try(tick(span));
-            auto id = current.value().as_Object().id;
-            auto snapshot = heap_.proxy(id).unwrap();
-            if (snapshot.is_some()) {
+            auto lookup = heap_.lookup_property(object, key, PropertyQuery::Read).unwrap();
+            switch (lookup.tag()) {
+            case PropertyLookup::Tag::Value:
+                return Ok(Completion::normal(rstd::move(lookup.as_Value().value)));
+            case PropertyLookup::Tag::Getter: {
+                auto current_root = heap_.root(Value::Object(object)).unwrap();
+                return finish_property_read(
+                    PropertyRead::Getter(rstd::move(lookup.as_Getter().function)),
+                    rstd::move(receiver), span);
+            }
+            case PropertyLookup::Tag::Proxy: {
+                auto current_root = heap_.root(Value::Object(object)).unwrap();
                 DepthGuard depth(depth_);
                 OperationContext context{*this};
-                return proxy_operations::get(context, *snapshot, key, receiver, span);
+                return proxy_operations::get(context, lookup.as_Proxy().snapshot, key,
+                                             rstd::move(receiver), span);
             }
-            if (heap_.is_module_namespace(id).unwrap() && key.is_string()) {
-                auto entry = heap_.module_namespace_export(id, key).unwrap();
+            case PropertyLookup::Tag::ModuleNamespace: {
+                auto current_root = heap_.root(Value::Object(object)).unwrap();
+                auto receiver_root = heap_.root_if_traced(receiver).unwrap();
+                auto entry = heap_.module_namespace_export(object, key).unwrap();
                 return Ok(entry.is_some() ? namespace_export_value(*entry)
                                           : Completion::normal(Value{}));
             }
-            if (auto numeric = heap_.typed_array_numeric_index(id, key).unwrap();
-                numeric.is_some()) {
-                auto value = heap_.read_typed_array_index(id, *numeric).unwrap();
-                return Ok(Completion::normal(value.is_some() ? *value : Value{}));
+            case PropertyLookup::Tag::Prototype:
+                if (lookup.as_Prototype().object.is_none())
+                    return Ok(Completion::normal(Value{}));
+                object = *lookup.as_Prototype().object;
+                break;
+            case PropertyLookup::Tag::Presence:
+                rstd::unreachable();
             }
-            auto property = heap_.own_property(id, key).unwrap();
-            if (property.is_some()) {
-                if (!property->accessor)
-                    return Ok(Completion::normal(property->value));
-                return finish_property_read(PropertyRead::Getter(property->getter), receiver, span);
-            }
-            auto prototype = heap_.prototype(id).unwrap();
-            if (prototype.is_none())
-                return Ok(Completion::normal(Value{}));
-            current = heap_.root(Value::Object(*prototype)).unwrap();
         }
     }
     auto finish_property_write(PropertyWrite access, Value value, Value receiver, Span span)
@@ -852,6 +862,17 @@ class Runtime {
         return define_property(receiver.as_Object().id, key, descriptor, span);
     }
 
+    auto get_primitive_property(const Value &base, const PropertyKey &key, Value receiver, Span span)
+        -> Result<Completion, Diagnostic> {
+        rstd_try(tick(span));
+        if (base.is_String()) {
+            auto own = Heap::primitive_string_property(base.as_String().value, key);
+            if (own.is_some())
+                return Ok(Completion::normal(rstd::move(*own)));
+        }
+        return get_property(realm().primitive_prototype(base.tag()), key, rstd::move(receiver),
+                            span);
+    }
     auto get_reference(Reference &reference, Span span = {}) -> Result<Completion, Diagnostic> {
         auto roots = heap_.retain_scoped(reference);
         if (reference.base.is_Private()) {
@@ -868,12 +889,19 @@ class Runtime {
             return finish_property_read(access.unwrap(), member.base, span);
         }
         if (reference.base.is_Property()) {
-            auto prepared = rstd_try(prepare_property(reference, span));
-            if (prepared.abrupt())
-                return Ok(rstd::move(prepared));
-            return get_property(prepared.value()->as_Object().id,
-                                PropertyKey::from_value(reference.base.as_Property().key),
-                                reference_receiver(reference), span);
+            auto &property = reference.base.as_Property();
+            if (property.base.is_Null() || property.base.is_Undefined())
+                return to_object(property.base, span);
+            if (!property.key.is_String() && !property.key.is_Symbol()) {
+                auto converted = rstd_try(prepare_property_key(property.key, span));
+                if (converted.abrupt())
+                    return Ok(rstd::move(converted));
+            }
+            auto key = PropertyKey::from_value(property.key);
+            auto receiver = reference_receiver(reference);
+            if (property.base.is_Object())
+                return get_property(property.base.as_Object().id, key, rstd::move(receiver), span);
+            return get_primitive_property(property.base, key, rstd::move(receiver), span);
         }
         OperationContext context{*this};
         return realm().environment().get(context, reference, span);
@@ -1088,28 +1116,22 @@ class Runtime {
         }
         auto has(Value object, const PropertyKey &key, Span span)
             -> Result<Completion, Diagnostic> {
-            auto current = runtime.heap_.root(object).unwrap();
+            auto id = object.as_Object().id;
             for (;;) {
                 rstd_try(runtime.tick(span));
-                auto id = current.value().as_Object().id;
-                auto snapshot = runtime.heap_.proxy(id).unwrap();
-                if (snapshot.is_some()) {
+                auto lookup = runtime.heap_.lookup_property(id, key, PropertyQuery::Has).unwrap();
+                if (lookup.is_Presence())
+                    return Ok(Completion::normal(Value::Boolean(lookup.as_Presence().found)));
+                if (lookup.is_Proxy()) {
+                    auto current_root = runtime.heap_.root(Value::Object(id)).unwrap();
                     DepthGuard depth(runtime.depth_);
-                    return proxy_operations::has_or_delete(*this, *snapshot, key, false, span);
+                    return proxy_operations::has_or_delete(*this, lookup.as_Proxy().snapshot, key,
+                                                           false, span);
                 }
-                if (runtime.heap_.is_module_namespace(id).unwrap() && key.is_string())
-                    return Ok(Completion::normal(Value::Boolean(
-                        runtime.heap_.module_namespace_export(id, key).unwrap().is_some())));
-                if (auto numeric = runtime.heap_.typed_array_numeric_index(id, key).unwrap();
-                    numeric.is_some())
-                    return Ok(Completion::normal(Value::Boolean(
-                        runtime.heap_.typed_array_integer_index(id, *numeric).unwrap().is_some())));
-                if (runtime.heap_.own_property(id, key).unwrap().is_some())
-                    return Ok(Completion::normal(Value::Boolean(true)));
-                auto prototype = runtime.heap_.prototype(id).unwrap();
+                const auto &prototype = lookup.as_Prototype().object;
                 if (prototype.is_none())
                     return Ok(Completion::normal(Value::Boolean(false)));
-                current = runtime.heap_.root(Value::Object(*prototype)).unwrap();
+                id = *prototype;
             }
         }
         auto is_array(Value value, Span) -> Result<Completion, Diagnostic> {

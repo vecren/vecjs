@@ -37,6 +37,26 @@ class GlobalEnvironment {
     EnvironmentRoot lexical_;
     Vec<JsString> var_names_;
 
+    struct CachedGlobalProperty {
+        JsString name;
+        Option<OrdinaryDataSlot> slot;
+    };
+    static constexpr rstd::size_t property_cache_size = 128;
+    CachedGlobalProperty property_cache_[property_cache_size];
+
+    auto own_global_data(const JsString &name) -> Option<Value> {
+        auto identity = name.storage_identity();
+        auto index = (reinterpret_cast<rstd::size_t>(identity) >> 4) % property_cache_size;
+        auto &entry = property_cache_[index];
+        if (entry.name.storage_identity() == identity)
+            return heap_.own_ordinary_data_value(object_id(), name, entry.slot).unwrap();
+        Option<OrdinaryDataSlot> slot;
+        auto value = heap_.own_ordinary_data_value(object_id(), name, slot).unwrap();
+        if (slot.is_some())
+            entry = CachedGlobalProperty{name, slot};
+        return value;
+    }
+
     auto has_var(const JsString &name) const -> bool {
         for (const auto &declared : var_names_)
             if (declared == name)
@@ -86,24 +106,25 @@ class GlobalEnvironment {
     template <class Context>
     auto resolve_environment(Context &context, EnvironmentId start, const JsString &name,
                              bool strict, Span span) -> Result<Option<ReferenceResult>, Diagnostic> {
-        for (auto current = Some(start); current.is_some();
-             current = heap_.outer_environment(*current).unwrap()) {
+        for (auto current = Some(start); current.is_some();) {
             rstd_try(context.tick(span));
-            auto object = heap_.object_environment(*current).unwrap();
-            if (object.is_none()) {
-                if (heap_.has_binding(*current, name).unwrap())
+            auto id = *current;
+            auto environment = heap_.lookup_environment_binding(id, name).unwrap();
+            current = environment.outer;
+            if (environment.object.is_none()) {
+                if (environment.has_binding)
                     return Ok(Some(ReferenceResult::Reference(
-                        Reference{ReferenceBase::Declarative(*current), name, strict})));
+                        Reference{ReferenceBase::Declarative(id), name, strict})));
                 continue;
             }
-            auto value = Value::Object(object->object);
+            auto value = Value::Object(*environment.object);
             auto binding = heap_.root(value).unwrap();
             auto found = rstd_try(context.has(value, PropertyKey(name), span));
             if (found.abrupt())
                 return Ok(Some(ReferenceResult::Abrupt(rstd::move(found))));
             if (!found.value()->to_boolean())
                 continue;
-            if (object->with_environment) {
+            if (environment.with_environment) {
                 auto excluded = rstd_try(context.get(
                     value, PropertyKey(context.symbols().well_known(WellKnownSymbol::Unscopables)),
                     span));
@@ -120,8 +141,8 @@ class GlobalEnvironment {
                 }
             }
             return Ok(Some(ReferenceResult::Reference(Reference{
-                ReferenceBase::ObjectEnvironment(object->object, object->with_environment), name,
-                strict})));
+                ReferenceBase::ObjectEnvironment(*environment.object, environment.with_environment),
+                name, strict})));
         }
         return Ok(None<ReferenceResult>());
     }
@@ -152,6 +173,11 @@ class GlobalEnvironment {
         auto resolved = rstd_try(resolve_environment(context, start, name, strict, span));
         if (resolved.is_some())
             return Ok(rstd::move(*resolved));
+        if (own_global_data(name).is_some()) {
+            rstd_try(context.tick(span));
+            return Ok(ReferenceResult::Reference(
+                Reference{ReferenceBase::ObjectEnvironment(object_id()), name, strict}));
+        }
         return resolve_global(context, name, strict, span);
     }
     auto get(const Reference &reference) const -> Result<PropertyRead, BindingFailure> {
@@ -205,7 +231,16 @@ class GlobalEnvironment {
                 return Ok(context.binding_error(result.unwrap_err()));
             return Ok(Completion::normal(result.unwrap().as_Value().value));
         }
-        auto object = Value::Object(reference.base.as_ObjectEnvironment().object);
+        const auto &environment = reference.base.as_ObjectEnvironment();
+        if (!environment.with_environment && environment.object == object_id()) {
+            auto value = own_global_data(reference.name);
+            if (value.is_some()) {
+                rstd_try(context.tick(span));
+                rstd_try(context.tick(span));
+                return Ok(Completion::normal(rstd::move(*value)));
+            }
+        }
+        auto object = Value::Object(environment.object);
         auto found = rstd_try(context.has(object, PropertyKey(reference.name), span));
         if (found.abrupt())
             return Ok(rstd::move(found));
@@ -224,7 +259,7 @@ class GlobalEnvironment {
         auto root = heap_.root(start).unwrap();
         auto resolved = rstd_try(resolve_environment(context, start, name, strict, span));
         if (resolved.is_none()) {
-            auto value = heap_.own_ordinary_data_value(object_id(), PropertyKey(name)).unwrap();
+            auto value = own_global_data(name);
             if (value.is_some()) {
                 // Account for both HasProperty checks and the property read.
                 rstd_try(context.tick(span));

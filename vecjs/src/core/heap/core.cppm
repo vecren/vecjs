@@ -206,6 +206,13 @@ export struct ModuleNamespaceExport {
     JsString binding;
     Option<ObjectId> namespace_object;
 };
+enum class PropertyQuery { Read, Has };
+class PropertyLookup {
+    RSTD_ENUM(PropertyLookup, (Value, (vecjs::Value value;)),
+              (Getter, (vecjs::Value function;)), (Presence, (bool found;)),
+              (Prototype, (Option<ObjectId> object;)), (Proxy, (ProxySnapshot snapshot;)),
+              (ModuleNamespace))
+};
 class ObjectData {
     RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RegExp, (Rc<regexp::Program> value;)),
               (Ordinary), (Arguments), (Array), (Error), (Boolean, (bool value;)),
@@ -265,6 +272,12 @@ class ObjectProperties {
         return None();
     }
     auto operator[](usize position) const -> const Property & { return *entries_[position]; }
+    auto find_at(usize position, const JsString &name) const -> const Property * {
+        if (position >= entries_.len() || entries_[position].is_none())
+            return nullptr;
+        const auto &property = *entries_[position];
+        return property.key.is_string() && property.key.string() == name ? &property : nullptr;
+    }
 
     template <class Visit> void for_each(Visit &&visit) const {
         for (const auto &entry : entries_)
@@ -719,22 +732,55 @@ class ActiveRoots {
     }
 };
 
+class OrdinaryDataSlot {
+    usize position_;
+
+    explicit OrdinaryDataSlot(usize position) : position_(position) {}
+    friend class Heap;
+};
+
+struct EnvironmentBindingLookup {
+    Option<EnvironmentId> outer;
+    Option<ObjectId> object;
+    bool with_environment{};
+    bool has_binding{};
+};
+
 class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
 
-    static auto string_property(const Object &object, const PropertyKey &key) -> Option<Property> {
-        if (!object.data.is_String() || !key.is_string())
+    static auto string_length_value(const JsString &value) -> Value {
+        return Value::Number(static_cast<double>(value.length().to_primitive()));
+    }
+    static auto string_index_value(const JsString &value, const JsString &key) -> Option<Value> {
+        if (key.empty() || key.at(usize()).to_primitive() < '0' ||
+            key.at(usize()).to_primitive() > '9')
             return None();
-        const auto &value = object.data.as_String().value;
-        auto index = number::canonical_numeric_index(key.string());
+        auto index = number::canonical_numeric_index(key);
         if (index.is_none() || !f64(*index).is_finite() || *index < 0 ||
             f64(*index).is_sign_negative() || f64(*index).trunc().to_primitive() != *index ||
             *index >= static_cast<double>(value.length().to_primitive()))
             return None();
-        Vec<u16> units;
-        units.push(u16(value.at(usize(static_cast<rstd::size_t>(*index)))));
-        return Some(Property(DataProperty{
-            key, Value::String(JsString::from_units(rstd::move(units))), false, true, false}));
+        auto offset = usize(static_cast<rstd::size_t>(*index));
+        return Some(Value::String(value.substring(offset, offset + usize(1))));
+    }
+    static auto is_string_length_key(const JsString &key) -> bool {
+        constexpr char16_t name[] = u"length";
+        constexpr auto length = usize(sizeof(name) / sizeof(*name) - 1);
+        if (key.length() != length)
+            return false;
+        for (usize i{}; i < length; ++i)
+            if (key.at(i).to_primitive() != name[i.to_primitive()])
+                return false;
+        return true;
+    }
+    static auto string_property(const Object &object, const PropertyKey &key) -> Option<Property> {
+        if (!object.data.is_String() || !key.is_string())
+            return None();
+        auto element = string_index_value(object.data.as_String().value, key.string());
+        if (element.is_none())
+            return None();
+        return Some(Property(DataProperty{key, rstd::move(*element), false, true, false}));
     }
 
     static auto argument_index(const Object &object, const PropertyKey &key) -> Option<usize> {
@@ -759,6 +805,19 @@ class Heap {
             property.value = property_value(object, property);
         return Some(rstd::move(property));
     }
+    static auto find_namespace_export(const ObjectData &data, const JsString &key)
+        -> const ModuleNamespaceExport * {
+        for (const auto &entry : data.as_ModuleNamespace().exports)
+            if (entry.name == key)
+                return &entry;
+        return nullptr;
+    }
+    static auto typed_array_numeric_key(const ObjectData &data, const PropertyKey &key)
+        -> Option<double> {
+        if (!data.is_TypedArray() || !key.is_string())
+            return None();
+        return number::canonical_numeric_index(key.string());
+    }
 
   public:
     Heap() = default;
@@ -766,6 +825,15 @@ class Heap {
     auto operator=(const Heap &) -> Heap & = delete;
     Heap(Heap &&) = default;
     auto operator=(Heap &&) -> Heap & = default;
+
+    static auto primitive_string_property(const JsString &value, const PropertyKey &key)
+        -> Option<Value> {
+        if (!key.is_string())
+            return None();
+        if (is_string_length_key(key.string()))
+            return Some(string_length_value(value));
+        return string_index_value(value, key.string());
+    }
 
     auto root(Value value) -> Result<Root, HeapError> {
         rstd_try(storage_.get()->validate(value));
@@ -1268,6 +1336,18 @@ class Heap {
         return Ok(record->is_Object() ? Some(ObjectEnvironmentRecord(record->as_Object().record))
                                       : None<ObjectEnvironmentRecord>());
     }
+    auto lookup_environment_binding(EnvironmentId id, const JsString &name) const
+        -> Result<EnvironmentBindingLookup, HeapError> {
+        const auto *record = rstd_try(storage_->resolve(id));
+        if (record->is_Object()) {
+            const auto &object = record->as_Object().record;
+            return Ok(EnvironmentBindingLookup{object.outer, Some(ObjectId(object.object)),
+                                               object.with_environment});
+        }
+        const auto &declarative = record->as_Declarative().record;
+        return Ok(EnvironmentBindingLookup{declarative.outer(), None(), false,
+                                           declarative.has(name)});
+    }
     auto function_environment(EnvironmentId id) const -> Result<Option<EnvironmentId>, HeapError> {
         for (;;) {
             auto *record = rstd_try(storage_.get()->resolve(id));
@@ -1375,10 +1455,6 @@ class Heap {
         Vec<ImportTarget> visited;
         JsString current_name(name);
         for (;;) {
-            for (const auto &entry : visited)
-                if (entry.environment == id && entry.name == current_name)
-                    return Err(EnvironmentError::Binding(BindingError::CyclicImport));
-            visited.push(ImportTarget{id, current_name});
             auto *record = rstd_try(declarative_environment(id).map_err(
                 [](HeapError e) { return EnvironmentError::Storage(e); }));
             auto binding = rstd_try(record->get(current_name).map_err([](BindingError e) {
@@ -1386,6 +1462,10 @@ class Heap {
             }));
             if (binding.is_Direct())
                 return Ok(rstd::move(binding.as_Direct().value));
+            for (const auto &entry : visited)
+                if (entry.environment == id && entry.name == current_name)
+                    return Err(EnvironmentError::Binding(BindingError::CyclicImport));
+            visited.push(ImportTarget{id, current_name});
             auto target = rstd::move(binding.as_Indirect().target);
             id = target.environment;
             current_name = rstd::move(target.name);
@@ -1438,14 +1518,24 @@ class Heap {
         return Ok(Some(DataProperty{property->key, property->value, property->writable,
                                     property->enumerable, property->configurable}));
     }
-    auto own_ordinary_data_value(ObjectId id, const PropertyKey &key) const
+    auto own_ordinary_data_value(ObjectId id, const JsString &name,
+                                 Option<OrdinaryDataSlot> &slot) const
         -> Result<Option<Value>, HeapError> {
         const auto *object = rstd_try(storage_->resolve(id));
-        if (!object->data.is_Ordinary())
+        if (!object->data.is_Ordinary()) {
+            slot = None();
             return Ok(None<Value>());
-        auto index = object->properties.find(key);
+        }
+        if (slot.is_some()) {
+            const auto *property = object->properties.find_at(slot->position_, name);
+            if (property && !property->accessor)
+                return Ok(Some(Value(property->value)));
+            slot = None();
+        }
+        auto index = object->properties.find(PropertyKey(name));
         if (index.is_none() || object->properties[*index].accessor)
             return Ok(None<Value>());
+        slot = Some(OrdinaryDataSlot(*index));
         return Ok(Some(Value(object->properties[*index].value)));
     }
     auto write_own_ordinary_data_value(ObjectId id, const PropertyKey &key, const Value &value)
@@ -1663,10 +1753,8 @@ class Heap {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_ModuleNamespace() || !key.is_string())
             return Ok(None<ModuleNamespaceExport>());
-        for (const auto &entry : data.as_ModuleNamespace().exports)
-            if (entry.name == key.string())
-                return Ok(Some(ModuleNamespaceExport(entry)));
-        return Ok(None<ModuleNamespaceExport>());
+        const auto *entry = find_namespace_export(data, key.string());
+        return Ok(entry ? Some(ModuleNamespaceExport(*entry)) : None<ModuleNamespaceExport>());
     }
     auto make_array(rstd::uint32_t length = 0, Option<ObjectId> prototype = None())
         -> Result<Root, HeapError> {
@@ -2509,11 +2597,11 @@ class Heap {
         -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(prototype));
         auto id = root.value().as_Object().id;
-        auto length = value.length();
+        auto length = string_length_value(value);
         rstd_try(storage_.get()->resolve(id))->data = ObjectData::String(rstd::move(value));
         (void)rstd_try(ordinary_define(
             id, JsString::from_utf8("length"_str),
-            {.value = Some(Value::Number(static_cast<double>(length.to_primitive()))),
+            {.value = Some(rstd::move(length)),
              .writable = Some(false),
              .enumerable = Some(false),
              .configurable = Some(false)}));
@@ -2760,9 +2848,7 @@ class Heap {
     auto typed_array_numeric_index(ObjectId id, const PropertyKey &key) const
         -> Result<Option<double>, HeapError> {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;
-        if (!data.is_TypedArray() || !key.is_string())
-            return Ok(None<double>());
-        return Ok(number::canonical_numeric_index(key.string()));
+        return Ok(typed_array_numeric_key(data, key));
     }
     auto copy_bytes(ObjectId id, usize maximum) const -> Result<Option<Vec<u8>>, HeapError> {
         auto buffer = id;
@@ -2971,24 +3057,61 @@ class Heap {
                                     Some(rstd::move(property.setter)), Some(property.enumerable),
                                     Some(property.configurable)});
     }
+    auto lookup_property(ObjectId id, const PropertyKey &key, PropertyQuery query) const
+        -> Result<PropertyLookup, HeapError> {
+        const auto &object = *rstd_try(storage_.get()->resolve(id));
+        const auto &data = object.data;
+        if (data.is_Proxy())
+            return Ok(PropertyLookup::Proxy(data.as_Proxy().value));
+        if (data.is_ModuleNamespace() && key.is_string()) {
+            if (query == PropertyQuery::Has)
+                return Ok(PropertyLookup::Presence(
+                    find_namespace_export(data, key.string()) != nullptr));
+            return Ok(PropertyLookup::ModuleNamespace());
+        }
+        if (auto numeric = typed_array_numeric_key(data, key); numeric.is_some()) {
+            if (query == PropertyQuery::Has)
+                return Ok(PropertyLookup::Presence(
+                    rstd_try(typed_array_integer_index(id, *numeric)).is_some()));
+            auto value = rstd_try(read_typed_array_index(id, *numeric));
+            return Ok(PropertyLookup::Value(value.is_some() ? rstd::move(*value) : Value{}));
+        }
+        if (auto index = object.properties.find(key); index.is_some()) {
+            if (query == PropertyQuery::Has)
+                return Ok(PropertyLookup::Presence(true));
+            const auto &property = object.properties[*index];
+            if (property.accessor)
+                return Ok(PropertyLookup::Getter(property.getter));
+            return Ok(PropertyLookup::Value(object.arguments.is_empty()
+                                                ? property.value
+                                                : property_value(object, property)));
+        }
+        if (auto property = string_property(object, key); property.is_some()) {
+            if (query == PropertyQuery::Has)
+                return Ok(PropertyLookup::Presence(true));
+            return Ok(PropertyLookup::Value(rstd::move(property->value)));
+        }
+        return Ok(PropertyLookup::Prototype(object.prototype));
+    }
     auto get_access(ObjectId id, const PropertyKey &key) const -> Result<PropertyRead, HeapError> {
         for (;;) {
-            if (rstd_try(is_module_namespace(id)) && key.is_string())
+            auto lookup = rstd_try(lookup_property(id, key, PropertyQuery::Read));
+            switch (lookup.tag()) {
+            case PropertyLookup::Tag::Value:
+                return Ok(PropertyRead::Value(rstd::move(lookup.as_Value().value)));
+            case PropertyLookup::Tag::Getter:
+                return Ok(PropertyRead::Getter(rstd::move(lookup.as_Getter().function)));
+            case PropertyLookup::Tag::Proxy:
+            case PropertyLookup::Tag::ModuleNamespace:
                 return Err(HeapError::RequiresCall);
-            if (auto numeric = rstd_try(typed_array_numeric_index(id, key)); numeric.is_some()) {
-                auto value = rstd_try(read_typed_array_index(id, *numeric));
-                return Ok(PropertyRead::Value(value.is_some() ? *value : Value{}));
+            case PropertyLookup::Tag::Prototype:
+                if (lookup.as_Prototype().object.is_none())
+                    return Ok(PropertyRead::Value(Value{}));
+                id = *lookup.as_Prototype().object;
+                break;
+            case PropertyLookup::Tag::Presence:
+                rstd::unreachable();
             }
-            auto property = rstd_try(own_property(id, key));
-            if (property.is_some()) {
-                if (property->accessor)
-                    return Ok(PropertyRead::Getter(property->getter));
-                return Ok(PropertyRead::Value(property->value));
-            }
-            auto proto = rstd_try(prototype(id));
-            if (proto.is_none())
-                return Ok(PropertyRead::Value(Value{}));
-            id = *proto;
         }
     }
     auto get(ObjectId id, const PropertyKey &key) const -> Result<Value, HeapError> {
@@ -2999,13 +3122,12 @@ class Heap {
     }
     auto has(ObjectId id, const PropertyKey &key) const -> Result<bool, HeapError> {
         for (;;) {
-            if (rstd_try(is_module_namespace(id)) && key.is_string())
-                return Ok(rstd_try(module_namespace_export(id, key)).is_some());
-            if (auto numeric = rstd_try(typed_array_numeric_index(id, key)); numeric.is_some())
-                return Ok(rstd_try(typed_array_integer_index(id, *numeric)).is_some());
-            if (rstd_try(own_property(id, key)).is_some())
-                return Ok(true);
-            auto proto = rstd_try(prototype(id));
+            auto lookup = rstd_try(lookup_property(id, key, PropertyQuery::Has));
+            if (lookup.is_Presence())
+                return Ok(bool(lookup.as_Presence().found));
+            if (lookup.is_Proxy())
+                return Err(HeapError::RequiresCall);
+            const auto &proto = lookup.as_Prototype().object;
             if (proto.is_none())
                 return Ok(false);
             id = *proto;
