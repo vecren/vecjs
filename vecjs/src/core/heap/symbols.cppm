@@ -28,6 +28,7 @@ class SymbolMarking {
     }
 
   public:
+    auto has_candidates() const -> bool { return !entries_.is_empty(); }
     void candidate(const JsSymbol::Weak &symbol) {
         if (index(symbol.identity_hash()).is_none())
             entries_.push(Entry{symbol, {}, false});

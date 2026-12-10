@@ -253,7 +253,6 @@ class Runtime {
     Vec<Root> kept_objects_;
     unsigned depth_{};
     rstd::uint64_t steps_{};
-    unsigned calls_since_collection_{};
     struct BytecodeEntry {
         Script script;
         Option<FunctionId> function;
@@ -1913,8 +1912,35 @@ class Runtime {
             return result;
         }
     };
+    auto call_bytecode(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
+        -> Result<bytecode::CallResult, Diagnostic> {
+        if (!arguments.is_empty() && arguments[usize()].is_Number() && !heap_.collection_due()) {
+            auto lookup = heap_.call_target(callee);
+            if (lookup.is_ok()) {
+                auto target = rstd::move(lookup).unwrap();
+                if (target.is_Native()) {
+                    const auto &native = target.as_Native();
+                    if (native.numeric.is_some() && native.numeric->accepts_numbers(arguments)) {
+                        rstd_try(tick(span));
+                        DepthGuard depth(depth_);
+                        if (native.realm.is_some() && !owns_realm(*native.realm))
+                            return Err(Diagnostic{
+                                DiagnosticKind::HostError, span,
+                                "function Realm does not belong to this Runtime"_str});
+                        return Ok(bytecode::CallResult::Number(
+                            native.numeric->invoke_numbers(arguments)));
+                    }
+                }
+                auto completion = rstd_try(invoke(callee, receiver, arguments, span, {}, &target));
+                return Ok(bytecode::CallResult::Completed(rstd::move(completion)));
+            }
+        }
+        auto completion = rstd_try(invoke(callee, receiver, arguments, span));
+        return Ok(bytecode::CallResult::Completed(rstd::move(completion)));
+    }
     auto invoke(Value callee, Value receiver, slice<Value> arguments, Span span,
-                Value new_target = {}) -> Result<Completion, Diagnostic> {
+                Value new_target = {}, CallTarget *prepared_target = nullptr)
+        -> Result<Completion, Diagnostic> {
         Vec<Value> constructor_arguments;
         if (!new_target.is_Undefined()) {
             constructor_arguments = copy_arguments(arguments);
@@ -1925,16 +1951,15 @@ class Runtime {
         // The argument range stays live until the call returns or ownership transfers.
         auto roots = heap_.retain_active(request);
         auto new_target_root = heap_.root_if_traced(new_target).unwrap();
-        bool collect = ++calls_since_collection_ == 128;
-        if (collect)
-            calls_since_collection_ = 0;
         Option<EnvironmentRoot> derived_environment;
-        unsigned transfers{};
         for (;;) {
-            Option<CallRequest> transfer;
-            if (collect)
+            if (heap_.collection_due()) {
                 heap_.collect();
-            auto result = rstd_try(invoke_once(request, new_target, transfer, derived_environment));
+                prepared_target = nullptr;
+            }
+            Option<CallRequest> transfer;
+            auto result = rstd_try(
+                invoke_once(request, new_target, transfer, derived_environment, prepared_target));
             if (transfer.is_none()) {
                 if (derived_environment.is_some() && !result.abrupt()) {
                     if (result.value()->is_Object())
@@ -1947,11 +1972,9 @@ class Runtime {
             }
             owned = rstd::move(transfer);
             request = owned->view(request.caller_realm);
+            prepared_target = nullptr;
             new_target = Value{};
             new_target_root = None();
-            collect = ++transfers == 128;
-            if (collect)
-                transfers = 0;
         }
     }
     auto invoke_native(NativeFunction native, Value callee, Value receiver, slice<Value> arguments,
@@ -1994,7 +2017,7 @@ class Runtime {
         return builtins::invoke(context, native, callee, receiver, arguments, new_target, span);
     }
     auto invoke_once(const CallView &request, Value new_target, Option<CallRequest> &transfer,
-                     Option<EnvironmentRoot> &derived_environment)
+                     Option<EnvironmentRoot> &derived_environment, CallTarget *prepared_target)
         -> Result<Completion, Diagnostic> {
         const auto &callee = request.callee;
         auto receiver = request.receiver;
@@ -2006,7 +2029,8 @@ class Runtime {
         if (!owns_realm(caller_realm))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "call Realm does not belong to this Runtime"_str});
-        auto call_target = heap_.call_target(callee).unwrap();
+        auto call_target = prepared_target ? rstd::move(*prepared_target)
+                                           : heap_.call_target(callee).unwrap();
         if (call_target.is_Native() && call_target.as_Native().numeric.is_some()) {
             const auto &native = call_target.as_Native();
             auto realm = native.realm.is_some() ? *native.realm : caller_realm;
@@ -2433,6 +2457,7 @@ class Runtime {
         const BytecodeBindings *bindings;
         Option<CallRequest> *transfer;
 
+        void collect_if_needed() { runtime.heap_.collect_if_needed(); }
         auto snapshot() const -> ExecutionContext { return runtime.context_.snapshot(); }
         void set_lexical(EnvironmentId environment) {
             runtime.context_.set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
@@ -2534,19 +2559,21 @@ class Runtime {
             -> Result<Completion, Diagnostic> {
             return read(property_reference(rstd::move(base), rstd::move(key)), span, receiver);
         }
-        auto call(Value callee, Value receiver, slice<Value> arguments, Span span)
-            -> Result<Completion, Diagnostic> {
-            return runtime.invoke(rstd::move(callee), rstd::move(receiver), arguments, span);
+        auto call(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
+            -> Result<bytecode::CallResult, Diagnostic> {
+            return runtime.call_bytecode(callee, receiver, arguments, span);
         }
         auto construct(Value callee, slice<Value> arguments, Span span)
             -> Result<Completion, Diagnostic> {
             return runtime.invoke_constructor(callee, callee, arguments, span);
         }
-        auto call_eval(Value callee, Value receiver, slice<Value> arguments, Span span)
-            -> Result<Completion, Diagnostic> {
-            if (runtime.is_realm_eval(callee))
-                return runtime.perform_eval(argument_at(arguments, {}), true, span);
-            return call(rstd::move(callee), rstd::move(receiver), arguments, span);
+        auto call_eval(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
+            -> Result<bytecode::CallResult, Diagnostic> {
+            auto completion = rstd_try(
+                runtime.is_realm_eval(callee)
+                    ? runtime.perform_eval(argument_at(arguments, {}), true, span)
+                    : runtime.invoke(callee, receiver, arguments, span));
+            return Ok(bytecode::CallResult::Completed(rstd::move(completion)));
         }
         auto make_array(slice<Value> elements, Span) -> Result<Completion, Diagnostic> {
             auto array = runtime.make_array_literal();
@@ -2692,6 +2719,7 @@ class Runtime {
         for (usize i; i < slots.len() && slots[i].kind == bytecode::SlotKind::Parameter; ++i)
             frame.set_parameter(i, argument_at(arguments, i));
         auto roots = heap_.retain_active(frame);
+        heap_.collect_if_needed();
         BytecodeContext context{*this, bindings, transfer};
         ++bytecode_stats_.calls;
         if (!code.has_binding_context())
@@ -3084,6 +3112,7 @@ class Runtime {
     }
     struct ExecutionAdapter {
         Runtime &runtime;
+        void collect_if_needed() { runtime.heap_.collect_if_needed(); }
         template <class State> auto retain(const State &state) -> ScopedRoots {
             return runtime.heap_.retain_scoped(state);
         }
@@ -3096,6 +3125,7 @@ class Runtime {
             }
             auto active = activation.unwrap();
             auto roots = runtime.heap_.retain_active(state);
+            collect_if_needed();
             if (!state.started()) {
                 ++runtime.bytecode_stats_.calls;
                 if (state.script_body())

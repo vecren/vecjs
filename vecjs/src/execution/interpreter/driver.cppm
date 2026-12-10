@@ -303,6 +303,8 @@ class InterpreterExecution {
             if (frames_[frames_.len() - usize(1)].state.is_Bytecode())
                 return advance(context);
             auto roots = context.retain(*this);
+            if constexpr (requires { context.collect_if_needed(); })
+                context.collect_if_needed();
             return advance(context);
         }();
         running_ = false;

@@ -530,9 +530,14 @@ struct ActiveRootSource {
 };
 
 struct HeapStorage {
+    static constexpr auto minimum_collection_budget = usize(512 * 1024);
+
     rstd::uint64_t id;
     Vec<ObjectSlot> objects;
     Vec<EnvironmentSlot> environments;
+    usize next_object{};
+    usize next_environment{};
+    usize bytes_until_collection{minimum_collection_budget};
     Vec<Option<RootData>> roots;
     Vec<usize> free_roots;
     Vec<RootData> scoped_roots;
@@ -544,6 +549,11 @@ struct HeapStorage {
         id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
         if (id == 0)
             rstd::panic("heap identity exhausted");
+    }
+
+    void account_allocation(usize bytes) {
+        bytes_until_collection =
+            bytes < bytes_until_collection ? bytes_until_collection - bytes : usize();
     }
 
     auto root(RootData value) -> usize {
@@ -870,18 +880,21 @@ class Heap {
     }
 
     auto make_object(Option<ObjectId> prototype = None()) -> Result<Root, HeapError> {
+        auto &storage = *storage_.get();
         if (prototype.is_some())
-            rstd_try(storage_.get()->resolve(*prototype));
-        usize index;
-        for (; index < storage_.get()->objects.len(); ++index)
-            if (storage_.get()->objects[index].object.is_none() &&
-                storage_.get()->objects[index].generation != ~rstd::uint64_t(0))
+            rstd_try(storage.resolve(*prototype));
+        auto index = storage.next_object;
+        for (; index < storage.objects.len(); ++index)
+            if (storage.objects[index].object.is_none() &&
+                storage.objects[index].generation != ~rstd::uint64_t(0))
                 break;
-        if (index == storage_.get()->objects.len())
-            storage_.get()->objects.push(ObjectSlot{});
-        auto &slot = storage_.get()->objects[index];
+        if (index == storage.objects.len())
+            storage.objects.push(ObjectSlot{});
+        auto &slot = storage.objects[index];
         slot.object = Some(Object{rstd::move(prototype), {}, true});
-        return root(Value::Object(ObjectId{storage_.get()->id, index, slot.generation}));
+        storage.next_object = index + usize(1);
+        storage.account_allocation(usize(sizeof(ObjectSlot)));
+        return root(Value::Object(ObjectId{storage.id, index, slot.generation}));
     }
 
     auto make_callable(Callable callable, Option<ObjectId> prototype = None())
@@ -1265,16 +1278,19 @@ class Heap {
                     rstd_try(storage_.get()->resolve(*function->home_object));
             }
         }
-        usize index;
-        for (; index < storage_.get()->environments.len(); ++index)
-            if (storage_.get()->environments[index].environment.is_none() &&
-                storage_.get()->environments[index].generation != ~rstd::uint64_t(0))
+        auto &storage = *storage_.get();
+        auto index = storage.next_environment;
+        for (; index < storage.environments.len(); ++index)
+            if (storage.environments[index].environment.is_none() &&
+                storage.environments[index].generation != ~rstd::uint64_t(0))
                 break;
-        if (index == storage_.get()->environments.len())
-            storage_.get()->environments.push(EnvironmentSlot{});
-        auto &slot = storage_.get()->environments[index];
+        if (index == storage.environments.len())
+            storage.environments.push(EnvironmentSlot{});
+        auto &slot = storage.environments[index];
         slot.environment = Some(rstd::move(record));
-        return root(EnvironmentId{storage_.get()->id, index, slot.generation});
+        storage.next_environment = index + usize(1);
+        storage.account_allocation(usize(sizeof(EnvironmentSlot)));
+        return root(EnvironmentId{storage.id, index, slot.generation});
     }
 
     auto declarative_environment(EnvironmentId id) -> Result<DeclarativeRecord *, HeapError> {
@@ -2640,6 +2656,7 @@ class Heap {
         auto root = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
             ObjectData::ArrayBuffer(ArrayBufferData(length, maximum));
+        storage_.get()->account_allocation(length);
         return Ok(rstd::move(root));
     }
     auto make_shared_array_buffer(SharedArrayBufferData buffer, Option<ObjectId> prototype)
@@ -2653,7 +2670,10 @@ class Heap {
         -> Result<Root, HeapError> {
         if (maximum.is_some() && length > *maximum)
             return Err(HeapError::InvalidArrayBufferLength);
-        return make_shared_array_buffer(SharedArrayBufferData(length, maximum), prototype);
+        auto buffer =
+            rstd_try(make_shared_array_buffer(SharedArrayBufferData(length, maximum), prototype));
+        storage_.get()->account_allocation(maximum.is_some() ? *maximum : length);
+        return Ok(rstd::move(buffer));
     }
     auto shared_array_buffer_data(ObjectId id) const
         -> Result<Option<SharedArrayBufferData>, HeapError> {
@@ -2697,7 +2717,13 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_ArrayBuffer())
             return Ok(false);
-        return Ok(data.as_ArrayBuffer().value.resize(length));
+        auto &buffer = data.as_ArrayBuffer().value;
+        auto previous = buffer.byte_length();
+        if (!buffer.resize(length))
+            return Ok(false);
+        if (length > previous)
+            storage_.get()->account_allocation(length - previous);
+        return Ok(true);
     }
     auto detach_array_buffer(ObjectId id) -> Result<bool, HeapError> {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
@@ -3342,7 +3368,15 @@ class Heap {
         return Ok(rstd::empty{});
     }
 
+    auto collection_due() const -> bool { return storage_->bytes_until_collection == usize(); }
+
+    void collect_if_needed() {
+        if (collection_due())
+            collect();
+    }
+
     void collect() {
+        auto &storage = *storage_.get();
         SymbolMarking symbols;
         auto candidate = [&](const JsSymbol::Weak &symbol) { symbols.candidate(symbol); };
         for (const auto &slot : storage_.get()->objects) {
@@ -3358,20 +3392,23 @@ class Heap {
             if (data.is_WeakSet())
                 data.as_WeakSet().value.visit_symbol_keys(candidate);
         }
-        auto owned = [&](const JsSymbol &symbol) { symbols.owned(symbol); };
-        auto shared = [&](const void *identity, usize references, const auto &trace) {
-            symbols.shared(identity, references, trace);
-        };
-        for (const auto &slot : storage_.get()->objects)
-            if (slot.object.is_some())
-                slot.object->visit_symbol_ownership(owned, shared);
-        for (const auto &slot : storage_.get()->environments)
-            if (slot.environment.is_some())
-                slot.environment->visit_owned_symbols(owned);
-        symbols.mark_external();
+        const bool has_weak_symbols = symbols.has_candidates();
+        if (has_weak_symbols) {
+            auto owned = [&](const JsSymbol &symbol) { symbols.owned(symbol); };
+            auto shared = [&](const void *identity, usize references, const auto &trace) {
+                symbols.shared(identity, references, trace);
+            };
+            for (const auto &slot : storage.objects)
+                if (slot.object.is_some())
+                    slot.object->visit_symbol_ownership(owned, shared);
+            for (const auto &slot : storage.environments)
+                if (slot.environment.is_some())
+                    slot.environment->visit_owned_symbols(owned);
+            symbols.mark_external();
+        }
         Vec<RootData> work;
         auto mark_value = [&](const Value &value) {
-            if (value.is_Symbol())
+            if (has_weak_symbols && value.is_Symbol())
                 symbols.mark(value.as_Symbol().value.identity_hash());
             if (value.is_Object() &&
                 !storage_.get()
@@ -3447,22 +3484,40 @@ class Heap {
             if (slot.object->data.is_WeakSet())
                 slot.object->data.as_WeakSet().value.sweep(alive);
         }
-        for (auto &slot : storage_.get()->objects) {
+        usize live_object_bytes{};
+        storage.next_object = storage.objects.len();
+        for (usize i{}; i < storage.objects.len(); ++i) {
+            auto &slot = storage.objects[i];
             if (slot.object.is_some() && !slot.marked) {
                 slot.object = None();
                 if (slot.generation != ~rstd::uint64_t(0))
                     ++slot.generation;
             }
+            if (slot.object.is_some())
+                live_object_bytes += usize(sizeof(ObjectSlot));
+            else if (i < storage.next_object && slot.generation != ~rstd::uint64_t(0))
+                storage.next_object = i;
             slot.marked = false;
         }
-        for (auto &slot : storage_.get()->environments) {
+        usize live_environment_bytes{};
+        storage.next_environment = storage.environments.len();
+        for (usize i{}; i < storage.environments.len(); ++i) {
+            auto &slot = storage.environments[i];
             if (slot.environment.is_some() && !slot.marked) {
                 slot.environment = None();
                 if (slot.generation != ~rstd::uint64_t(0))
                     ++slot.generation;
             }
+            if (slot.environment.is_some())
+                live_environment_bytes += usize(sizeof(EnvironmentSlot));
+            else if (i < storage.next_environment && slot.generation != ~rstd::uint64_t(0))
+                storage.next_environment = i;
             slot.marked = false;
         }
+        const auto growth_budget = (live_object_bytes + live_environment_bytes) / usize(2);
+        storage.bytes_until_collection = growth_budget > HeapStorage::minimum_collection_budget
+                                             ? growth_budget
+                                             : HeapStorage::minimum_collection_budget;
     }
 };
 

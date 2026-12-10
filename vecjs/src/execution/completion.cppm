@@ -40,6 +40,7 @@ class Completion {
     auto kind() const -> CompletionKind { return kind_; }
     auto abrupt() const -> bool { return kind_ != CompletionKind::Normal; }
     auto value() const -> const Option<Value> & { return value_; }
+    auto take_value() && -> Value { return rstd::move(*value_); }
     auto target() const -> const Option<JsString> & { return target_; }
     auto update_empty(Value value) && -> Completion {
         if (value_.is_none())
