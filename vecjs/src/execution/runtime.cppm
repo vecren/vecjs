@@ -565,21 +565,6 @@ class Runtime {
             return Ok(ReferenceResult::Abrupt(rstd::move(result.as_Abrupt().completion)));
         return Ok(ReferenceResult::Reference(rstd::move(result.as_Reference().value)));
     }
-    struct ReferenceRoots {
-        Vec<Root> values;
-        Option<EnvironmentRoot> environment;
-    };
-    auto root_reference(const Reference &reference) -> ReferenceRoots {
-        ReferenceRoots roots;
-        auto value = [&](Value value) {
-            roots.values.push(heap_.root(rstd::move(value)).unwrap());
-        };
-        auto environment = [&](EnvironmentId environment) {
-            roots.environment = Some(heap_.root(environment).unwrap());
-        };
-        reference.trace(value, environment);
-        return roots;
-    }
     auto evaluate_operand(const Script &script, ExpressionId expression)
         -> Result<OperandResult, Diagnostic> {
         return drive_expressions(
@@ -598,7 +583,7 @@ class Runtime {
         return reference.with_base();
     }
     auto delete_reference(Reference &reference, Span span) -> Result<Completion, Diagnostic> {
-        auto roots = root_reference(reference);
+        auto roots = heap_.retain_scoped(reference);
         rstd_assert(!reference.base.is_Private());
         Value lookup;
         if (reference.base.is_Property()) {
@@ -790,12 +775,15 @@ class Runtime {
     }
     auto set_property(ObjectId object, const PropertyKey &key, Value value, Value receiver,
                       Span span) -> Result<Completion, Diagnostic> {
+        rstd_try(tick(span));
+        if (receiver.is_Object() && receiver.as_Object().id == object &&
+            heap_.write_own_ordinary_data_value(object, key, value).unwrap())
+            return Ok(Completion::normal(Value::Boolean(true)));
         auto current = heap_.root(Value::Object(object)).unwrap();
         auto receiver_root = heap_.root(receiver).unwrap();
         auto value_root = heap_.root(value).unwrap();
         OperationContext context{*this};
         for (;;) {
-            rstd_try(tick(span));
             auto id = current.value().as_Object().id;
             auto snapshot = heap_.proxy(id).unwrap();
             if (snapshot.is_some()) {
@@ -824,6 +812,7 @@ class Runtime {
             if (prototype.is_none())
                 break;
             current = heap_.root(Value::Object(*prototype)).unwrap();
+            rstd_try(tick(span));
         }
         if (!receiver.is_Object())
             return Ok(Completion::normal(Value::Boolean(false)));
@@ -845,7 +834,7 @@ class Runtime {
     }
 
     auto get_reference(Reference &reference, Span span = {}) -> Result<Completion, Diagnostic> {
-        auto roots = root_reference(reference);
+        auto roots = heap_.retain_scoped(reference);
         if (reference.base.is_Private()) {
             const auto &member = reference.base.as_Private();
             if (!member.base.is_Object())
@@ -875,8 +864,8 @@ class Runtime {
     }
     auto put_reference(Reference &reference, Value value, Span span = {})
         -> Result<Completion, Diagnostic> {
-        auto roots = root_reference(reference);
-        auto value_root = heap_.root(value).unwrap();
+        auto roots = heap_.retain_scoped(reference);
+        auto value_root = heap_.root_if_traced(value).unwrap();
         auto write = [&]() -> Result<Completion, Diagnostic> {
             if (reference.base.is_Private()) {
                 const auto &member = reference.base.as_Private();

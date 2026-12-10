@@ -296,6 +296,13 @@ class ObjectProperties {
         rstd_assert(entries_[position]->key == property.key);
         *entries_[position] = rstd::move(property);
     }
+    auto write_data_value(usize position, const Value &value) -> bool {
+        auto &property = *entries_[position];
+        if (property.accessor || !property.writable)
+            return false;
+        property.value = value;
+        return true;
+    }
     void remove(usize position) {
         if (index_.is_none()) {
             (void)entries_.remove(position);
@@ -1418,6 +1425,17 @@ class Heap {
         if (index.is_none() || object->properties[*index].accessor)
             return Ok(None<Value>());
         return Ok(Some(Value(object->properties[*index].value)));
+    }
+    auto write_own_ordinary_data_value(ObjectId id, const PropertyKey &key, const Value &value)
+        -> Result<bool, HeapError> {
+        auto *object = rstd_try(storage_.get()->resolve(id));
+        if (!object->data.is_Ordinary())
+            return Ok(false);
+        auto index = object->properties.find(key);
+        if (index.is_none())
+            return Ok(false);
+        rstd_try(storage_->validate(value));
+        return Ok(object->properties.write_data_value(*index, value));
     }
 
   private:
