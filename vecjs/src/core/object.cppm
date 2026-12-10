@@ -9,6 +9,16 @@ import rstd;
 using namespace rstd::prelude;
 
 export namespace vecjs {
+class OrdinaryDataSlot {
+    ObjectId object_;
+    usize position_;
+    rstd::uint64_t layout_version_;
+
+    OrdinaryDataSlot(ObjectId object, usize position, rstd::uint64_t layout_version)
+        : object_(object), position_(position), layout_version_(layout_version) {}
+    friend class Heap;
+};
+
 class PropertyKeyData {
     RSTD_ENUM_DEFAULT(PropertyKeyData, (String), (String, (JsString value;)),
                       (Symbol, (JsSymbol value;)))

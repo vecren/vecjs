@@ -97,6 +97,9 @@ enum class Op {
     YieldStar,
     Return,
     Throw,
+    LoadBinding,
+    LoadBindingForCall,
+    ResolveBinding,
 };
 
 struct Instruction {
@@ -140,6 +143,7 @@ enum class Operand {
     None,
     Constant,
     NameConstant,
+    Binding,
     NamedProperty,
     ArgumentCount,
     ArrayLength,
@@ -266,9 +270,13 @@ constexpr InstructionInfo instruction_info[] = {
     {"YieldStar"_str, Operand::None, usize(1), usize(1)},
     {"Return"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Exit},
     {"Throw"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Exit},
+    {"LoadBinding"_str, Operand::Binding, usize(0), usize(1)},
+    {"LoadBindingForCall"_str, Operand::Binding, usize(0), usize(2)},
+    {"ResolveBinding"_str, Operand::Binding, usize(0), usize(0), InstructionInfo::Flow::Next,
+     usize(0), usize(1)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::Throw) + 1);
+              static_cast<unsigned>(Op::ResolveBinding) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -392,7 +400,8 @@ auto operator_name(Operand kind, usize operand) -> Option<ref<str>> {
 }
 
 auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> constants,
-                      usize named_properties, usize instructions, usize iterator_slots,
+                      usize named_properties, usize binding_names, usize instructions,
+                      usize iterator_slots,
                       const Script *script) -> bool {
     auto info = instruction_info[static_cast<unsigned>(instruction.op)];
     auto operand = instruction.operand;
@@ -401,7 +410,8 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
         info.operand != Operand::ArgumentCount && instruction.op != Op::CreateClosure &&
         instruction.op != Op::CreateClass && instruction.op != Op::IteratorOpen &&
         instruction.op != Op::BindPattern && instruction.op != Op::EnterScope &&
-        instruction.op != Op::LoadName && instruction.flags != 0)
+        instruction.op != Op::LoadName && instruction.op != Op::LoadBinding &&
+        instruction.flags != 0)
         return false;
     switch (info.operand) {
     case Operand::None:
@@ -411,6 +421,8 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     case Operand::NameConstant:
         return operand < constants.len() && constants[operand].is_String() &&
                instruction.flags <= 1;
+    case Operand::Binding:
+        return operand < binding_names && instruction.flags <= 1;
     case Operand::NamedProperty:
         return operand < named_properties;
     case Operand::ArgumentCount:
@@ -621,8 +633,8 @@ auto build_handlers(const Source &source, slice<Instruction> instructions,
 
 auto verify(const Source &source, slice<Instruction> instructions, slice<Value> constants,
             slice<Slot> slots, const HandlerTable &table, SuspensionMode suspension,
-            usize iterator_slots, const Script *script,
-            slice<NamedProperty> named_properties) -> Result<StackDepth, Diagnostic> {
+            usize iterator_slots, const Script *script, slice<NamedProperty> named_properties,
+            usize binding_names) -> Result<StackDepth, Diagnostic> {
     if (instructions.is_empty())
         return Err(invalid(source, {}, "empty bytecode body"_str));
     if (iterator_slots > instructions.len())
@@ -673,9 +685,9 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         if (instruction.span.begin > instruction.span.end ||
             instruction.span.end > source.text().length())
             return Err(invalid(source, {}, "invalid bytecode source span"_str));
-        if (static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::Throw) ||
+        if (static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::ResolveBinding) ||
             !is_valid_operand(instruction, slots, constants, named_properties.len(),
-                              instructions.len(), iterator_slots, script))
+                              binding_names, instructions.len(), iterator_slots, script))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
         if ((!script && instruction.op == Op::EnterWith) ||
             instruction.scope_depth != scope_depth ||
@@ -952,6 +964,7 @@ class Code {
     Vec<Instruction> instructions_;
     Vec<Value> constants_;
     Vec<NamedProperty> named_properties_;
+    Vec<JsString> binding_names_;
     Vec<Slot> slots_;
     StackDepth maximum_;
     bool needs_function_environment_;
@@ -964,10 +977,10 @@ class Code {
     Code(Verified, Source source, Vec<Instruction> instructions, Vec<Value> constants,
          Vec<Slot> slots, StackDepth maximum, bool needs_function_environment,
          HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots,
-         Option<Script> script, Vec<NamedProperty> named_properties)
+         Option<Script> script, Vec<NamedProperty> named_properties, Vec<JsString> binding_names)
         : source_(rstd::move(source)), instructions_(rstd::move(instructions)),
           constants_(rstd::move(constants)), named_properties_(rstd::move(named_properties)),
-          slots_(rstd::move(slots)), maximum_(maximum),
+          binding_names_(rstd::move(binding_names)), slots_(rstd::move(slots)), maximum_(maximum),
           needs_function_environment_(needs_function_environment),
           handler_table_(rstd::move(handler_table)), suspension_(suspension),
           iterator_slots_(iterator_slots), script_(rstd::move(script)) {}
@@ -978,7 +991,8 @@ class Code {
                        Vec<Slot> slots, bool optimize = false,
                        bool needs_function_environment = false, Vec<ExceptionHandler> handlers = {},
                        SuspensionMode suspension = SuspensionMode::None, usize iterator_slots = {},
-                       Option<Script> script = None(), Vec<NamedProperty> named_properties = {})
+                       Option<Script> script = None(), Vec<NamedProperty> named_properties = {},
+                       Vec<JsString> binding_names = {})
         -> Result<Rc<Code>, Diagnostic> {
         auto handler_table =
             rstd_try(build_handlers(source, instructions.as_slice(), rstd::move(handlers)));
@@ -986,18 +1000,19 @@ class Code {
         auto maximum =
             rstd_try(verify(source, instructions.as_slice(), constants.as_slice(), slots.as_slice(),
                             handler_table, suspension, iterator_slots, parsed,
-                            named_properties.as_slice()));
+                            named_properties.as_slice(), binding_names.len()));
         // Compaction does not yet remap protection or scope boundaries.
         if (optimize && handler_table.entries.is_empty() && !parsed) {
             instructions = optimize_instructions(rstd::move(instructions), constants.as_slice());
             maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
                                       slots.as_slice(), handler_table, suspension, iterator_slots,
-                                      parsed, named_properties.as_slice()));
+                                      parsed, named_properties.as_slice(), binding_names.len()));
         }
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                 rstd::move(constants), rstd::move(slots), maximum,
                                 needs_function_environment, rstd::move(handler_table), suspension,
-                                iterator_slots, rstd::move(script), rstd::move(named_properties)));
+                                iterator_slots, rstd::move(script), rstd::move(named_properties),
+                                rstd::move(binding_names)));
     }
 
     auto source() const -> const Source & { return source_; }
@@ -1006,6 +1021,7 @@ class Code {
     auto named_property(usize index) const -> const NamedProperty & {
         return named_properties_[index];
     }
+    auto binding_names() const -> slice<JsString> { return binding_names_.as_slice(); }
     auto slots() const -> slice<Slot> { return slots_.as_slice(); }
     auto max_stack() const -> usize { return maximum_.values; }
     auto max_references() const -> usize { return maximum_.references; }
@@ -1116,6 +1132,13 @@ auto disassemble(const Code &code) -> String {
             break;
         case Operand::NameConstant: {
             const auto &name = code.constants()[instruction.operand].as_String().value;
+            output.push_str(
+                rstd::format(" {} ({})", instruction.operand, name.to_utf8_lossy().as_str())
+                    .as_str());
+            break;
+        }
+        case Operand::Binding: {
+            const auto &name = code.binding_names()[instruction.operand];
             output.push_str(
                 rstd::format(" {} ({})", instruction.operand, name.to_utf8_lossy().as_str())
                     .as_str());

@@ -766,18 +766,6 @@ class ActiveRoots {
     }
 };
 
-class OrdinaryDataSlot {
-    ObjectId object_;
-    usize position_;
-    rstd::uint64_t layout_version_;
-    JsString name_;
-
-    OrdinaryDataSlot(ObjectId object, usize position, rstd::uint64_t layout_version,
-                     const JsString &name)
-        : object_(object), position_(position), layout_version_(layout_version), name_(name) {}
-    friend class Heap;
-};
-
 struct EnvironmentBindingLookup {
     Option<EnvironmentId> outer;
     Option<ObjectId> object;
@@ -1078,9 +1066,9 @@ class Heap {
             return Ok(None<Callable>());
         return Ok(Some(Callable(*object->callable)));
     }
-    template <class Native, class Other, class Invalid>
-    auto select_call_target(const Value &callee, Native &&on_native, Other &&on_other,
-                            Invalid &&on_invalid) const {
+    template <class Native, class Function, class Other, class Invalid>
+    auto select_call_target(const Value &callee, Native &&on_native, Function &&on_function,
+                            Other &&on_other, Invalid &&on_invalid) const {
         if (!callee.is_Object())
             return on_other(CallTarget::NotCallable());
         auto resolved = storage_->resolve(callee.as_Object().id);
@@ -1094,6 +1082,8 @@ class Heap {
         if (object->callable.is_none())
             return on_other(CallTarget::NotCallable());
         const auto &callable = *object->callable;
+        if (callable.is_ECMAScript())
+            return on_function(callable.as_ECMAScript().code);
         if (callable.is_Native() && callable.as_Native().function != NativeFunction::Closure) {
             const auto &native = callable.as_Native();
             return on_native(native.function, native.realm, native.numeric);
@@ -1106,6 +1096,9 @@ class Heap {
             [](NativeFunction function, Option<RealmId> realm,
                Option<NumericBuiltin> numeric) -> Result<CallTarget, HeapError> {
                 return Ok(CallTarget::Native(function, realm, numeric));
+            },
+            [](const FunctionCode &function) -> Result<CallTarget, HeapError> {
+                return Ok(CallTarget::Other(Callable::ECMAScript(FunctionCode(function))));
             },
             [](CallTarget target) -> Result<CallTarget, HeapError> {
                 return Ok(rstd::move(target));
@@ -1657,20 +1650,21 @@ class Heap {
         }
         const auto &properties = object.properties;
         auto layout_version = properties.layout_version();
-        if (slot.is_some() && slot->object_ == id && slot->layout_version_ == layout_version &&
-            slot->name_.storage_identity() == name.storage_identity()) {
+        if (slot.is_some() && slot->object_ == id && slot->layout_version_ == layout_version) {
             const auto &property = properties[slot->position_];
-            if (!property.accessor)
-                return &property;
-            slot = None();
-            return nullptr;
+            if (property.key.is_string() && property.key.string() == name) {
+                if (!property.accessor)
+                    return &property;
+                slot = None();
+                return nullptr;
+            }
         }
         auto index = properties.find(PropertyKey(name));
         if (index.is_none() || properties[*index].accessor) {
             slot = None();
             return nullptr;
         }
-        slot = Some(OrdinaryDataSlot(id, *index, layout_version, name));
+        slot = Some(OrdinaryDataSlot(id, *index, layout_version));
         return &properties[*index];
     }
 
@@ -1683,9 +1677,25 @@ class Heap {
     auto own_ordinary_data_value(ObjectId id, const JsString &name,
                                  Option<OrdinaryDataSlot> &slot) const
         -> Result<Option<Value>, HeapError> {
+        const auto *value = rstd_try(borrow_own_ordinary_data_value(id, name, slot));
+        return Ok(value ? Some(Value(*value)) : None<Value>());
+    }
+    auto borrow_own_ordinary_data_value(ObjectId id, const JsString &name,
+                                        Option<OrdinaryDataSlot> &slot) const
+        -> Result<const Value *, HeapError> {
         const auto *object = rstd_try(storage_->resolve(id));
-        auto *property = find_own_ordinary_data(id, *object, name, slot);
-        return Ok(property ? Some(Value(property->value)) : None<Value>());
+        const auto *property = find_own_ordinary_data(id, *object, name, slot);
+        return Ok(property ? &property->value : nullptr);
+    }
+    auto borrow_own_ordinary_data_value(const OrdinaryDataSlot &slot) const -> const Value * {
+        auto found = storage_->resolve(slot.object_);
+        if (found.is_err())
+            return nullptr;
+        const auto &object = *found.unwrap();
+        if (!object.data.is_Ordinary() || object.properties.layout_version() != slot.layout_version_)
+            return nullptr;
+        const auto &property = object.properties[slot.position_];
+        return property.accessor ? nullptr : &property.value;
     }
     auto write_own_ordinary_data_value(const OrdinaryDataSlot &slot, const Value &value)
         -> Result<Option<bool>, HeapError> {
@@ -3226,49 +3236,76 @@ class Heap {
                                     Some(rstd::move(property.setter)), Some(property.enumerable),
                                     Some(property.configurable)});
     }
-    auto lookup_property(ObjectId id, const PropertyKey &key, PropertyQuery query) const
-        -> Result<PropertyLookup, HeapError> {
+  private:
+    template <class Read, class Other>
+    auto inspect_property(ObjectId id, const PropertyKey &key, PropertyQuery query, Read read,
+                          Other other) const -> Result<decltype(read(Value{})), HeapError> {
         const auto &object = *rstd_try(storage_.get()->resolve(id));
         const auto &data = object.data;
         const bool named = query == PropertyQuery::ReadNamed && key.is_string();
         const bool ordinary_named = named && data.is_Ordinary();
         if (!ordinary_named) {
             if (data.is_Proxy())
-                return Ok(PropertyLookup::Proxy(data.as_Proxy().value));
+                return Ok(other(PropertyLookup::Proxy(data.as_Proxy().value)));
             if (data.is_ModuleNamespace() && key.is_string()) {
                 if (query == PropertyQuery::Has)
-                    return Ok(PropertyLookup::Presence(
-                        find_namespace_export(data, key.string()) != nullptr));
-                return Ok(PropertyLookup::ModuleNamespace());
+                    return Ok(other(PropertyLookup::Presence(
+                        find_namespace_export(data, key.string()) != nullptr)));
+                return Ok(other(PropertyLookup::ModuleNamespace()));
             }
             if (auto numeric = typed_array_numeric_key(data, key); numeric.is_some()) {
                 if (query == PropertyQuery::Has)
-                    return Ok(PropertyLookup::Presence(
-                        rstd_try(typed_array_integer_index(id, *numeric)).is_some()));
+                    return Ok(other(PropertyLookup::Presence(
+                        rstd_try(typed_array_integer_index(id, *numeric)).is_some())));
                 auto value = rstd_try(read_typed_array_index(id, *numeric));
-                return Ok(PropertyLookup::Value(value.is_some() ? rstd::move(*value) : Value{}));
+                return Ok(read(value.is_some() ? rstd::move(*value) : Value{}));
             }
         }
         auto index = named ? find_named_property(id, object.properties, key)
                            : object.properties.find(key);
         if (index.is_some()) {
             if (query == PropertyQuery::Has)
-                return Ok(PropertyLookup::Presence(true));
+                return Ok(other(PropertyLookup::Presence(true)));
             const auto &property = object.properties[*index];
             if (property.accessor)
-                return Ok(PropertyLookup::Getter(property.getter));
-            return Ok(PropertyLookup::Value(object.arguments.is_empty()
-                                                ? property.value
-                                                : property_value(object, property)));
+                return Ok(other(PropertyLookup::Getter(property.getter)));
+            if (object.arguments.is_empty())
+                return Ok(read(property.value));
+            return Ok(read(property_value(object, property)));
         }
         if (!ordinary_named) {
             if (auto property = string_property(object, key); property.is_some()) {
                 if (query == PropertyQuery::Has)
-                    return Ok(PropertyLookup::Presence(true));
-                return Ok(PropertyLookup::Value(rstd::move(property->value)));
+                    return Ok(other(PropertyLookup::Presence(true)));
+                return Ok(read(rstd::move(property->value)));
             }
         }
-        return Ok(PropertyLookup::Prototype(object.prototype));
+        return Ok(other(PropertyLookup::Prototype(object.prototype)));
+    }
+
+  public:
+    auto lookup_property(ObjectId id, const PropertyKey &key, PropertyQuery query) const
+        -> Result<PropertyLookup, HeapError> {
+        return inspect_property(id, key, query,
+                                [](auto &&value) {
+                                    return PropertyLookup::Value(
+                                        rstd::forward<decltype(value)>(value));
+                                },
+                                [](PropertyLookup lookup) { return lookup; });
+    }
+
+    // The write callback consumes a borrowed value without re-entering the heap.
+    template <class Write>
+    auto load_named_property(ObjectId id, const PropertyKey &key, Write write) const
+        -> Result<Option<PropertyLookup>, HeapError> {
+        return inspect_property(id, key, PropertyQuery::ReadNamed,
+                                [&](auto &&value) -> Option<PropertyLookup> {
+                                    write(rstd::forward<decltype(value)>(value));
+                                    return None();
+                                },
+                                [](PropertyLookup lookup) {
+                                    return Some(rstd::move(lookup));
+                                });
     }
     auto get_access(ObjectId id, const PropertyKey &key) const -> Result<PropertyRead, HeapError> {
         for (;;) {

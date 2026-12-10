@@ -37,6 +37,7 @@ class BodyCompiler {
     Vec<Instruction> instructions_;
     Vec<Value> constants_;
     Vec<NamedProperty> named_properties_;
+    Vec<JsString> binding_names_;
     Vec<Slot> slots_;
     Vec<usize> visible_;
     Vec<Control> controls_;
@@ -70,6 +71,14 @@ class BodyCompiler {
     auto add_constant(Value value) -> usize {
         const auto index = constants_.len();
         constants_.push(rstd::move(value));
+        return index;
+    }
+    auto binding_operand(const JsString &name) -> usize {
+        for (usize index{}; index < binding_names_.len(); ++index)
+            if (binding_names_[index] == name)
+                return index;
+        auto index = binding_names_.len();
+        binding_names_.push(JsString(name));
         return index;
     }
     void constant(Value value, Span span) {
@@ -305,7 +314,7 @@ class BodyCompiler {
     auto resolve_name(const JsString &name, Span span) -> bool {
         if (is_implicit_arguments(name))
             return require_binding_context();
-        emit(Op::ResolveName, span, add_constant(Value::String(name)));
+        emit(Op::ResolveBinding, span, binding_operand(name));
         return true;
     }
     auto load_name(const JsString &name, Span span, bool for_call, bool allow_unresolvable = false)
@@ -318,7 +327,7 @@ class BodyCompiler {
         }
         if (is_implicit_arguments(name))
             return require_binding_context();
-        emit(for_call ? Op::LoadNameForCall : Op::LoadName, span, add_constant(Value::String(name)),
+        emit(for_call ? Op::LoadBindingForCall : Op::LoadBinding, span, binding_operand(name),
              allow_unresolvable ? 1 : 0);
         return true;
     }
@@ -1310,7 +1319,7 @@ class BodyCompiler {
             rstd::move(slots_), optimize, function_environment_, rstd::move(handlers_),
             suspension_mode_, usize(iterator_slots_),
             managed_scopes_ || retains_script_ ? Some(Script(script_)) : None<Script>(),
-            rstd::move(named_properties_));
+            rstd::move(named_properties_), rstd::move(binding_names_));
         if (code.is_err())
             return Err(code.unwrap_err());
         return Ok(Some(code.unwrap()));

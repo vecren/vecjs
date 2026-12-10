@@ -48,6 +48,14 @@ class ScriptBytecode {
         return optimize ? modes->optimized : modes->plain;
     }
 
+    auto retained_function(FunctionId function, bool optimize) const -> Rc<bytecode::Code> {
+        if (function.index >= functions_.len())
+            return {};
+        const auto &modes = functions_[function.index];
+        const auto &code = (optimize ? modes.optimized : modes.plain).code;
+        return code.is_some() ? Rc<bytecode::Code>(*code) : Rc<bytecode::Code>{};
+    }
+
   public:
     explicit ScriptBytecode(Script script) : script_(rstd::move(script)) {}
     auto script() const -> const Script & { return script_; }
