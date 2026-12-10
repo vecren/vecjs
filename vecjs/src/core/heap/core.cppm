@@ -40,6 +40,11 @@ struct ProxySnapshot {
     bool constructible{};
     auto revoked() const -> bool { return target.is_Null(); }
 };
+class CallTarget {
+    RSTD_ENUM(CallTarget, (NotCallable), (Proxy, (ProxySnapshot snapshot;)),
+              (Native, (NativeFunction function; Option<RealmId> realm; Option<NumericBuiltin> numeric;)),
+              (Other, (Callable callable;)))
+};
 class RegExpSearchError {
     RSTD_ENUM(RegExpSearchError, (Storage, (HeapError value;)),
               (Match, (regexp::MatchError value;)))
@@ -947,6 +952,23 @@ class Heap {
             return Ok(None<Callable>());
         return Ok(Some(Callable(*object->callable)));
     }
+    auto call_target(const Value &callee) const -> Result<CallTarget, HeapError> {
+        if (!callee.is_Object())
+            return Ok(CallTarget::NotCallable());
+        const auto *object = rstd_try(storage_->resolve(callee.as_Object().id));
+        if (object->data.is_Proxy()) {
+            const auto &proxy = object->data.as_Proxy().value;
+            return Ok(proxy.callable ? CallTarget::Proxy(proxy) : CallTarget::NotCallable());
+        }
+        if (object->callable.is_none())
+            return Ok(CallTarget::NotCallable());
+        const auto &callable = *object->callable;
+        if (callable.is_Native() && callable.as_Native().function != NativeFunction::Closure) {
+            const auto &native = callable.as_Native();
+            return Ok(CallTarget::Native(native.function, native.realm, native.numeric));
+        }
+        return Ok(CallTarget::Other(callable));
+    }
     auto function_realm(ObjectId id, RealmId current) const -> Result<RealmId, HeapError> {
         if (current.heap != storage_->id)
             return Err(HeapError::ForeignRealm);
@@ -1074,10 +1096,10 @@ class Heap {
     auto is_callable(const Value &value) const -> Result<bool, HeapError> {
         if (!value.is_Object())
             return Ok(false);
-        auto snapshot = rstd_try(proxy(value.as_Object().id));
-        if (snapshot.is_some())
-            return Ok(bool(snapshot->callable));
-        return Ok(rstd_try(callable(value.as_Object().id)).is_some());
+        const auto *object = rstd_try(storage_->resolve(value.as_Object().id));
+        if (object->data.is_Proxy())
+            return Ok(bool(object->data.as_Proxy().value.callable));
+        return Ok(object->callable.is_some());
     }
     auto is_constructor(const Value &value) const -> Result<bool, HeapError> {
         if (!value.is_Object())

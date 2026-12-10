@@ -1,0 +1,116 @@
+export module vecjs:execution.operators.number;
+import :core.value.core;
+import :core.value.number;
+import :parse.token;
+import rstd;
+
+export namespace vecjs::operators {
+inline auto update_number(double value, bool increment) -> double {
+    return value + (increment ? 1 : -1);
+}
+
+inline auto assignment_operation(Punctuator op) -> Punctuator {
+    switch (op) {
+    case Punctuator::PlusAssign:
+        return Punctuator::Plus;
+    case Punctuator::MinusAssign:
+        return Punctuator::Minus;
+    case Punctuator::StarAssign:
+        return Punctuator::Star;
+    case Punctuator::SlashAssign:
+        return Punctuator::Slash;
+    case Punctuator::PercentAssign:
+        return Punctuator::Percent;
+    case Punctuator::PowerAssign:
+        return Punctuator::Power;
+    case Punctuator::LeftShiftAssign:
+        return Punctuator::LeftShift;
+    case Punctuator::RightShiftAssign:
+        return Punctuator::RightShift;
+    case Punctuator::UnsignedRightShiftAssign:
+        return Punctuator::UnsignedRightShift;
+    case Punctuator::BitAndAssign:
+        return Punctuator::BitAnd;
+    case Punctuator::BitOrAssign:
+        return Punctuator::BitOr;
+    case Punctuator::BitXorAssign:
+        return Punctuator::BitXor;
+    default:
+        rstd::panic("invalid compound assignment");
+    }
+}
+
+inline void apply_number_binary(Punctuator op, Value &left, double right) {
+    auto &value = left.as_Number().value;
+    switch (op) {
+    case Punctuator::Plus:
+        value += right;
+        return;
+    case Punctuator::Minus:
+        value -= right;
+        return;
+    case Punctuator::Star:
+        value *= right;
+        return;
+    case Punctuator::Slash:
+        value /= right;
+        return;
+    case Punctuator::Percent:
+        value = number::remainder(value, right);
+        return;
+    case Punctuator::Power:
+        value = number::exponentiate(value, right);
+        return;
+    case Punctuator::Equal:
+    case Punctuator::StrictEqual:
+        left = Value::Boolean(value == right);
+        return;
+    case Punctuator::NotEqual:
+    case Punctuator::StrictNotEqual:
+        left = Value::Boolean(value != right);
+        return;
+    case Punctuator::Less:
+        left = Value::Boolean(value < right);
+        return;
+    case Punctuator::Greater:
+        left = Value::Boolean(value > right);
+        return;
+    case Punctuator::LessEqual:
+        left = Value::Boolean(value <= right);
+        return;
+    case Punctuator::GreaterEqual:
+        left = Value::Boolean(value >= right);
+        return;
+    default:
+        break;
+    }
+    auto x = number::to_uint32(value), y = number::to_uint32(right);
+    auto shift = y & 31;
+    rstd::uint32_t bits;
+    switch (op) {
+    case Punctuator::BitAnd:
+        bits = x & y;
+        break;
+    case Punctuator::BitOr:
+        bits = x | y;
+        break;
+    case Punctuator::BitXor:
+        bits = x ^ y;
+        break;
+    case Punctuator::LeftShift:
+        bits = x << shift;
+        break;
+    case Punctuator::RightShift:
+        bits = x >> shift;
+        if (shift != 0 && (x & 0x80000000u))
+            bits |= ~rstd::uint32_t(0) << (32 - shift);
+        break;
+    case Punctuator::UnsignedRightShift:
+        value = x >> shift;
+        return;
+    default:
+        rstd::panic("invalid binary expression");
+    }
+    value = number::int32_from_bits(bits);
+}
+} // namespace vecjs::operators

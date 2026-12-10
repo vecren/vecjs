@@ -641,10 +641,37 @@ inline auto native_constructor(NativeFunction function) -> bool {
         return false;
     }
 }
+class NumericBuiltin {
+  public:
+    using Unary = double (*)(double);
+    using Binary = double (*)(double, double);
+
+  private:
+    Unary unary_{};
+    Binary binary_{};
+
+  public:
+    explicit NumericBuiltin(Unary function) : unary_(function) {}
+    explicit NumericBuiltin(Binary function) : binary_(function) {}
+
+    auto unary() const -> Unary { return unary_; }
+    auto binary() const -> Binary { return binary_; }
+    auto arity() const -> unsigned { return binary_ ? 2 : 1; }
+    auto accepts_numbers(slice<Value> arguments) const -> bool {
+        return arguments.len() >= usize(arity()) && arguments[usize()].is_Number() &&
+               (!binary_ || arguments[usize(1)].is_Number());
+    }
+    auto invoke_numbers(slice<Value> arguments) const -> double {
+        const auto first = arguments[usize()].as_Number().value;
+        return binary_ ? binary_(first, arguments[usize(1)].as_Number().value) : unary_(first);
+    }
+};
+
 class Callable {
     RSTD_ENUM(Callable, (ECMAScript, (FunctionCode code;)),
               (Native, (NativeFunction function; JsString initial_name{};
-                        NativeClosure closure{NativeClosure::Empty()}; Option<RealmId> realm{};)),
+                        NativeClosure closure{NativeClosure::Empty()}; Option<RealmId> realm{};
+                        Option<NumericBuiltin> numeric{};)),
               (Bound, (BoundFunctionCode code;)),
               (Host, (HostFunctionCode code; Option<RealmId> realm{};)))
 

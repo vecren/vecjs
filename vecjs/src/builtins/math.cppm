@@ -8,10 +8,122 @@ import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
+namespace vecjs::builtins::math {
+template <auto Operation> auto unary_math(double value) -> double {
+    return (f64(value).*Operation)().to_primitive();
+}
+
+auto sign(double value) -> double {
+    const auto number = f64(value);
+    return value == 0 || number.is_nan() ? value : number.is_sign_negative() ? -1 : 1;
+}
+
+auto clz32(double value) -> double {
+    return u32(number::to_uint32(value)).leading_zeros().to_primitive();
+}
+
+auto imul(double left, double right) -> double {
+    const auto product =
+        u32(number::to_uint32(left)).wrapping_mul(u32(number::to_uint32(right)));
+    return number::int32_from_bits(product.to_primitive());
+}
+
+auto atan2(double y, double x) -> double { return f64(y).atan2(f64(x)).to_primitive(); }
+
+struct MathMethod {
+    NativeFunction function;
+    ref<str> name;
+    unsigned length;
+    Option<NumericBuiltin> numeric;
+
+    MathMethod(NativeFunction function, ref<str> name, unsigned length)
+        : function(function), name(name), length(length) {}
+    MathMethod(NativeFunction function, ref<str> name, NumericBuiltin numeric)
+        : function(function), name(name), length(numeric.arity()), numeric(Some(numeric)) {}
+};
+
+const MathMethod methods[] = {
+    {NativeFunction::MathAbs, "abs"_str, NumericBuiltin(unary_math<&f64::abs>)},
+    {NativeFunction::MathCeil, "ceil"_str, NumericBuiltin(unary_math<&f64::ceil>)},
+    {NativeFunction::MathFloor, "floor"_str, NumericBuiltin(unary_math<&f64::floor>)},
+    {NativeFunction::MathTrunc, "trunc"_str, NumericBuiltin(unary_math<&f64::trunc>)},
+    {NativeFunction::MathRound, "round"_str, NumericBuiltin(number::round)},
+    {NativeFunction::MathSign, "sign"_str, NumericBuiltin(sign)},
+    {NativeFunction::MathPow, "pow"_str, NumericBuiltin(number::exponentiate)},
+    {NativeFunction::MathMin, "min"_str, 2},
+    {NativeFunction::MathMax, "max"_str, 2},
+    {NativeFunction::MathClz32, "clz32"_str, NumericBuiltin(clz32)},
+    {NativeFunction::MathImul, "imul"_str, NumericBuiltin(imul)},
+    {NativeFunction::MathFround, "fround"_str, NumericBuiltin(number::fround)},
+    {NativeFunction::MathF16round, "f16round"_str, NumericBuiltin(number::f16round)},
+    {NativeFunction::MathSqrt, "sqrt"_str, NumericBuiltin(unary_math<&f64::sqrt>)},
+    {NativeFunction::MathAcos, "acos"_str, NumericBuiltin(unary_math<&f64::acos>)},
+    {NativeFunction::MathAcosh, "acosh"_str, NumericBuiltin(unary_math<&f64::acosh>)},
+    {NativeFunction::MathAsin, "asin"_str, NumericBuiltin(unary_math<&f64::asin>)},
+    {NativeFunction::MathAsinh, "asinh"_str, NumericBuiltin(unary_math<&f64::asinh>)},
+    {NativeFunction::MathAtan, "atan"_str, NumericBuiltin(unary_math<&f64::atan>)},
+    {NativeFunction::MathAtanh, "atanh"_str, NumericBuiltin(unary_math<&f64::atanh>)},
+    {NativeFunction::MathAtan2, "atan2"_str, NumericBuiltin(atan2)},
+    {NativeFunction::MathCbrt, "cbrt"_str, NumericBuiltin(unary_math<&f64::cbrt>)},
+    {NativeFunction::MathCos, "cos"_str, NumericBuiltin(unary_math<&f64::cos>)},
+    {NativeFunction::MathCosh, "cosh"_str, NumericBuiltin(unary_math<&f64::cosh>)},
+    {NativeFunction::MathExp, "exp"_str, NumericBuiltin(unary_math<&f64::exp>)},
+    {NativeFunction::MathExpm1, "expm1"_str, NumericBuiltin(unary_math<&f64::exp_m1>)},
+    {NativeFunction::MathHypot, "hypot"_str, 2},
+    {NativeFunction::MathLog, "log"_str, NumericBuiltin(unary_math<&f64::ln>)},
+    {NativeFunction::MathLog1p, "log1p"_str, NumericBuiltin(unary_math<&f64::ln_1p>)},
+    {NativeFunction::MathLog10, "log10"_str, NumericBuiltin(unary_math<&f64::log10>)},
+    {NativeFunction::MathLog2, "log2"_str, NumericBuiltin(unary_math<&f64::log2>)},
+    {NativeFunction::MathSin, "sin"_str, NumericBuiltin(unary_math<&f64::sin>)},
+    {NativeFunction::MathSinh, "sinh"_str, NumericBuiltin(unary_math<&f64::sinh>)},
+    {NativeFunction::MathTan, "tan"_str, NumericBuiltin(unary_math<&f64::tan>)},
+    {NativeFunction::MathTanh, "tanh"_str, NumericBuiltin(unary_math<&f64::tanh>)},
+    {NativeFunction::MathRandom, "random"_str, 0},
+};
+} // namespace vecjs::builtins::math
+
 export namespace vecjs::builtins::math {
 inline auto handles(NativeFunction function) -> bool {
     return function >= NativeFunction::MathAbs && function <= NativeFunction::MathRandom;
 }
+inline auto numeric_builtin(NativeFunction function) -> Option<NumericBuiltin> {
+    for (const auto &entry : methods)
+        if (entry.function == function)
+            return entry.numeric;
+    return None();
+}
+
+template <class Context>
+auto invoke_numeric(Context &context, const NumericBuiltin &function, slice<Value> args, Span span)
+    -> Result<Completion, Diagnostic> {
+    const Value missing;
+    const auto &left = args.is_empty() ? missing : args[usize()];
+    double first;
+    if (left.is_Number()) {
+        first = left.as_Number().value;
+    } else {
+        auto converted = rstd_try(coercion::to_number(context, left, span));
+        if (converted.abrupt())
+            return Ok(rstd::move(converted));
+        first = converted.value()->as_Number().value;
+    }
+
+    if (const auto unary = function.unary())
+        return normal(Value::Number(unary(first)));
+
+    const auto &right = args.len() < usize(2) ? missing : args[usize(1)];
+    double second;
+    if (right.is_Number()) {
+        second = right.as_Number().value;
+    } else {
+        auto converted = rstd_try(coercion::to_number(context, right, span));
+        if (converted.abrupt())
+            return Ok(rstd::move(converted));
+        second = converted.value()->as_Number().value;
+    }
+    return normal(Value::Number(function.binary()(first, second)));
+}
+
 template <class Context>
 auto invoke(Context &context, NativeFunction function, slice<Value> args, Span span)
     -> Result<Completion, Diagnostic> {
@@ -66,120 +178,7 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
         }
         return normal(Value::Number((largest * sum.sqrt()).to_primitive()));
     }
-    auto first = rstd_try(coercion::to_number(context, argument(args, 0), span));
-    if (first.abrupt())
-        return Ok(rstd::move(first));
-    auto n = f64(first.value()->as_Number().value);
-    if (function == NativeFunction::MathPow || function == NativeFunction::MathImul ||
-        function == NativeFunction::MathAtan2) {
-        auto second = rstd_try(coercion::to_number(context, argument(args, 1), span));
-        if (second.abrupt())
-            return Ok(rstd::move(second));
-        auto other = f64(second.value()->as_Number().value);
-        if (function == NativeFunction::MathPow)
-            return normal(
-                Value::Number(number::exponentiate(n.to_primitive(), other.to_primitive())));
-        if (function == NativeFunction::MathAtan2)
-            return normal(Value::Number(n.atan2(other).to_primitive()));
-        auto product = u32(number::to_uint32(n.to_primitive()))
-                           .wrapping_mul(u32(number::to_uint32(other.to_primitive())));
-        return normal(Value::Number(number::to_int32(static_cast<double>(product.to_primitive()))));
-    }
-    double result;
-    switch (function) {
-    case NativeFunction::MathAbs:
-        result = n.abs().to_primitive();
-        break;
-    case NativeFunction::MathCeil:
-        result = n.ceil().to_primitive();
-        break;
-    case NativeFunction::MathFloor:
-        result = n.floor().to_primitive();
-        break;
-    case NativeFunction::MathTrunc:
-        result = n.trunc().to_primitive();
-        break;
-    case NativeFunction::MathRound:
-        result = number::round(n.to_primitive());
-        break;
-    case NativeFunction::MathSign:
-        result = n == f64() || n.is_nan() ? n.to_primitive() : n.is_sign_negative() ? -1 : 1;
-        break;
-    case NativeFunction::MathClz32: {
-        auto bits = u32(number::to_uint32(n.to_primitive()));
-        result = bits.leading_zeros().to_primitive();
-        break;
-    }
-    case NativeFunction::MathFround:
-        result = number::fround(n.to_primitive());
-        break;
-    case NativeFunction::MathF16round:
-        result = number::f16round(n.to_primitive());
-        break;
-    case NativeFunction::MathSqrt:
-        result = n.sqrt().to_primitive();
-        break;
-    case NativeFunction::MathAcos:
-        result = n.acos().to_primitive();
-        break;
-    case NativeFunction::MathAcosh:
-        result = n.acosh().to_primitive();
-        break;
-    case NativeFunction::MathAsin:
-        result = n.asin().to_primitive();
-        break;
-    case NativeFunction::MathAsinh:
-        result = n.asinh().to_primitive();
-        break;
-    case NativeFunction::MathAtan:
-        result = n.atan().to_primitive();
-        break;
-    case NativeFunction::MathAtanh:
-        result = n.atanh().to_primitive();
-        break;
-    case NativeFunction::MathCbrt:
-        result = n.cbrt().to_primitive();
-        break;
-    case NativeFunction::MathCos:
-        result = n.cos().to_primitive();
-        break;
-    case NativeFunction::MathCosh:
-        result = n.cosh().to_primitive();
-        break;
-    case NativeFunction::MathExp:
-        result = n.exp().to_primitive();
-        break;
-    case NativeFunction::MathExpm1:
-        result = n.exp_m1().to_primitive();
-        break;
-    case NativeFunction::MathLog:
-        result = n.ln().to_primitive();
-        break;
-    case NativeFunction::MathLog1p:
-        result = n.ln_1p().to_primitive();
-        break;
-    case NativeFunction::MathLog10:
-        result = n.log10().to_primitive();
-        break;
-    case NativeFunction::MathLog2:
-        result = n.log2().to_primitive();
-        break;
-    case NativeFunction::MathSin:
-        result = n.sin().to_primitive();
-        break;
-    case NativeFunction::MathSinh:
-        result = n.sinh().to_primitive();
-        break;
-    case NativeFunction::MathTan:
-        result = n.tan().to_primitive();
-        break;
-    case NativeFunction::MathTanh:
-        result = n.tanh().to_primitive();
-        break;
-    default:
-        rstd::panic("unhandled Math function");
-    }
-    return normal(Value::Number(result));
+    return invoke_numeric(context, numeric_builtin(function).unwrap(), args, span);
 }
 template <class Context> void initialize(Context &context, ObjectId global) {
     auto &heap = context.heap();
@@ -204,41 +203,7 @@ template <class Context> void initialize(Context &context, ObjectId global) {
             .define_data_property(
                 id, {text(constant.name), Value::Number(constant.value), false, false, false})
             .unwrap();
-    method(context, id, NativeFunction::MathAbs, "abs"_str, 1);
-    method(context, id, NativeFunction::MathCeil, "ceil"_str, 1);
-    method(context, id, NativeFunction::MathFloor, "floor"_str, 1);
-    method(context, id, NativeFunction::MathTrunc, "trunc"_str, 1);
-    method(context, id, NativeFunction::MathRound, "round"_str, 1);
-    method(context, id, NativeFunction::MathSign, "sign"_str, 1);
-    method(context, id, NativeFunction::MathPow, "pow"_str, 2);
-    method(context, id, NativeFunction::MathMin, "min"_str, 2);
-    method(context, id, NativeFunction::MathMax, "max"_str, 2);
-    method(context, id, NativeFunction::MathClz32, "clz32"_str, 1);
-    method(context, id, NativeFunction::MathImul, "imul"_str, 2);
-    method(context, id, NativeFunction::MathFround, "fround"_str, 1);
-    method(context, id, NativeFunction::MathF16round, "f16round"_str, 1);
-    method(context, id, NativeFunction::MathSqrt, "sqrt"_str, 1);
-    method(context, id, NativeFunction::MathAcos, "acos"_str, 1);
-    method(context, id, NativeFunction::MathAcosh, "acosh"_str, 1);
-    method(context, id, NativeFunction::MathAsin, "asin"_str, 1);
-    method(context, id, NativeFunction::MathAsinh, "asinh"_str, 1);
-    method(context, id, NativeFunction::MathAtan, "atan"_str, 1);
-    method(context, id, NativeFunction::MathAtanh, "atanh"_str, 1);
-    method(context, id, NativeFunction::MathAtan2, "atan2"_str, 2);
-    method(context, id, NativeFunction::MathCbrt, "cbrt"_str, 1);
-    method(context, id, NativeFunction::MathCos, "cos"_str, 1);
-    method(context, id, NativeFunction::MathCosh, "cosh"_str, 1);
-    method(context, id, NativeFunction::MathExp, "exp"_str, 1);
-    method(context, id, NativeFunction::MathExpm1, "expm1"_str, 1);
-    method(context, id, NativeFunction::MathHypot, "hypot"_str, 2);
-    method(context, id, NativeFunction::MathLog, "log"_str, 1);
-    method(context, id, NativeFunction::MathLog1p, "log1p"_str, 1);
-    method(context, id, NativeFunction::MathLog10, "log10"_str, 1);
-    method(context, id, NativeFunction::MathLog2, "log2"_str, 1);
-    method(context, id, NativeFunction::MathSin, "sin"_str, 1);
-    method(context, id, NativeFunction::MathSinh, "sinh"_str, 1);
-    method(context, id, NativeFunction::MathTan, "tan"_str, 1);
-    method(context, id, NativeFunction::MathTanh, "tanh"_str, 1);
-    method(context, id, NativeFunction::MathRandom, "random"_str, 0);
+    for (const auto &entry : methods)
+        method(context, id, entry.function, entry.name, entry.length);
 }
 } // namespace vecjs::builtins::math

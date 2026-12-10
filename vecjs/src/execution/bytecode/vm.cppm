@@ -10,6 +10,7 @@ import :execution.environment.reference;
 import :execution.enumeration.state;
 import :execution.interpreter.request;
 import :execution.interpreter.suspension;
+import :execution.operators.number;
 import :core.array.iterator.record;
 import :parse.ast;
 import rstd;
@@ -510,10 +511,17 @@ class Frame {
             case Op::Binary:
             case Op::Compound: {
                 auto operation = static_cast<Punctuator>(argument.to_primitive());
-                auto result = rstd_try(
-                    instruction.op == Op::Binary
-                        ? context.binary(operation, operand(usize(2)), operand(usize(1)), span)
-                        : context.compound(operation, operand(usize(2)), operand(usize(1)), span));
+                if (instruction.op == Op::Compound)
+                    operation = operators::assignment_operation(operation);
+                auto right = values_.len() - usize(1);
+                auto &left = values_[right - usize(1)];
+                if (left.is_Number() && values_[right].is_Number()) {
+                    operators::apply_number_binary(operation, left,
+                                                   values_[right].as_Number().value);
+                    values_.truncate(right);
+                    break;
+                }
+                auto result = rstd_try(context.binary(operation, left, values_[right], span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 replace_operands(usize(2), *result.value());
@@ -531,14 +539,25 @@ class Frame {
             case Op::UpdateSlot: {
                 if (!initialized_[argument])
                     return Ok(context.uninitialized_local(slots[argument].name));
+                const bool increment = (instruction.flags & 1u) != 0;
+                const bool prefix = (instruction.flags & 2u) != 0;
+                if (values_[argument].is_Number()) {
+                    if (slots[argument].kind == SlotKind::Const)
+                        return Ok(context.immutable_local(slots[argument].name));
+                    auto &slot = values_[argument].as_Number().value;
+                    auto previous = slot;
+                    auto next = operators::update_number(previous, increment);
+                    slot = next;
+                    push(Value::Number(prefix ? next : previous));
+                    break;
+                }
                 auto result = rstd_try(context.to_numeric(values_[argument], span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
-                auto next = context.update_numeric(*result.value(), (instruction.flags & 1u) != 0);
+                auto next = context.update_numeric(*result.value(), increment);
                 if (slots[argument].kind == SlotKind::Const)
                     return Ok(context.immutable_local(slots[argument].name));
                 values_[argument] = next;
-                bool prefix = (instruction.flags & 2u) != 0;
                 push(prefix ? rstd::move(next) : *result.value());
                 break;
             }

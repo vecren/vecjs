@@ -304,13 +304,32 @@ class Runtime {
         }
         ~ContextGuard() { restore_context(); }
     };
-    auto enter_function_realm(ObjectId function, Span span) -> Result<rstd::empty, Diagnostic> {
-        auto identity = heap_.function_realm(function, realm().identity());
-        if (identity.is_err() || !owns_realm(identity.unwrap()))
+    struct NativeContextGuard {
+        Runtime &runtime;
+        RealmId previous_realm;
+        NativeContextGuard(Runtime &rt, RealmId realm)
+            : runtime(rt), previous_realm(rt.realm_id()) {
+            runtime.suspended_scripts_.push(runtime.context_.take_active_script());
+            runtime.context_.set_realm(realm).unwrap();
+        }
+        ~NativeContextGuard() {
+            runtime.context_.set_realm(previous_realm).unwrap();
+            runtime.context_.set_active_script(runtime.suspended_scripts_.pop().unwrap()).unwrap();
+        }
+    };
+    auto enter_call_realm(RealmId identity, Span span) -> Result<rstd::empty, Diagnostic> {
+        if (!owns_realm(identity))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "function Realm does not belong to this Runtime"_str});
-        context_.set_realm(identity.unwrap()).unwrap();
+        context_.set_realm(identity).unwrap();
         return Ok(rstd::empty{});
+    }
+    auto enter_function_realm(ObjectId function, Span span) -> Result<rstd::empty, Diagnostic> {
+        auto identity = heap_.function_realm(function, realm().identity());
+        if (identity.is_err())
+            return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                  "function Realm does not belong to this Runtime"_str});
+        return enter_call_realm(identity.unwrap(), span);
     }
     auto enter_function_script(const FunctionCode &code) -> Result<rstd::empty, Diagnostic> {
         if (code.script_or_module.is_some() && !owns_realm(code.script_or_module->realm_id()))
@@ -899,36 +918,6 @@ class Runtime {
         if (!result.value()->as_Boolean().value && reference.strict)
             return Ok(type_error("property is not writable"_str));
         return Ok(Completion::normal(rstd::move(value)));
-    }
-    static auto assignment_operation(Punctuator op) -> Punctuator {
-        switch (op) {
-        case Punctuator::PlusAssign:
-            return Punctuator::Plus;
-        case Punctuator::MinusAssign:
-            return Punctuator::Minus;
-        case Punctuator::StarAssign:
-            return Punctuator::Star;
-        case Punctuator::SlashAssign:
-            return Punctuator::Slash;
-        case Punctuator::PercentAssign:
-            return Punctuator::Percent;
-        case Punctuator::PowerAssign:
-            return Punctuator::Power;
-        case Punctuator::LeftShiftAssign:
-            return Punctuator::LeftShift;
-        case Punctuator::RightShiftAssign:
-            return Punctuator::RightShift;
-        case Punctuator::UnsignedRightShiftAssign:
-            return Punctuator::UnsignedRightShift;
-        case Punctuator::BitAndAssign:
-            return Punctuator::BitAnd;
-        case Punctuator::BitOrAssign:
-            return Punctuator::BitOr;
-        case Punctuator::BitXorAssign:
-            return Punctuator::BitXor;
-        default:
-            rstd::panic("invalid compound assignment");
-        }
     }
     struct OperationContext {
         Runtime &runtime;
@@ -1611,6 +1600,12 @@ class Runtime {
             combined.push(Value(value));
         return combined;
     }
+    static auto copy_arguments(slice<Value> arguments) -> Vec<Value> {
+        auto owned = Vec<Value>::with_capacity(arguments.len());
+        for (const auto &argument : arguments)
+            owned.push(Value(argument));
+        return owned;
+    }
     auto evaluate_named(const Script &script, ExpressionId expression, const JsString &name)
         -> Result<Completion, Diagnostic> {
         auto result = rstd_try(drive_expressions(ExpressionExecution(
@@ -1779,7 +1774,8 @@ class Runtime {
             rstd_try(retain(receiver));
             for (const auto &value : arguments)
                 rstd_try(retain(value));
-            return completed(runtime.invoke(function, receiver, arguments, span));
+            auto owned = copy_arguments(arguments);
+            return completed(runtime.invoke(function, receiver, owned.as_slice(), span));
         }
         auto construct(Value function, Value new_target, slice<Value> arguments)
             -> Result<Completion, Diagnostic> {
@@ -1897,10 +1893,15 @@ class Runtime {
     };
     auto invoke(Value callee, Value receiver, slice<Value> arguments, Span span,
                 Value new_target = {}) -> Result<Completion, Diagnostic> {
-        Vec<Value> owned;
-        for (const auto &argument : arguments)
-            owned.push(Value(argument));
-        CallRequest request{callee, receiver, rstd::move(owned), span, Some(realm_id())};
+        Vec<Value> constructor_arguments;
+        if (!new_target.is_Undefined()) {
+            constructor_arguments = copy_arguments(arguments);
+            arguments = constructor_arguments.as_slice();
+        }
+        Option<CallRequest> owned;
+        CallView request{rstd::move(callee), rstd::move(receiver), arguments, span, realm_id()};
+        // The argument range stays live until the call returns or ownership transfers.
+        auto roots = heap_.retain_active(request);
         auto new_target_root = heap_.root_if_traced(new_target).unwrap();
         bool collect = ++calls_since_collection_ == 128;
         if (collect)
@@ -1909,14 +1910,9 @@ class Runtime {
         unsigned transfers{};
         for (;;) {
             Option<CallRequest> transfer;
-            auto result = rstd_try([&]() {
-                auto roots = heap_.retain_scoped(request);
-                if (collect)
-                    heap_.collect();
-                return invoke_once(request.callee, request.receiver, request.arguments.as_slice(),
-                                   request.span, new_target, *request.caller_realm, transfer,
-                                   derived_environment);
-            }());
+            if (collect)
+                heap_.collect();
+            auto result = rstd_try(invoke_once(request, new_target, transfer, derived_environment));
             if (transfer.is_none()) {
                 if (derived_environment.is_some() && !result.abrupt()) {
                     if (result.value()->is_Object())
@@ -1927,9 +1923,8 @@ class Runtime {
                 }
                 return Ok(rstd::move(result));
             }
-            if (transfer->caller_realm.is_none())
-                transfer->caller_realm = request.caller_realm;
-            request = rstd::move(*transfer);
+            owned = rstd::move(transfer);
+            request = owned->view(request.caller_realm);
             new_target = Value{};
             new_target_root = None();
             collect = ++transfers == 128;
@@ -1937,30 +1932,94 @@ class Runtime {
                 transfers = 0;
         }
     }
-    auto invoke_once(Value callee, Value receiver, slice<Value> arguments, Span span,
-                     Value new_target, RealmId caller_realm, Option<CallRequest> &transfer,
+    auto invoke_native(NativeFunction native, Value callee, Value receiver, slice<Value> arguments,
+                       Value new_target, Span span, Option<CallRequest> &transfer)
+        -> Result<Completion, Diagnostic> {
+        OperationContext context{*this};
+        if (native == NativeFunction::Call || native == NativeFunction::Apply ||
+            native == NativeFunction::ReflectApply) {
+            auto prepared = rstd_try(
+                builtins::prepare_forward_call(context, native, receiver, arguments, span));
+            if (prepared.is_Abrupt())
+                return Ok(rstd::move(prepared.as_Abrupt().value));
+            transfer = Some(rstd::move(prepared.as_Call().value));
+            transfer->caller_realm = Some(realm_id());
+            return Ok(Completion::normal());
+        }
+        if (native == NativeFunction::AsyncGeneratorNext ||
+            native == NativeFunction::AsyncGeneratorReturn ||
+            native == NativeFunction::AsyncGeneratorThrow) {
+            auto value = argument_at(arguments, {});
+            return request_async_generator(
+                receiver,
+                native == NativeFunction::AsyncGeneratorNext     ? Completion::normal(value)
+                : native == NativeFunction::AsyncGeneratorReturn ? Completion::return_(value)
+                                                                 : Completion::throw_(value),
+                span);
+        }
+        if (native == NativeFunction::GeneratorNext || native == NativeFunction::GeneratorReturn ||
+            native == NativeFunction::GeneratorThrow) {
+            auto value = argument_at(arguments, {});
+            return resume_generator(
+                receiver,
+                native == NativeFunction::GeneratorNext     ? Completion::normal(value)
+                : native == NativeFunction::GeneratorReturn ? Completion::return_(value)
+                                                            : Completion::throw_(value),
+                span);
+        }
+        if (native == NativeFunction::Eval)
+            return perform_eval(argument_at(arguments, {}), false, span);
+        return builtins::invoke(context, native, callee, receiver, arguments, new_target, span);
+    }
+    auto invoke_once(const CallView &request, Value new_target, Option<CallRequest> &transfer,
                      Option<EnvironmentRoot> &derived_environment)
         -> Result<Completion, Diagnostic> {
+        const auto &callee = request.callee;
+        auto receiver = request.receiver;
+        const auto arguments = request.arguments;
+        const auto span = request.span;
+        const auto caller_realm = request.caller_realm;
         rstd_try(tick(span));
         DepthGuard depth(depth_);
         if (!owns_realm(caller_realm))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "call Realm does not belong to this Runtime"_str});
+        auto call_target = heap_.call_target(callee).unwrap();
+        if (call_target.is_Native() && call_target.as_Native().numeric.is_some()) {
+            const auto &native = call_target.as_Native();
+            auto realm = native.realm.is_some() ? *native.realm : caller_realm;
+            if (!owns_realm(realm))
+                return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                      "function Realm does not belong to this Runtime"_str});
+            if (native.numeric->accepts_numbers(arguments))
+                return Ok(Completion::normal(
+                    Value::Number(native.numeric->invoke_numbers(arguments))));
+            NativeContextGuard restore(*this, realm);
+            OperationContext context{*this};
+            return builtins::invoke_numeric(context, *native.numeric, arguments, span);
+        }
         ContextGuard restore(*this);
         context_.set_realm(caller_realm).unwrap();
-        if (!heap_.is_callable(callee).unwrap())
+        if (call_target.is_NotCallable())
             return Ok(type_error("value is not callable"_str));
-        auto snapshot = heap_.proxy(callee.as_Object().id).unwrap();
-        if (snapshot.is_some()) {
+        if (call_target.is_Proxy()) {
             OperationContext context{*this};
-            auto prepared = rstd_try(
-                proxy_operations::prepare_call(context, *snapshot, receiver, arguments, span));
+            auto prepared = rstd_try(proxy_operations::prepare_call(
+                context, call_target.as_Proxy().snapshot, receiver, arguments, span));
             if (prepared.is_Abrupt())
                 return Ok(rstd::move(prepared.as_Abrupt().value));
             transfer = Some(rstd::move(prepared.as_Call().value));
             return Ok(Completion::normal());
         }
-        auto target = heap_.callable(callee.as_Object().id).unwrap().unwrap();
+        if (call_target.is_Native()) {
+            const auto &native = call_target.as_Native();
+            auto realm = native.realm.is_some() ? *native.realm : caller_realm;
+            rstd_try(enter_call_realm(realm, span));
+            context_.set_active_script(None<ScriptOrModule>()).unwrap();
+            return invoke_native(native.function, callee, receiver, arguments, new_target, span,
+                                 transfer);
+        }
+        auto &target = call_target.as_Other().callable;
         if (target.is_Bound()) {
             const auto &code = target.as_Bound().code;
             auto combined = bound_arguments(code, arguments);
@@ -1968,7 +2027,8 @@ class Runtime {
                 Some(CallRequest{code.target(), code.receiver(), rstd::move(combined), span});
             return Ok(Completion::normal());
         }
-        rstd_try(enter_function_realm(callee.as_Object().id, span));
+        auto created_in = target.creation_realm();
+        rstd_try(enter_call_realm(created_in.is_some() ? *created_in : caller_realm, span));
         context_.set_active_script(None<ScriptOrModule>()).unwrap();
         if (target.is_Host()) {
             HostAdapter context{*this, span, {}, None()};
@@ -1981,46 +2041,11 @@ class Runtime {
             return context.completed(rstd::move(result));
         }
         if (target.is_Native()) {
-            auto native = target.as_Native().function;
-            if (native == NativeFunction::Call || native == NativeFunction::Apply ||
-                native == NativeFunction::ReflectApply) {
-                OperationContext context{*this};
-                auto prepared = rstd_try(
-                    builtins::prepare_forward_call(context, native, receiver, arguments, span));
-                if (prepared.is_Abrupt())
-                    return Ok(rstd::move(prepared.as_Abrupt().value));
-                transfer = Some(rstd::move(prepared.as_Call().value));
-                transfer->caller_realm = Some(realm_id());
-                return Ok(Completion::normal());
-            }
-            if (native == NativeFunction::AsyncGeneratorNext ||
-                native == NativeFunction::AsyncGeneratorReturn ||
-                native == NativeFunction::AsyncGeneratorThrow) {
-                auto value = arguments.is_empty() ? Value{} : arguments[usize()];
-                return request_async_generator(
-                    receiver,
-                    native == NativeFunction::AsyncGeneratorNext     ? Completion::normal(value)
-                    : native == NativeFunction::AsyncGeneratorReturn ? Completion::return_(value)
-                                                                     : Completion::throw_(value),
-                    span);
-            }
-            if (native == NativeFunction::GeneratorNext ||
-                native == NativeFunction::GeneratorReturn ||
-                native == NativeFunction::GeneratorThrow) {
-                auto value = arguments.is_empty() ? Value{} : arguments[usize()];
-                return resume_generator(
-                    receiver,
-                    native == NativeFunction::GeneratorNext     ? Completion::normal(value)
-                    : native == NativeFunction::GeneratorReturn ? Completion::return_(value)
-                                                                : Completion::throw_(value),
-                    span);
-            }
-            if (target.as_Native().function == NativeFunction::Eval)
-                return perform_eval(arguments.is_empty() ? Value{} : arguments[usize()], false,
-                                    span);
+            rstd_assert(target.as_Native().function == NativeFunction::Closure);
+            auto &native_closure = target.as_Native().closure;
             OperationContext context{*this};
-            if (native == NativeFunction::Closure && target.as_Native().closure.is_ProxyRevoke()) {
-                auto &proxy = target.as_Native().closure.as_ProxyRevoke().state.get()->proxy;
+            if (native_closure.is_ProxyRevoke()) {
+                auto &proxy = native_closure.as_ProxyRevoke().state.get()->proxy;
                 if (proxy.is_Object()) {
                     auto id = proxy.as_Object().id;
                     proxy = Value{};
@@ -2028,46 +2053,36 @@ class Runtime {
                 }
                 return Ok(Completion::normal(Value{}));
             }
-            if (native == NativeFunction::Closure &&
-                target.as_Native().closure.is_AsyncGeneratorResume()) {
-                const auto &closure = target.as_Native().closure.as_AsyncGeneratorResume();
+            if (native_closure.is_AsyncGeneratorResume()) {
+                const auto &closure = native_closure.as_AsyncGeneratorResume();
                 auto value = arguments.is_empty() ? Value{} : arguments[usize()];
                 return resume_async_generator(closure.generator,
                                               closure.reject ? Completion::throw_(value)
                                                              : Completion::normal(value),
                                               closure.draining, span);
             }
-            if (native == NativeFunction::Closure && target.as_Native().closure.is_AsyncResume()) {
-                const auto &closure = target.as_Native().closure.as_AsyncResume();
+            if (native_closure.is_AsyncResume()) {
+                const auto &closure = native_closure.as_AsyncResume();
                 auto value = arguments.is_empty() ? Value{} : arguments[usize()];
                 return resume_async(
                     closure.execution,
                     closure.reject ? Completion::throw_(value) : Completion::normal(value), span);
             }
-            if (native == NativeFunction::Closure &&
-                target.as_Native().closure.is_ModuleExecution()) {
-                const auto &closure = target.as_Native().closure.as_ModuleExecution();
+            if (native_closure.is_ModuleExecution()) {
+                const auto &closure = native_closure.as_ModuleExecution();
                 auto value = arguments.is_empty() ? Value{} : arguments[usize()];
                 return resume_module_execution(closure.job, closure.reject, value);
             }
-            if (native == NativeFunction::Closure &&
-                target.as_Native().closure.is_ImportFulfill()) {
-                const auto &closure = target.as_Native().closure.as_ImportFulfill();
+            if (native_closure.is_ImportFulfill()) {
+                const auto &closure = native_closure.as_ImportFulfill();
                 rstd_try(builtins::promise::call_one(context, closure.capability.resolve,
                                                      closure.namespace_object, span));
                 return Ok(Completion::normal(Value{}));
             }
-            if (native == NativeFunction::Closure &&
-                (target.as_Native().closure.is_AsyncFromSyncUnwrap() ||
-                 target.as_Native().closure.is_AsyncFromSyncClose()))
+            if (native_closure.is_AsyncFromSyncUnwrap() || native_closure.is_AsyncFromSyncClose())
                 return builtins::async_iterator::resume(
-                    context, target.as_Native().closure,
-                    arguments.is_empty() ? Value{} : arguments[usize()], span);
-            if (native == NativeFunction::Closure)
-                return builtins::promise::invoke_closure(context, target.as_Native().closure,
-                                                         arguments, span);
-            return builtins::invoke(context, target.as_Native().function, callee, receiver,
-                                    arguments, new_target, span);
+                    context, native_closure, argument_at(arguments, {}), span);
+            return builtins::promise::invoke_closure(context, native_closure, arguments, span);
         }
         auto code = target.as_ECMAScript().code;
         const auto &function = code.script.function(code.function);
@@ -2609,10 +2624,6 @@ class Runtime {
             -> Result<Completion, Diagnostic> {
             return runtime.relation(op, rstd::move(left), rstd::move(right), span);
         }
-        auto compound(Punctuator op, Value left, Value right, Span span)
-            -> Result<Completion, Diagnostic> {
-            return binary(assignment_operation(op), rstd::move(left), rstd::move(right), span);
-        }
         auto to_numeric(Value value, Span span) -> Result<Completion, Diagnostic> {
             return runtime.to_numeric(rstd::move(value), span);
         }
@@ -2920,8 +2931,7 @@ class Runtime {
             if (op == UnaryOperator::Minus)
                 return Ok(Completion::normal(Value::Number(-number)));
             auto bits = ~number::to_uint32(number);
-            return Ok(
-                Completion::normal(Value::Number(number::to_int32(static_cast<double>(bits)))));
+            return Ok(Completion::normal(Value::Number(number::int32_from_bits(bits))));
         }
         case UnaryOperator::TypeOf: {
             ref<str> type = "undefined"_str;
@@ -3320,7 +3330,8 @@ class Runtime {
         }
         auto compound(Punctuator op, Value left, Value right, Span span)
             -> Result<Completion, Diagnostic> {
-            return binary(assignment_operation(op), rstd::move(left), rstd::move(right), span);
+            return binary(operators::assignment_operation(op), rstd::move(left), rstd::move(right),
+                          span);
         }
         auto relation(RelationalOperator op, Value left, Value right, Span span)
             -> Result<Completion, Diagnostic> {
@@ -4194,9 +4205,10 @@ class Runtime {
             depth_ = 0;
             steps_ = 0;
         }
+        auto owned = new_target.is_none() ? copy_arguments(arguments) : Vec<Value>{};
         auto invoked = new_target.is_some()
                            ? invoke_constructor(function, *new_target, arguments, {})
-                           : invoke(function, receiver, arguments, {});
+                           : invoke(function, receiver, owned.as_slice(), {});
         auto result = rstd_try(rstd::move(invoked).map_err(
             [](Diagnostic error) { return InvocationError::Diagnostic(error); }));
         auto root = rstd_try(retain(*result.value()));

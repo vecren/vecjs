@@ -309,7 +309,8 @@ class RealmRecord {
                       NativeClosure closure = NativeClosure::Empty()) -> Root {
         auto root = heap_
                         .make_callable(Callable::Native(function, string(name), rstd::move(closure),
-                                                        Some(identity())),
+                                                        Some(identity()),
+                                                        builtins::numeric_builtin(function)),
                                        Some(id(function_prototype_)))
                         .unwrap();
         (void)heap_

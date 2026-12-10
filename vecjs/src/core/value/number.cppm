@@ -143,21 +143,25 @@ auto same_value_zero(double a, double b) -> bool {
 }
 
 auto to_uint32(double value) -> rstd::uint32_t {
+    constexpr double modulus = 4294967296.0;
+    if (value >= -modulus && value < modulus)
+        return static_cast<rstd::uint32_t>(static_cast<rstd::int64_t>(value));
     auto number = f64(value);
-    if (!number.is_finite() || value == 0)
+    if (!number.is_finite())
         return 0;
-    auto reduced = number.trunc() % f64(4294967296.0);
+    auto reduced = number.trunc() % f64(modulus);
     if (reduced < f64())
-        reduced += f64(4294967296.0);
+        reduced += f64(modulus);
     return static_cast<rstd::uint32_t>(reduced.to_primitive());
 }
 
-auto to_int32(double value) -> rstd::int32_t {
-    auto integer = to_uint32(value);
+constexpr auto int32_from_bits(rstd::uint32_t integer) -> rstd::int32_t {
     if (integer < 0x80000000u)
         return static_cast<rstd::int32_t>(integer);
     return static_cast<rstd::int32_t>(static_cast<rstd::int64_t>(integer) - 4294967296LL);
 }
+
+auto to_int32(double value) -> rstd::int32_t { return int32_from_bits(to_uint32(value)); }
 
 auto to_integer(double value) -> double {
     auto number = f64(value);

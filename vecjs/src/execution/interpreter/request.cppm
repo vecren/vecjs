@@ -46,12 +46,30 @@ struct ClassRequest {
         context.trace(environment);
     }
 };
+struct CallView {
+    Value callee;
+    Value receiver;
+    slice<Value> arguments;
+    Span span;
+    RealmId caller_realm;
+
+    template <class V, class E> void trace(V &value, E &) const {
+        value(callee);
+        value(receiver);
+        for (const auto &argument : arguments)
+            value(argument);
+    }
+};
 struct CallRequest {
     Value callee;
     Value receiver;
     Vec<Value> arguments;
     Span span;
     Option<RealmId> caller_realm{};
+    auto view(RealmId fallback_realm) const -> CallView {
+        return {callee, receiver, arguments.as_slice(), span,
+                caller_realm.is_some() ? *caller_realm : fallback_realm};
+    }
     template <class V> void trace(V &value) const {
         value(callee);
         value(receiver);

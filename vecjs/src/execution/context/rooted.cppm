@@ -66,6 +66,9 @@ class RootedExecutionContext {
     auto strict() const -> bool { return strict_; }
     auto generator_kind() const -> GeneratorKind { return generator_kind_; }
     auto active_script() const -> const Option<ScriptOrModule> & { return active_script_; }
+    auto take_active_script() -> Option<ScriptOrModule> {
+        return rstd::exchange(active_script_, None<ScriptOrModule>());
+    }
     auto set_lexical(EnvironmentRoot lexical) -> Result<rstd::empty, HeapError> {
         if (lexical.value().heap != lexical_.value().heap)
             return Err(HeapError::ForeignEnvironment);

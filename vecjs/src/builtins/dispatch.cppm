@@ -41,6 +41,16 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace vecjs::builtins {
+inline auto numeric_builtin(NativeFunction function) -> Option<NumericBuiltin> {
+    return math::handles(function) ? math::numeric_builtin(function) : None<NumericBuiltin>();
+}
+
+template <class Context>
+auto invoke_numeric(Context &context, const NumericBuiltin &function, slice<Value> arguments,
+                    Span span) -> Result<Completion, Diagnostic> {
+    return math::invoke_numeric(context, function, arguments, span);
+}
+
 template <class Context>
 auto to_object(Context &context, Value value, Span) -> Result<Completion, Diagnostic> {
     auto &heap = context.heap();
