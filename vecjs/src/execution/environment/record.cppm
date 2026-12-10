@@ -34,6 +34,14 @@ struct FunctionBindings {
     Option<ObjectId> function_object{};
     bool super_call_allowed{};
 };
+
+class DeclarativeBindingPosition {
+    usize index_;
+
+    explicit DeclarativeBindingPosition(usize index) : index_(index) {}
+    friend class DeclarativeRecord;
+};
+
 class DeclarativeRecord {
     struct Binding {
         JsString name;
@@ -55,6 +63,13 @@ class DeclarativeRecord {
             if (bindings_[i].name == name)
                 return Some(usize(i));
         return None();
+    }
+    static auto read(const Binding &binding) -> Result<BindingValue, BindingError> {
+        if (!binding.initialized)
+            return Err(BindingError::Uninitialized);
+        if (binding.import_target.is_some())
+            return Ok(BindingValue::Indirect(ImportTarget(*binding.import_target)));
+        return Ok(BindingValue::Direct(Value(binding.value)));
     }
 
   public:
@@ -86,6 +101,10 @@ class DeclarativeRecord {
     }
     auto outer() const -> Option<EnvironmentId> { return outer_; }
     auto has(const JsString &name) const -> bool { return index(name).is_some(); }
+    auto binding_count() const -> usize { return bindings_.len(); }
+    auto find_binding(const JsString &name) const -> Option<DeclarativeBindingPosition> {
+        return index(name).map([](usize index) { return DeclarativeBindingPosition(index); });
+    }
     auto create(JsString name, bool mutable_, bool strict, bool deletable)
         -> Result<rstd::empty, BindingError> {
         if (has(name))
@@ -115,12 +134,13 @@ class DeclarativeRecord {
         auto found = index(name);
         if (found.is_none())
             return Err(BindingError::Missing);
-        const auto &binding = bindings_[*found];
-        if (!binding.initialized)
-            return Err(BindingError::Uninitialized);
-        if (binding.import_target.is_some())
-            return Ok(BindingValue::Indirect(ImportTarget(*binding.import_target)));
-        return Ok(BindingValue::Direct(Value(binding.value)));
+        return read(bindings_[*found]);
+    }
+    auto get(DeclarativeBindingPosition position, const JsString &name) const
+        -> Result<BindingValue, BindingError> {
+        if (position.index_ >= bindings_.len() || !(bindings_[position.index_].name == name))
+            return Err(BindingError::Missing);
+        return read(bindings_[position.index_]);
     }
     auto set(const JsString &name, Value value, bool strict) -> Result<rstd::empty, BindingError> {
         auto found = index(name);

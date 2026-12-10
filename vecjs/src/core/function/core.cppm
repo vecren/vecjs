@@ -7,6 +7,7 @@ export import :execution.environment.private_scope;
 export import :core.function.native_closure;
 export import :core.function.host;
 export import :execution.realm.id;
+import :execution.bytecode.code;
 import rstd;
 
 using rstd::rc::make_rc;
@@ -15,6 +16,43 @@ using namespace rstd::prelude;
 
 export namespace vecjs {
 enum class ConstructorKind { Base, Derived };
+
+class ScriptBytecode {
+    friend class Runtime;
+
+    struct Body {
+        bool prepared{};
+        Option<Rc<bytecode::Code>> code;
+
+        auto retain_code() const -> Option<Rc<bytecode::Code>> {
+            return code.is_some() ? Some(Rc<bytecode::Code>(*code)) : None<Rc<bytecode::Code>>();
+        }
+    };
+
+    struct Modes {
+        Body plain;
+        Body optimized;
+    };
+
+    Script script_;
+    mutable Vec<Modes> functions_;
+    mutable Modes top_level_;
+
+    auto body(Option<FunctionId> function, bool optimize) const -> Body & {
+        auto *modes = &top_level_;
+        if (function.is_some()) {
+            while (functions_.len() <= function->index)
+                functions_.push(Modes{});
+            modes = &functions_[function->index];
+        }
+        return optimize ? modes->optimized : modes->plain;
+    }
+
+  public:
+    explicit ScriptBytecode(Script script) : script_(rstd::move(script)) {}
+    auto script() const -> const Script & { return script_; }
+};
+
 struct FunctionCode {
     Script script;
     FunctionId function;
@@ -27,25 +65,28 @@ struct FunctionCode {
     PrivateEnvironment private_environment{};
     Option<RealmId> realm{};
     Option<ScriptOrModule> script_or_module{};
+    Rc<ScriptBytecode> bytecode;
     FunctionCode(Script script, FunctionId function, EnvironmentId environment,
                  bool constructible = true, Option<ObjectId> home_object = None(),
                  ConstructorKind constructor_kind = ConstructorKind::Base,
                  Option<Span> class_source = None(), JsString field_initializer_name = {},
                  PrivateEnvironment private_environment = {}, Option<RealmId> realm = None(),
-                 Option<ScriptOrModule> script_or_module = None())
+                 Option<ScriptOrModule> script_or_module = None(),
+                 Rc<ScriptBytecode> bytecode = {})
         : script(rstd::move(script)), function(function), environment(environment),
           constructible(constructible), home_object(home_object),
           constructor_kind(constructor_kind), class_source(class_source),
           field_initializer_name(rstd::move(field_initializer_name)),
           private_environment(rstd::move(private_environment)), realm(realm),
-          script_or_module(rstd::move(script_or_module)) {}
+          script_or_module(rstd::move(script_or_module)), bytecode(rstd::move(bytecode)) {}
     FunctionCode(const FunctionCode &other)
         : FunctionCode(
               Script(other.script), other.function, other.environment, other.constructible,
               other.home_object, other.constructor_kind, other.class_source,
               JsString(other.field_initializer_name), other.private_environment, other.realm,
               other.script_or_module.is_some() ? Some(ScriptOrModule(*other.script_or_module))
-                                               : None<ScriptOrModule>()) {}
+                                               : None<ScriptOrModule>(),
+              other.bytecode) {}
     FunctionCode(FunctionCode &&) = default;
     auto operator=(FunctionCode &&) -> FunctionCode & = default;
     auto operator=(const FunctionCode &other) -> FunctionCode & {

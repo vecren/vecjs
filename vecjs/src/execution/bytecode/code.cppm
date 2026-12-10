@@ -4,6 +4,7 @@ module;
 export module vecjs:execution.bytecode.code;
 export import :parse.ast;
 export import :core.value.core;
+import :core.object;
 import rstd;
 
 using rstd::rc::make_rc;
@@ -17,8 +18,10 @@ enum class Op {
     Constant,
     LoadName,
     LoadProperty,
+    LoadNamedProperty,
     LoadNameForCall,
     LoadPropertyForCall,
+    LoadNamedPropertyForCall,
     LoadThis,
     LoadNewTarget,
     ResolveName,
@@ -104,6 +107,11 @@ struct Instruction {
     unsigned scope_depth{};
 };
 
+struct NamedProperty {
+    PropertyKey key;
+    Span access_span;
+};
+
 struct ExceptionHandler {
     usize begin;
     usize end;
@@ -132,6 +140,7 @@ enum class Operand {
     None,
     Constant,
     NameConstant,
+    NamedProperty,
     ArgumentCount,
     ArrayLength,
     Slot,
@@ -169,8 +178,10 @@ constexpr InstructionInfo instruction_info[] = {
     {"Constant"_str, Operand::Constant, usize(0), usize(1)},
     {"LoadName"_str, Operand::NameConstant, usize(0), usize(1)},
     {"LoadProperty"_str, Operand::None, usize(2), usize(1)},
+    {"LoadNamedProperty"_str, Operand::NamedProperty, usize(1), usize(1)},
     {"LoadNameForCall"_str, Operand::NameConstant, usize(0), usize(2)},
     {"LoadPropertyForCall"_str, Operand::None, usize(2), usize(2)},
+    {"LoadNamedPropertyForCall"_str, Operand::NamedProperty, usize(1), usize(2)},
     {"LoadThis"_str, Operand::None, usize(0), usize(1)},
     {"LoadNewTarget"_str, Operand::None, usize(0), usize(1)},
     {"ResolveName"_str, Operand::NameConstant, usize(0), usize(0), InstructionInfo::Flow::Next,
@@ -381,7 +392,8 @@ auto operator_name(Operand kind, usize operand) -> Option<ref<str>> {
 }
 
 auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> constants,
-                      usize instructions, usize iterator_slots, const Script *script) -> bool {
+                      usize named_properties, usize instructions, usize iterator_slots,
+                      const Script *script) -> bool {
     auto info = instruction_info[static_cast<unsigned>(instruction.op)];
     auto operand = instruction.operand;
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
@@ -399,6 +411,8 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     case Operand::NameConstant:
         return operand < constants.len() && constants[operand].is_String() &&
                instruction.flags <= 1;
+    case Operand::NamedProperty:
+        return operand < named_properties;
     case Operand::ArgumentCount:
         return instruction.flags == 0 ? operand <= usize::MAX - info.pop
                                       : instruction.flags == 1 && operand == usize();
@@ -607,7 +621,8 @@ auto build_handlers(const Source &source, slice<Instruction> instructions,
 
 auto verify(const Source &source, slice<Instruction> instructions, slice<Value> constants,
             slice<Slot> slots, const HandlerTable &table, SuspensionMode suspension,
-            usize iterator_slots, const Script *script) -> Result<StackDepth, Diagnostic> {
+            usize iterator_slots, const Script *script,
+            slice<NamedProperty> named_properties) -> Result<StackDepth, Diagnostic> {
     if (instructions.is_empty())
         return Err(invalid(source, {}, "empty bytecode body"_str));
     if (iterator_slots > instructions.len())
@@ -618,6 +633,10 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
     for (const auto &constant : constants)
         if (constant.is_Object() || constant.is_Symbol())
             return Err(invalid(source, {}, "invalid bytecode constant"_str));
+    for (const auto &property : named_properties)
+        if (!property.key.is_string() || property.access_span.begin > property.access_span.end ||
+            property.access_span.end > source.text().length())
+            return Err(invalid(source, {}, "invalid bytecode named property"_str));
 
     bool parameters = true;
     for (const auto &slot : slots) {
@@ -655,8 +674,8 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             instruction.span.end > source.text().length())
             return Err(invalid(source, {}, "invalid bytecode source span"_str));
         if (static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::Throw) ||
-            !is_valid_operand(instruction, slots, constants, instructions.len(), iterator_slots,
-                              script))
+            !is_valid_operand(instruction, slots, constants, named_properties.len(),
+                              instructions.len(), iterator_slots, script))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
         if ((!script && instruction.op == Op::EnterWith) ||
             instruction.scope_depth != scope_depth ||
@@ -932,6 +951,7 @@ class Code {
     Source source_;
     Vec<Instruction> instructions_;
     Vec<Value> constants_;
+    Vec<NamedProperty> named_properties_;
     Vec<Slot> slots_;
     StackDepth maximum_;
     bool needs_function_environment_;
@@ -944,9 +964,10 @@ class Code {
     Code(Verified, Source source, Vec<Instruction> instructions, Vec<Value> constants,
          Vec<Slot> slots, StackDepth maximum, bool needs_function_environment,
          HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots,
-         Option<Script> script)
+         Option<Script> script, Vec<NamedProperty> named_properties)
         : source_(rstd::move(source)), instructions_(rstd::move(instructions)),
-          constants_(rstd::move(constants)), slots_(rstd::move(slots)), maximum_(maximum),
+          constants_(rstd::move(constants)), named_properties_(rstd::move(named_properties)),
+          slots_(rstd::move(slots)), maximum_(maximum),
           needs_function_environment_(needs_function_environment),
           handler_table_(rstd::move(handler_table)), suspension_(suspension),
           iterator_slots_(iterator_slots), script_(rstd::move(script)) {}
@@ -957,29 +978,34 @@ class Code {
                        Vec<Slot> slots, bool optimize = false,
                        bool needs_function_environment = false, Vec<ExceptionHandler> handlers = {},
                        SuspensionMode suspension = SuspensionMode::None, usize iterator_slots = {},
-                       Option<Script> script = None()) -> Result<Rc<Code>, Diagnostic> {
+                       Option<Script> script = None(), Vec<NamedProperty> named_properties = {})
+        -> Result<Rc<Code>, Diagnostic> {
         auto handler_table =
             rstd_try(build_handlers(source, instructions.as_slice(), rstd::move(handlers)));
         const auto *parsed = script.is_some() ? &*script : nullptr;
         auto maximum =
             rstd_try(verify(source, instructions.as_slice(), constants.as_slice(), slots.as_slice(),
-                            handler_table, suspension, iterator_slots, parsed));
+                            handler_table, suspension, iterator_slots, parsed,
+                            named_properties.as_slice()));
         // Compaction does not yet remap protection or scope boundaries.
         if (optimize && handler_table.entries.is_empty() && !parsed) {
             instructions = optimize_instructions(rstd::move(instructions), constants.as_slice());
             maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
                                       slots.as_slice(), handler_table, suspension, iterator_slots,
-                                      parsed));
+                                      parsed, named_properties.as_slice()));
         }
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                 rstd::move(constants), rstd::move(slots), maximum,
                                 needs_function_environment, rstd::move(handler_table), suspension,
-                                iterator_slots, rstd::move(script)));
+                                iterator_slots, rstd::move(script), rstd::move(named_properties)));
     }
 
     auto source() const -> const Source & { return source_; }
     auto instructions() const -> slice<Instruction> { return instructions_.as_slice(); }
     auto constants() const -> slice<Value> { return constants_.as_slice(); }
+    auto named_property(usize index) const -> const NamedProperty & {
+        return named_properties_[index];
+    }
     auto slots() const -> slice<Slot> { return slots_.as_slice(); }
     auto max_stack() const -> usize { return maximum_.values; }
     auto max_references() const -> usize { return maximum_.references; }
@@ -1092,6 +1118,15 @@ auto disassemble(const Code &code) -> String {
             const auto &name = code.constants()[instruction.operand].as_String().value;
             output.push_str(
                 rstd::format(" {} ({})", instruction.operand, name.to_utf8_lossy().as_str())
+                    .as_str());
+            break;
+        }
+        case Operand::NamedProperty: {
+            const auto &property = code.named_property(instruction.operand);
+            output.push_str(
+                rstd::format(" {} ({}) access={}:{}", instruction.operand,
+                             property.key.string().to_utf8_lossy().as_str(),
+                             property.access_span.begin, property.access_span.end)
                     .as_str());
             break;
         }

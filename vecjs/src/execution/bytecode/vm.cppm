@@ -380,6 +380,20 @@ class Frame {
                     push(rstd::move(receiver));
                 break;
             }
+            case Op::LoadNamedProperty:
+            case Op::LoadNamedPropertyForCall: {
+                bool for_call = instruction.op == Op::LoadNamedPropertyForCall;
+                Value receiver;
+                auto result = rstd_try(
+                    context.load_named_property(operand(usize(1)), code_->named_property(argument),
+                                                for_call ? &receiver : nullptr));
+                if (result.abrupt())
+                    return Ok(rstd::move(result));
+                replace_operands(usize(1), rstd::move(result).take_value());
+                if (for_call)
+                    push(rstd::move(receiver));
+                break;
+            }
             case Op::Call:
             case Op::CallEval:
             case Op::TailCall: {

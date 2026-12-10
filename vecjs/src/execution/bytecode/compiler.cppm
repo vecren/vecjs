@@ -1,6 +1,7 @@
 export module vecjs:execution.bytecode.compiler;
 
 export import :execution.bytecode.code;
+import :core.object;
 import :parse.ast;
 import rstd;
 
@@ -35,6 +36,7 @@ class BodyCompiler {
     Option<FunctionId> function_;
     Vec<Instruction> instructions_;
     Vec<Value> constants_;
+    Vec<NamedProperty> named_properties_;
     Vec<Slot> slots_;
     Vec<usize> visible_;
     Vec<Control> controls_;
@@ -320,12 +322,25 @@ class BodyCompiler {
              allow_unresolvable ? 1 : 0);
         return true;
     }
-    auto property(const ExpressionData &data, Span span, Op op) -> bool {
-        const auto &member = data.as_Member();
-        if (!expression(member.base) || !expression(member.key))
+    auto member_operation(ExpressionId key, Span span, Op op) -> bool {
+        const auto &literal = unwrap_parentheses(key);
+        if ((op == Op::LoadProperty || op == Op::LoadPropertyForCall) &&
+            literal.data.is_Literal() && literal.data.as_Literal().value.is_String()) {
+            const auto index = named_properties_.len();
+            named_properties_.push(
+                NamedProperty{literal.data.as_Literal().value.as_String().value, span});
+            emit(op == Op::LoadProperty ? Op::LoadNamedProperty : Op::LoadNamedPropertyForCall,
+                 literal.span, index);
+            return true;
+        }
+        if (!expression(key))
             return false;
         emit(op, span);
         return true;
+    }
+    auto property(const ExpressionData &data, Span span, Op op) -> bool {
+        const auto &member = data.as_Member();
+        return expression(member.base) && member_operation(member.key, span, op);
     }
     auto resolve_target(const Expression &target) -> bool {
         if (target.data.is_Identifier())
@@ -459,12 +474,11 @@ class BodyCompiler {
                     constant(Value::Boolean(true), link.span);
                 }
             } else if (link.data.is_Member()) {
-                if (!expression(link.data.as_Member().key))
+                const auto op = deleting   ? Op::ResolveProperty
+                                : for_call ? Op::LoadPropertyForCall
+                                           : Op::LoadProperty;
+                if (!member_operation(link.data.as_Member().key, link.span, op))
                     return false;
-                emit(deleting   ? Op::ResolveProperty
-                     : for_call ? Op::LoadPropertyForCall
-                                : Op::LoadProperty,
-                     link.span);
                 if (deleting)
                     emit(Op::DeleteReference, link.span);
             } else if (link.data.is_Private() && !deleting) {
@@ -1295,7 +1309,8 @@ class BodyCompiler {
             script_.source().clone(), rstd::move(instructions_), rstd::move(constants_),
             rstd::move(slots_), optimize, function_environment_, rstd::move(handlers_),
             suspension_mode_, usize(iterator_slots_),
-            managed_scopes_ || retains_script_ ? Some(Script(script_)) : None<Script>());
+            managed_scopes_ || retains_script_ ? Some(Script(script_)) : None<Script>(),
+            rstd::move(named_properties_));
         if (code.is_err())
             return Err(code.unwrap_err());
         return Ok(Some(code.unwrap()));

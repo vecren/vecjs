@@ -321,6 +321,7 @@ class Script {
     auto same_identity(const Script &other) const -> bool {
         return Rc<Storage>::ptr_eq(data_, other.data_);
     }
+    auto storage_identity() const -> const void * { return data_.get(); }
     auto source() const -> const Source & { return data_->source; }
     auto expression(ExpressionId id) const -> const Expression & {
         return data_->expressions[id.index];

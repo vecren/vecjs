@@ -508,6 +508,7 @@ struct EnvironmentSlot {
     rstd::uint64_t generation{1};
     Option<EnvironmentRecord> environment;
     bool marked{};
+    bool linked{};
 };
 
 class RootData {
@@ -543,6 +544,7 @@ struct HeapStorage {
     Vec<RootData> scoped_roots;
     usize root_scope_depth{};
     Vec<ActiveRootSource> active_roots;
+    rstd::uint64_t binding_layout_version{1};
 
     HeapStorage() {
         static rstd::uint64_t next_id = 1;
@@ -554,6 +556,16 @@ struct HeapStorage {
     void account_allocation(usize bytes) {
         bytes_until_collection =
             bytes < bytes_until_collection ? bytes_until_collection - bytes : usize();
+    }
+
+    void invalidate_binding_links() {
+        if (++binding_layout_version == 0)
+            rstd::panic("binding layout version exhausted");
+    }
+
+    void binding_layout_changed(EnvironmentId id) {
+        if (environments[id.slot].linked)
+            invalidate_binding_links();
     }
 
     auto root(RootData value) -> usize {
@@ -749,11 +761,20 @@ class OrdinaryDataSlot {
     friend class Heap;
 };
 
+class DeclarativeBindingSlot {
+    EnvironmentId environment_;
+    DeclarativeBindingPosition position_;
+
+    DeclarativeBindingSlot(EnvironmentId environment, DeclarativeBindingPosition position)
+        : environment_(environment), position_(position) {}
+    friend class Heap;
+};
+
 struct EnvironmentBindingLookup {
     Option<EnvironmentId> outer;
     Option<ObjectId> object;
     bool with_environment{};
-    bool has_binding{};
+    Option<DeclarativeBindingSlot> binding;
 };
 
 class Heap {
@@ -1352,17 +1373,26 @@ class Heap {
         return Ok(record->is_Object() ? Some(ObjectEnvironmentRecord(record->as_Object().record))
                                       : None<ObjectEnvironmentRecord>());
     }
-    auto lookup_environment_binding(EnvironmentId id, const JsString &name) const
+    auto binding_layout_version() const -> rstd::uint64_t {
+        return storage_->binding_layout_version;
+    }
+    auto lookup_environment_binding(EnvironmentId id, const JsString &name, bool link = false)
         -> Result<EnvironmentBindingLookup, HeapError> {
-        const auto *record = rstd_try(storage_->resolve(id));
-        if (record->is_Object()) {
-            const auto &object = record->as_Object().record;
+        auto &storage = *storage_.get();
+        auto &slot = storage.environments[rstd_try(storage.environment_index(id))];
+        const auto &record = *slot.environment;
+        if (record.is_Object()) {
+            const auto &object = record.as_Object().record;
             return Ok(EnvironmentBindingLookup{object.outer, Some(ObjectId(object.object)),
-                                               object.with_environment});
+                                               object.with_environment, None()});
         }
-        const auto &declarative = record->as_Declarative().record;
-        return Ok(EnvironmentBindingLookup{declarative.outer(), None(), false,
-                                           declarative.has(name)});
+        if (link)
+            slot.linked = true;
+        const auto &declarative = record.as_Declarative().record;
+        auto binding = declarative.find_binding(name).map([id](DeclarativeBindingPosition position) {
+            return DeclarativeBindingSlot(id, position);
+        });
+        return Ok(EnvironmentBindingLookup{declarative.outer(), None(), false, binding});
     }
     auto function_environment(EnvironmentId id) const -> Result<Option<EnvironmentId>, HeapError> {
         for (;;) {
@@ -1443,8 +1473,10 @@ class Heap {
                         bool deletable = false) -> Result<rstd::empty, EnvironmentError> {
         auto *record = rstd_try(declarative_environment(id).map_err(
             [](HeapError e) { return EnvironmentError::Storage(e); }));
-        return record->create(rstd::move(name), mutable_, strict, deletable)
-            .map_err([](BindingError e) { return EnvironmentError::Binding(e); });
+        auto result = record->create(rstd::move(name), mutable_, strict, deletable);
+        if (result.is_ok())
+            storage_.get()->binding_layout_changed(id);
+        return result.map_err([](BindingError e) { return EnvironmentError::Binding(e); });
     }
     auto create_import_binding(EnvironmentId id, JsString name, EnvironmentId target,
                                JsString target_name) -> Result<rstd::empty, EnvironmentError> {
@@ -1452,9 +1484,11 @@ class Heap {
             [](HeapError e) { return EnvironmentError::Storage(e); }));
         auto *record = rstd_try(declarative_environment(id).map_err(
             [](HeapError e) { return EnvironmentError::Storage(e); }));
-        return record
-            ->create_import(rstd::move(name), ImportTarget{target, rstd::move(target_name)})
-            .map_err([](BindingError e) { return EnvironmentError::Binding(e); });
+        auto result =
+            record->create_import(rstd::move(name), ImportTarget{target, rstd::move(target_name)});
+        if (result.is_ok())
+            storage_.get()->binding_layout_changed(id);
+        return result.map_err([](BindingError e) { return EnvironmentError::Binding(e); });
     }
     auto initialize_binding(EnvironmentId id, const JsString &name, Value value)
         -> Result<rstd::empty, EnvironmentError> {
@@ -1466,26 +1500,43 @@ class Heap {
             return EnvironmentError::Binding(e);
         });
     }
-    auto get_binding(EnvironmentId id, const JsString &name) const
+  private:
+    auto read_binding(EnvironmentId id, const JsString &name,
+                      Option<DeclarativeBindingPosition> position) const
         -> Result<Value, EnvironmentError> {
         Vec<ImportTarget> visited;
-        JsString current_name(name);
+        JsString target_name;
+        const JsString *current_name = &name;
         for (;;) {
             auto *record = rstd_try(declarative_environment(id).map_err(
                 [](HeapError e) { return EnvironmentError::Storage(e); }));
-            auto binding = rstd_try(record->get(current_name).map_err([](BindingError e) {
-                return EnvironmentError::Binding(e);
-            }));
+            auto binding = rstd_try((position.is_some() ? record->get(*position, *current_name)
+                                                       : record->get(*current_name))
+                                        .map_err([](BindingError e) {
+                                            return EnvironmentError::Binding(e);
+                                        }));
             if (binding.is_Direct())
                 return Ok(rstd::move(binding.as_Direct().value));
             for (const auto &entry : visited)
-                if (entry.environment == id && entry.name == current_name)
+                if (entry.environment == id && entry.name == *current_name)
                     return Err(EnvironmentError::Binding(BindingError::CyclicImport));
-            visited.push(ImportTarget{id, current_name});
+            visited.push(ImportTarget{id, *current_name});
             auto target = rstd::move(binding.as_Indirect().target);
             id = target.environment;
-            current_name = rstd::move(target.name);
+            target_name = rstd::move(target.name);
+            current_name = &target_name;
+            position = None();
         }
+    }
+
+  public:
+    auto get_binding(EnvironmentId id, const JsString &name) const
+        -> Result<Value, EnvironmentError> {
+        return read_binding(id, name, None());
+    }
+    auto get_binding(DeclarativeBindingSlot slot, const JsString &name) const
+        -> Result<Value, EnvironmentError> {
+        return read_binding(slot.environment_, name, Some(slot.position_));
     }
     auto set_binding(EnvironmentId id, const JsString &name, Value value, bool strict)
         -> Result<rstd::empty, EnvironmentError> {
@@ -1493,12 +1544,21 @@ class Heap {
             [](HeapError e) { return EnvironmentError::Storage(e); }));
         auto *record = rstd_try(declarative_environment(id).map_err(
             [](HeapError e) { return EnvironmentError::Storage(e); }));
-        return record->set(name, rstd::move(value), strict).map_err([](BindingError e) {
+        auto count = record->binding_count();
+        auto result = record->set(name, rstd::move(value), strict);
+        if (record->binding_count() != count)
+            storage_.get()->binding_layout_changed(id);
+        return result.map_err([](BindingError e) {
             return EnvironmentError::Binding(e);
         });
     }
     auto delete_binding(EnvironmentId id, const JsString &name) -> Result<bool, HeapError> {
-        return Ok(rstd_try(declarative_environment(id))->delete_binding(name));
+        auto *record = rstd_try(declarative_environment(id));
+        auto count = record->binding_count();
+        bool removed = record->delete_binding(name);
+        if (record->binding_count() != count)
+            storage_.get()->binding_layout_changed(id);
+        return Ok(removed);
     }
     auto live_environments() const -> usize {
         usize count;
@@ -3500,10 +3560,13 @@ class Heap {
             slot.marked = false;
         }
         usize live_environment_bytes{};
+        bool reclaimed_linked_environment = false;
         storage.next_environment = storage.environments.len();
         for (usize i{}; i < storage.environments.len(); ++i) {
             auto &slot = storage.environments[i];
             if (slot.environment.is_some() && !slot.marked) {
+                reclaimed_linked_environment |= slot.linked;
+                slot.linked = false;
                 slot.environment = None();
                 if (slot.generation != ~rstd::uint64_t(0))
                     ++slot.generation;
@@ -3514,6 +3577,8 @@ class Heap {
                 storage.next_environment = i;
             slot.marked = false;
         }
+        if (reclaimed_linked_environment)
+            storage.invalidate_binding_links();
         const auto growth_budget = (live_object_bytes + live_environment_bytes) / usize(2);
         storage.bytes_until_collection = growth_budget > HeapStorage::minimum_collection_budget
                                              ? growth_budget
