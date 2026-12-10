@@ -122,6 +122,13 @@ class Frame {
 
     void drop() { value_slot(--stack_top_).release_owned_payload(); }
 
+    template <class Context>
+    auto discard_fused_result(Context &context) -> Result<rstd::empty, Diagnostic> {
+        rstd_try(context.tick_fused_step(code_->instructions()[pc_++].span));
+        drop();
+        return Ok(rstd::empty{});
+    }
+
     void truncate_stack(usize top) {
         while (stack_top_ > top)
             drop();
@@ -262,6 +269,40 @@ class Frame {
         return Ok(Completion::normal());
     }
 
+    template <class Context>
+    auto update_reference(Context &context, const Instruction &instruction)
+        -> Result<Completion, Diagnostic> {
+        const auto span = instruction.span;
+        auto previous = rstd_try(context.load_reference(reference(), span));
+        if (previous.abrupt())
+            return Ok(rstd::move(previous).into_completion());
+        push(rstd::move(previous).take_value());
+        const bool increment = (instruction.flags & 1u) != 0;
+        const bool prefix = (instruction.flags & 2u) != 0;
+        auto &current = value_slot(stack_top_ - usize(1));
+        if (current.is_Number()) {
+            auto next = Value::Number(operators::update_number(current.as_Number().value,
+                                                               increment));
+            auto stored = rstd_try(context.store_reference(reference(), next, span));
+            if (stored.abrupt())
+                return Ok(rstd::move(stored));
+            if (prefix)
+                current = rstd::move(next);
+        } else {
+            auto numeric = rstd_try(context.to_numeric(operand(usize(1)), span));
+            if (numeric.abrupt())
+                return Ok(rstd::move(numeric));
+            auto next = context.update_numeric(*numeric.value(), increment);
+            auto stored = rstd_try(context.store_reference(reference(), next, span));
+            if (stored.abrupt())
+                return Ok(rstd::move(stored));
+            replace_operands(usize(1),
+                             prefix ? rstd::move(next) : rstd::move(numeric).take_value());
+        }
+        (void)references_.pop();
+        return Ok(Completion::normal());
+    }
+
     template <class Context> auto dispatch(Context &context) -> Result<Completion, Diagnostic> {
         const auto instructions = code_->instructions();
         const auto slots = code_->slots();
@@ -275,17 +316,43 @@ class Frame {
             case Op::Constant:
                 push(code_->constants()[argument]);
                 break;
+            case Op::AddSlotConstantDrop: {
+                if (initialized_[argument] && slots[argument].kind != SlotKind::Const) {
+                    auto &target = value_slot(argument);
+                    const auto &rhs = code_->constants()[instructions[pc_].operand];
+                    const bool numbers = target.is_Number() && rhs.is_Number();
+                    const bool strings = target.is_String() && rhs.is_String();
+                    if ((numbers || strings) && context.try_charge_fused_steps(4)) {
+                        if (numbers)
+                            operators::apply_number_binary(Punctuator::Plus, target,
+                                                           rhs.as_Number().value);
+                        else
+                            operators::try_string_add(Punctuator::Plus, target, rhs);
+                        pc_ += usize(4);
+                        break;
+                    }
+                }
+                [[fallthrough]];
+            }
             case Op::LoadSlot:
                 if (!initialized_[argument])
                     return Ok(context.uninitialized_local(slots[argument].name));
                 push(value_slot(argument));
                 break;
+            case Op::StoreSlotDrop:
             case Op::StoreSlot:
                 if (!initialized_[argument])
                     return Ok(context.uninitialized_local(slots[argument].name));
                 if (slots[argument].kind == SlotKind::Const)
                     return Ok(context.immutable_local(slots[argument].name));
+                if (instruction.op == Op::StoreSlotDrop && context.try_charge_fused_steps(1)) {
+                    value_slot(argument) = pop();
+                    ++pc_;
+                    break;
+                }
                 value_slot(argument) = operand(usize(1));
+                if (instruction.op == Op::StoreSlotDrop)
+                    rstd_try(discard_fused_result(context));
                 break;
             case Op::InitSlot:
                 if (initialized_[argument])
@@ -309,15 +376,24 @@ class Frame {
                 break;
             }
             case Op::ResolveName:
+            case Op::ResolveBindingUpdateDrop:
             case Op::ResolveBinding: {
-                auto result = rstd_try(instruction.op == Op::ResolveBinding
-                                           ? context.resolve_binding(*code_, argument, span)
-                                           : context.resolve_name(
+                auto result = rstd_try(instruction.op == Op::ResolveName
+                                           ? context.resolve_name(
                                                  code_->constants()[argument].as_String().value,
-                                                 span));
+                                                 span)
+                                           : context.resolve_binding(*code_, argument, span));
                 if (result.is_Abrupt())
                     return Ok(rstd::move(result.as_Abrupt().completion));
                 references_.push(rstd::move(result.as_Reference().value));
+                if (instruction.op == Op::ResolveBindingUpdateDrop) {
+                    const auto &update = instructions[pc_++];
+                    rstd_try(context.tick_fused_step(update.span));
+                    auto completion = rstd_try(update_reference(context, update));
+                    if (completion.abrupt())
+                        return Ok(rstd::move(completion));
+                    rstd_try(discard_fused_result(context));
+                }
                 break;
             }
             case Op::ResolveProperty:
@@ -365,12 +441,15 @@ class Frame {
             case Op::DropReference:
                 (void)references_.pop();
                 break;
+            case Op::StoreReferenceDrop:
             case Op::StoreReference: {
                 auto result =
                     rstd_try(context.store_reference(reference(), operand(usize(1)), span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 (void)references_.pop();
+                if (instruction.op == Op::StoreReferenceDrop)
+                    rstd_try(discard_fused_result(context));
                 break;
             }
             case Op::DeleteReference: {
@@ -382,34 +461,9 @@ class Frame {
                 break;
             }
             case Op::UpdateReference: {
-                auto previous = rstd_try(context.load_reference(reference(), span));
-                if (previous.abrupt())
-                    return Ok(rstd::move(previous).into_completion());
-                push(rstd::move(previous).take_value());
-                const bool increment = (instruction.flags & 1u) != 0;
-                const bool prefix = (instruction.flags & 2u) != 0;
-                auto &current = value_slot(stack_top_ - usize(1));
-                if (current.is_Number()) {
-                    auto next = Value::Number(operators::update_number(current.as_Number().value,
-                                                                       increment));
-                    auto stored = rstd_try(context.store_reference(reference(), next, span));
-                    if (stored.abrupt())
-                        return Ok(rstd::move(stored));
-                    if (prefix)
-                        current = rstd::move(next);
-                    (void)references_.pop();
-                    break;
-                }
-                auto numeric = rstd_try(context.to_numeric(operand(usize(1)), span));
-                if (numeric.abrupt())
-                    return Ok(rstd::move(numeric));
-                auto next = context.update_numeric(*numeric.value(), increment);
-                auto stored = rstd_try(context.store_reference(reference(), next, span));
-                if (stored.abrupt())
-                    return Ok(rstd::move(stored));
-                replace_operands(usize(1),
-                                 prefix ? rstd::move(next) : rstd::move(numeric).take_value());
-                (void)references_.pop();
+                auto completion = rstd_try(update_reference(context, instruction));
+                if (completion.abrupt())
+                    return Ok(rstd::move(completion));
                 break;
             }
             case Op::LoadName:
@@ -606,6 +660,21 @@ class Frame {
                 replace_operands(usize(1), rstd::move(result).take_value());
                 break;
             }
+            case Op::CompareJumpIfFalse: {
+                const auto &left = operand(usize(2));
+                const auto &right = operand(usize(1));
+                if (left.is_Number() && right.is_Number() && context.try_charge_fused_steps(1)) {
+                    const auto &branch = instructions[pc_++];
+                    const auto operation = static_cast<Punctuator>(argument.to_primitive());
+                    const bool condition = operators::compare_numbers(
+                        operation, left.as_Number().value, right.as_Number().value);
+                    stack_top_ = stack_top_ - usize(2);
+                    if (!condition)
+                        jump(context, branch.operand);
+                    break;
+                }
+            }
+                [[fallthrough]];
             case Op::Binary:
             case Op::Compound: {
                 auto operation = static_cast<Punctuator>(argument.to_primitive());
@@ -638,6 +707,7 @@ class Frame {
                 replace_operands(usize(2), rstd::move(result).take_value());
                 break;
             }
+            case Op::UpdateSlotDrop:
             case Op::UpdateSlot: {
                 if (!initialized_[argument])
                     return Ok(context.uninitialized_local(slots[argument].name));
@@ -650,18 +720,25 @@ class Frame {
                     auto &slot = target.as_Number().value;
                     auto previous = slot;
                     auto next = operators::update_number(previous, increment);
+                    if (instruction.op == Op::UpdateSlotDrop && context.try_charge_fused_steps(1)) {
+                        slot = next;
+                        ++pc_;
+                        break;
+                    }
                     slot = next;
                     push(Value::Number(prefix ? next : previous));
-                    break;
+                } else {
+                    auto result = rstd_try(context.to_numeric(target, span));
+                    if (result.abrupt())
+                        return Ok(rstd::move(result));
+                    auto next = context.update_numeric(*result.value(), increment);
+                    if (slots[argument].kind == SlotKind::Const)
+                        return Ok(context.immutable_local(slots[argument].name));
+                    target = next;
+                    push(prefix ? rstd::move(next) : rstd::move(result).take_value());
                 }
-                auto result = rstd_try(context.to_numeric(target, span));
-                if (result.abrupt())
-                    return Ok(rstd::move(result));
-                auto next = context.update_numeric(*result.value(), increment);
-                if (slots[argument].kind == SlotKind::Const)
-                    return Ok(context.immutable_local(slots[argument].name));
-                target = next;
-                push(prefix ? rstd::move(next) : rstd::move(result).take_value());
+                if (instruction.op == Op::UpdateSlotDrop)
+                    rstd_try(discard_fused_result(context));
                 break;
             }
             case Op::Jump:

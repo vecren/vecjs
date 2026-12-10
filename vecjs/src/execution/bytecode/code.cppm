@@ -100,6 +100,12 @@ enum class Op {
     LoadBinding,
     LoadBindingForCall,
     ResolveBinding,
+    AddSlotConstantDrop,
+    CompareJumpIfFalse,
+    StoreSlotDrop,
+    StoreReferenceDrop,
+    UpdateSlotDrop,
+    ResolveBindingUpdateDrop,
 };
 
 struct Instruction {
@@ -274,9 +280,16 @@ constexpr InstructionInfo instruction_info[] = {
     {"LoadBindingForCall"_str, Operand::Binding, usize(0), usize(2)},
     {"ResolveBinding"_str, Operand::Binding, usize(0), usize(0), InstructionInfo::Flow::Next,
      usize(0), usize(1)},
+    {"AddSlotConstantDrop"_str, Operand::Slot, usize(0), usize(0)},
+    {"CompareJumpIfFalse"_str, Operand::Binary, usize(2), usize(0), InstructionInfo::Flow::Branch},
+    {"StoreSlotDrop"_str, Operand::Slot, usize(1), usize(0)},
+    {"StoreReferenceDrop"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Next,
+     usize(1)},
+    {"UpdateSlotDrop"_str, Operand::UpdateSlot, usize(0), usize(0)},
+    {"ResolveBindingUpdateDrop"_str, Operand::Binding, usize(0), usize(0)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::ResolveBinding) + 1);
+              static_cast<unsigned>(Op::ResolveBindingUpdateDrop) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -860,16 +873,21 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
     return Ok(maximum);
 }
 
-auto optimize_instructions(Vec<Instruction> instructions, slice<Value> constants)
-    -> Vec<Instruction> {
-    const auto length = instructions.len();
+auto branch_targets(slice<Instruction> instructions) -> Vec<bool> {
     Vec<bool> targeted;
-    targeted.resize(length, false);
+    targeted.resize(instructions.len(), false);
     for (auto instruction : instructions) {
         auto flow = instruction_info[static_cast<unsigned>(instruction.op)].flow;
         if (has_jump_target(flow))
             targeted[instruction.operand] = true;
     }
+    return targeted;
+}
+
+auto optimize_instructions(Vec<Instruction> instructions, slice<Value> constants)
+    -> Vec<Instruction> {
+    const auto length = instructions.len();
+    const auto targeted = branch_targets(instructions.as_slice());
 
     Vec<bool> removed;
     removed.resize(length, false);
@@ -950,6 +968,90 @@ auto optimize_instructions(Vec<Instruction> instructions, slice<Value> constants
     return output;
 }
 
+auto is_comparison(usize operand) -> bool {
+    switch (static_cast<Punctuator>(operand.to_primitive())) {
+    case Punctuator::Less:
+    case Punctuator::LessEqual:
+    case Punctuator::Greater:
+    case Punctuator::GreaterEqual:
+    case Punctuator::Equal:
+    case Punctuator::NotEqual:
+    case Punctuator::StrictEqual:
+    case Punctuator::StrictNotEqual:
+        return true;
+    default:
+        return false;
+    }
+}
+
+auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> void {
+    const auto length = instructions.len();
+    auto boundary = branch_targets(instructions.as_slice());
+    for (const auto &handler : table.entries) {
+        boundary[handler.begin] = true;
+        boundary[handler.target] = true;
+        if (handler.end < length)
+            boundary[handler.end] = true;
+        if (handler.is_finally() && handler.finally_end < length)
+            boundary[handler.finally_end] = true;
+    }
+
+    for (usize pc{}; pc + usize(1) < length; ++pc) {
+        auto &first = instructions[pc];
+        const auto &second = instructions[pc + usize(1)];
+        auto last = pc + usize(1);
+        Op fused;
+        switch (first.op) {
+        case Op::LoadSlot:
+            if (length - pc < usize(5) || second.op != Op::Constant)
+                continue;
+            if (const auto &compound = instructions[pc + usize(2)];
+                compound.op != Op::Compound ||
+                compound.operand != usize(static_cast<unsigned>(Punctuator::PlusAssign)))
+                continue;
+            if (const auto &store = instructions[pc + usize(3)];
+                store.op != Op::StoreSlot || store.operand != first.operand)
+                continue;
+            last = pc + usize(4);
+            fused = Op::AddSlotConstantDrop;
+            break;
+        case Op::Binary:
+            if (second.op != Op::JumpIfFalse || !is_comparison(first.operand))
+                continue;
+            fused = Op::CompareJumpIfFalse;
+            break;
+        case Op::StoreSlot:
+            fused = Op::StoreSlotDrop;
+            break;
+        case Op::StoreReference:
+            fused = Op::StoreReferenceDrop;
+            break;
+        case Op::UpdateSlot:
+            fused = Op::UpdateSlotDrop;
+            break;
+        case Op::ResolveBinding:
+            if (length - pc < usize(3) || second.op != Op::UpdateReference)
+                continue;
+            last = pc + usize(2);
+            fused = Op::ResolveBindingUpdateDrop;
+            break;
+        default:
+            continue;
+        }
+        if (fused != Op::CompareJumpIfFalse && instructions[last].op != Op::Drop)
+            continue;
+
+        auto next = pc + usize(1);
+        while (next <= last && !boundary[next] &&
+               instructions[next].scope_depth == first.scope_depth)
+            ++next;
+        if (next > last) {
+            first.op = fused;
+            pc = last;
+        }
+    }
+}
+
 } // namespace vecjs::bytecode
 
 export namespace vecjs::bytecode {
@@ -1008,6 +1110,8 @@ class Code {
                                       slots.as_slice(), handler_table, suspension, iterator_slots,
                                       parsed, named_properties.as_slice(), binding_names.len()));
         }
+        if (optimize)
+            mark_fusions(instructions, handler_table);
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                 rstd::move(constants), rstd::move(slots), maximum,
                                 needs_function_environment, rstd::move(handler_table), suspension,

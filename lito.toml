@@ -10,8 +10,8 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 ligraph = { version = "0.1.0" }
 liunicode = "0.1.0"
-vecjs = { path = "vecjs" }
-vecjs-host = { path = "vecjs-host" }
+vecjs = { path = "vecjs", version = "0.1.0" }
+vecjs-host = { path = "vecjs-host", version = "0.1.0" }
 rstd-std = "0.1.5"
 rstd-parse = "0.1.5"
 rstd-json = "0.1.5"

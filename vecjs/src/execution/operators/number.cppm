@@ -9,6 +9,27 @@ inline auto update_number(double value, bool increment) -> double {
     return value + (increment ? 1 : -1);
 }
 
+inline auto compare_numbers(Punctuator op, double left, double right) -> bool {
+    switch (op) {
+    case Punctuator::Equal:
+    case Punctuator::StrictEqual:
+        return left == right;
+    case Punctuator::NotEqual:
+    case Punctuator::StrictNotEqual:
+        return left != right;
+    case Punctuator::Less:
+        return left < right;
+    case Punctuator::Greater:
+        return left > right;
+    case Punctuator::LessEqual:
+        return left <= right;
+    case Punctuator::GreaterEqual:
+        return left >= right;
+    default:
+        rstd::panic("invalid number comparison");
+    }
+}
+
 inline auto assignment_operation(Punctuator op) -> Punctuator {
     switch (op) {
     case Punctuator::PlusAssign:
@@ -63,23 +84,13 @@ inline void apply_number_binary(Punctuator op, Value &left, double right) {
         return;
     case Punctuator::Equal:
     case Punctuator::StrictEqual:
-        left = Value::Boolean(value == right);
-        return;
     case Punctuator::NotEqual:
     case Punctuator::StrictNotEqual:
-        left = Value::Boolean(value != right);
-        return;
     case Punctuator::Less:
-        left = Value::Boolean(value < right);
-        return;
     case Punctuator::Greater:
-        left = Value::Boolean(value > right);
-        return;
     case Punctuator::LessEqual:
-        left = Value::Boolean(value <= right);
-        return;
     case Punctuator::GreaterEqual:
-        left = Value::Boolean(value >= right);
+        left = Value::Boolean(compare_numbers(op, value, right));
         return;
     default:
         break;

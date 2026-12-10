@@ -2957,6 +2957,12 @@ class Runtime {
             ++runtime.bytecode_stats_.instructions;
             return Ok(rstd::empty{});
         }
+        auto tick_fused_step(Span span) -> Result<rstd::empty, Diagnostic> {
+            return runtime.tick(span);
+        }
+        auto try_charge_fused_steps(rstd::uint64_t count) -> bool {
+            return runtime.try_charge_fused_steps(count);
+        }
         auto uninitialized_local(const JsString &name) -> Completion {
             return runtime.binding_error(binding_failure(BindingError::Uninitialized, name));
         }
@@ -3376,6 +3382,13 @@ class Runtime {
                 Diagnostic{DiagnosticKind::ResourceLimit, span, "execution limit exceeded"_str});
         ++steps_;
         return Ok(rstd::empty{});
+    }
+    auto try_charge_fused_steps(rstd::uint64_t count) -> bool {
+        if (agent_.control.is_some() || depth_ >= options_.max_depth || steps_ > options_.max_steps ||
+            count > options_.max_steps - steps_)
+            return false;
+        steps_ += count;
+        return true;
     }
     auto tick_many(Span span, rstd::uint64_t count) -> Result<rstd::empty, Diagnostic> {
         if (agent_.control.is_some()) {
