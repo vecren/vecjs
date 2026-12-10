@@ -11,6 +11,13 @@ export namespace vecjs::builtins::uri {
 inline auto handles(NativeFunction function) -> bool {
     return function >= NativeFunction::EncodeURI && function <= NativeFunction::DecodeURIComponent;
 }
+inline auto convert(NativeFunction function, const JsString &input) {
+    bool component = function == NativeFunction::EncodeURIComponent ||
+                     function == NativeFunction::DecodeURIComponent;
+    return function == NativeFunction::EncodeURI || function == NativeFunction::EncodeURIComponent
+               ? vecjs::uri::encode(input, component)
+               : vecjs::uri::decode(input, component);
+}
 template <class Context>
 auto invoke(Context &context, NativeFunction function, slice<Value> args, Span span)
     -> Result<Completion, Diagnostic> {
@@ -18,12 +25,7 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
     auto converted = rstd_try(coercion::to_string(context, input.value(), span));
     if (converted.abrupt())
         return Ok(rstd::move(converted));
-    bool component = function == NativeFunction::EncodeURIComponent ||
-                     function == NativeFunction::DecodeURIComponent;
-    auto result =
-        function == NativeFunction::EncodeURI || function == NativeFunction::EncodeURIComponent
-            ? vecjs::uri::encode(converted.value()->as_String().value, component)
-            : vecjs::uri::decode(converted.value()->as_String().value, component);
+    auto result = convert(function, converted.value()->as_String().value);
     if (result.is_err())
         return Ok(context.uri_error("URI malformed"_str));
     return normal(Value::String(result.unwrap()));

@@ -4,6 +4,7 @@ module;
 export module vecjs:execution.operators;
 export import :execution.coercion;
 export import :execution.operators.number;
+export import :execution.operators.string;
 export import :parse.token;
 import :core.value.number;
 import rstd;
@@ -85,6 +86,8 @@ auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
         apply_number_binary(op, left, right.as_Number().value);
         return normal(rstd::move(left));
     }
+    if (try_string_add(op, left, right))
+        return normal(rstd::move(left));
     if (op == Punctuator::StrictEqual || op == Punctuator::StrictNotEqual) {
         bool result = strict_equal(left, right);
         return normal(Value::Boolean(op == Punctuator::StrictEqual ? result : !result));

@@ -18,7 +18,16 @@ enum class NormalizationForm { NFC, NFD, NFKC, NFKD };
 class JsString {
     Rc<Vec<u16>> units_;
 
-    explicit JsString(Vec<u16> units) : units_(make_rc<Vec<u16>>(rstd::move(units))) {}
+    explicit JsString(Vec<u16> units)
+        : units_(make_rc<Vec<u16>, rstd::rc::StoragePolicy::Embed>(rstd::move(units))) {}
+
+    static auto concat_units(slice<u16> prefix, slice<u16> suffix) -> JsString {
+        Vec<u16> result;
+        result.reserve(prefix.len() + suffix.len());
+        result.extend_from_slice(prefix);
+        result.extend_from_slice(suffix);
+        return from_units(rstd::move(result));
+    }
 
   public:
     JsString() = default;
@@ -72,11 +81,11 @@ class JsString {
 
     auto substring(usize start, usize end) const -> JsString {
         rstd_assert(start <= end && end <= length());
-        Vec<u16> result;
-        result.reserve(end - start);
-        for (auto i = start; i < end; ++i)
-            result.push(u16(at(i)));
-        return from_units(rstd::move(result));
+        if (start == end)
+            return {};
+        if (start == usize() && end == length())
+            return *this;
+        return from_units(Vec<u16>::from(units().subslice(start, end - start)));
     }
     auto code_point_at(usize index) const -> rstd::uint32_t {
         auto first = at(index).to_primitive();
@@ -197,13 +206,26 @@ class JsString {
     }
 
     auto concat(const JsString &other) const -> JsString {
-        Vec<u16> result;
-        result.reserve(length() + other.length());
-        for (auto unit : units())
-            result.push(u16(unit));
-        for (auto unit : other.units())
-            result.push(u16(unit));
-        return from_units(rstd::move(result));
+        auto prefix = units();
+        auto suffix = other.units();
+        if (prefix.is_empty())
+            return other;
+        if (suffix.is_empty())
+            return *this;
+        return concat_units(prefix, suffix);
+    }
+
+    void append(const JsString &other) {
+        auto suffix = other.units();
+        if (suffix.is_empty())
+            return;
+        auto prefix = units();
+        if (prefix.is_empty())
+            *this = other;
+        else if (this != &other && units_.is_unique())
+            units_.get()->extend_from_slice(suffix);
+        else
+            *this = concat_units(prefix, suffix);
     }
 
     // Host display replaces isolated surrogates; language values retain them.

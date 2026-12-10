@@ -11,6 +11,7 @@ import :execution.enumeration.state;
 import :execution.interpreter.request;
 import :execution.interpreter.suspension;
 import :execution.operators.number;
+import :execution.operators.string;
 import :core.array.iterator.record;
 import :parse.ast;
 import rstd;
@@ -560,6 +561,10 @@ class Frame {
                 if (left.is_Number() && rhs.is_Number()) {
                     operators::apply_number_binary(operation, left, rhs.as_Number().value);
                     stack_top_ = right;
+                    break;
+                }
+                if (operators::try_string_add(operation, left, rhs)) {
+                    drop();
                     break;
                 }
                 auto result = rstd_try(context.binary(operation, left, rhs, span));

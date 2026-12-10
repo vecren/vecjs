@@ -42,6 +42,18 @@ class DeclarativeBindingPosition {
     friend class DeclarativeRecord;
 };
 
+class DeclarativeBindingSlot {
+    EnvironmentId environment_;
+    DeclarativeBindingPosition position_;
+
+    DeclarativeBindingSlot(EnvironmentId environment, DeclarativeBindingPosition position)
+        : environment_(environment), position_(position) {}
+    friend class Heap;
+
+  public:
+    auto environment() const -> EnvironmentId { return environment_; }
+};
+
 class DeclarativeRecord {
     struct Binding {
         JsString name;
@@ -70,6 +82,20 @@ class DeclarativeRecord {
         if (binding.import_target.is_some())
             return Ok(BindingValue::Indirect(ImportTarget(*binding.import_target)));
         return Ok(BindingValue::Direct(Value(binding.value)));
+    }
+    auto matches(DeclarativeBindingPosition position, const JsString &name) const -> bool {
+        return position.index_ < bindings_.len() && bindings_[position.index_].name == name;
+    }
+    static auto write(Binding &binding, Value value, bool strict)
+        -> Result<rstd::empty, BindingError> {
+        if (!binding.initialized)
+            return Err(BindingError::Uninitialized);
+        if (!binding.mutable_) {
+            if (strict || binding.strict)
+                return Err(BindingError::Immutable);
+        } else
+            binding.value = rstd::move(value);
+        return Ok(rstd::empty{});
     }
 
   public:
@@ -138,9 +164,7 @@ class DeclarativeRecord {
     }
     auto get(DeclarativeBindingPosition position, const JsString &name) const
         -> Result<BindingValue, BindingError> {
-        if (position.index_ >= bindings_.len() || !(bindings_[position.index_].name == name))
-            return Err(BindingError::Missing);
-        return read(bindings_[position.index_]);
+        return matches(position, name) ? read(bindings_[position.index_]) : get(name);
     }
     auto set(const JsString &name, Value value, bool strict) -> Result<rstd::empty, BindingError> {
         auto found = index(name);
@@ -150,15 +174,13 @@ class DeclarativeRecord {
             (void)create(name, true, false, true).unwrap();
             return initialize(name, rstd::move(value));
         }
-        auto &binding = bindings_[*found];
-        if (!binding.initialized)
-            return Err(BindingError::Uninitialized);
-        if (!binding.mutable_) {
-            if (strict || binding.strict)
-                return Err(BindingError::Immutable);
-        } else
-            binding.value = rstd::move(value);
-        return Ok(rstd::empty{});
+        return write(bindings_[*found], rstd::move(value), strict);
+    }
+    auto set(DeclarativeBindingPosition position, const JsString &name, Value value, bool strict)
+        -> Result<rstd::empty, BindingError> {
+        if (matches(position, name))
+            return write(bindings_[position.index_], rstd::move(value), strict);
+        return set(name, rstd::move(value), strict);
     }
     auto delete_binding(const JsString &name) -> bool {
         auto found = index(name);

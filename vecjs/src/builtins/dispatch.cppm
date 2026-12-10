@@ -51,6 +51,83 @@ auto invoke_numeric(Context &context, const NumericBuiltin &function, slice<Valu
     return math::invoke_numeric(context, function, arguments, span);
 }
 
+inline auto accepts_primitive_constructor(NativeFunction function, const Value *first,
+                                          bool constructing) -> bool {
+    if (!first || function == NativeFunction::Boolean)
+        return true;
+    return !first->is_Object() &&
+           (!first->is_Symbol() || (function == NativeFunction::String && !constructing));
+}
+
+inline auto primitive_constructor_value(NativeFunction function, const Value *first) -> Value {
+    if (function == NativeFunction::Boolean)
+        return Value::Boolean(first && first->to_boolean());
+    if (function == NativeFunction::Number) {
+        if (!first)
+            return Value::Number(0);
+        return Value::Number(first->is_BigInt() ? first->as_BigInt().value.to_double()
+                                                : coercion::primitive_number(*first));
+    }
+    if (!first)
+        return Value::String(JsString{});
+    return Value::String(first->is_Symbol() ? first->as_Symbol().value.descriptive_string()
+                                            : coercion::primitive_string(*first));
+}
+
+// Matched signatures cannot invoke user code. The caller enters before executing the kernel.
+template <class Enter, class Fallback>
+auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Value> args, Span span,
+                      Enter &&enter, Fallback &&fallback) -> Result<ValueResult, Diagnostic> {
+    const auto *first = args.is_empty() ? nullptr : &args[usize()];
+    switch (function) {
+    case NativeFunction::Boolean:
+    case NativeFunction::Number:
+    case NativeFunction::String:
+        if (accepts_primitive_constructor(function, first, false))
+            return enter([&](auto &) {
+                return Ok(ValueResult::normal(primitive_constructor_value(function, first)));
+            });
+        break;
+    case NativeFunction::StringFromCharCode:
+        for (const auto &argument : args)
+            if (!argument.is_Number())
+                return fallback();
+        return enter([&](auto &context) { return string_factory::from_char_codes(context, args, span); });
+    case NativeFunction::StringSubstring: {
+        const auto *last = args.len() < usize(2) ? nullptr : &args[usize(1)];
+        if (receiver.is_String() && (!first || first->is_Number() || first->is_Undefined()) &&
+            (!last || last->is_Number() || last->is_Undefined())) {
+            return enter([&](auto &) {
+                const auto &input = receiver.as_String().value;
+                const auto start = first && first->is_Number()
+                                       ? number::to_integer(first->as_Number().value)
+                                       : 0;
+                const auto end = last && last->is_Number()
+                                     ? number::to_integer(last->as_Number().value)
+                                     : static_cast<double>(input.length().to_primitive());
+                return Ok(ValueResult::normal(Value::String(string::substring(input, start, end))));
+            });
+        }
+        break;
+    }
+    case NativeFunction::EncodeURI:
+    case NativeFunction::EncodeURIComponent:
+    case NativeFunction::DecodeURI:
+    case NativeFunction::DecodeURIComponent:
+        if (first && first->is_String())
+            return enter([&](auto &context) -> Result<ValueResult, Diagnostic> {
+                auto result = uri::convert(function, first->as_String().value);
+                if (result.is_err())
+                    return Ok(context.uri_error("URI malformed"_str));
+                return Ok(ValueResult::normal(Value::String(rstd::move(result).unwrap())));
+            });
+        break;
+    default:
+        break;
+    }
+    return fallback();
+}
+
 template <class Context>
 auto to_object(Context &context, Value value, Span) -> Result<Completion, Diagnostic> {
     if (value.is_Object())
@@ -409,28 +486,24 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
     if (function == NativeFunction::Boolean || function == NativeFunction::Number ||
         function == NativeFunction::String) {
         Value primitive;
-        auto fallback = PrototypeIntrinsic::Boolean;
-        if (function == NativeFunction::Boolean)
-            primitive = Value::Boolean(first.to_boolean());
-        else if (function == NativeFunction::Number) {
-            auto converted = rstd_try(args.is_empty() ? normal(Value::Number(0))
-                                                      : coercion::to_numeric(context, first, span));
+        const auto fallback = function == NativeFunction::Boolean ? PrototypeIntrinsic::Boolean
+                              : function == NativeFunction::Number ? PrototypeIntrinsic::Number
+                                                                   : PrototypeIntrinsic::String;
+        auto *argument = args.is_empty() ? nullptr : &first;
+        if (accepts_primitive_constructor(function, argument, !new_target.is_Undefined())) {
+            primitive = primitive_constructor_value(function, argument);
+        } else if (function == NativeFunction::Number) {
+            auto converted = rstd_try(coercion::to_numeric(context, first, span));
             if (converted.abrupt())
                 return Ok(rstd::move(converted));
             primitive = converted.value()->is_BigInt()
                             ? Value::Number(converted.value()->as_BigInt().value.to_double())
                             : *converted.value();
-            fallback = PrototypeIntrinsic::Number;
         } else {
-            auto converted =
-                rstd_try(args.is_empty() ? normal(Value::String(JsString{}))
-                         : new_target.is_Undefined() && first.is_Symbol()
-                             ? normal(Value::String(first.as_Symbol().value.descriptive_string()))
-                             : coercion::to_string(context, first, span));
+            auto converted = rstd_try(coercion::to_string(context, first, span));
             if (converted.abrupt())
                 return Ok(rstd::move(converted));
             primitive = *converted.value();
-            fallback = PrototypeIntrinsic::String;
         }
         if (new_target.is_Undefined())
             return normal(primitive);

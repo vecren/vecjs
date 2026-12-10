@@ -13,6 +13,19 @@ export namespace vecjs::builtins::string_factory {
 inline auto handles(NativeFunction function) -> bool {
     return function >= NativeFunction::StringFromCharCode && function <= NativeFunction::StringRaw;
 }
+inline auto code_unit(double value) -> u16 {
+    return u16(static_cast<rstd::uint16_t>(number::to_uint32(value)));
+}
+template <class Context>
+auto from_char_codes(Context &context, slice<Value> args, Span span)
+    -> Result<ValueResult, Diagnostic> {
+    Vec<u16> units;
+    for (const auto &value : args) {
+        rstd_try(context.tick(span));
+        units.push(code_unit(value.as_Number().value));
+    }
+    return Ok(ValueResult::normal(Value::String(JsString::from_units(rstd::move(units)))));
+}
 template <class Context>
 auto invoke(Context &context, NativeFunction function, slice<Value> args, Span span)
     -> Result<Completion, Diagnostic> {
@@ -28,7 +41,7 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
                 return Ok(rstd::move(converted));
             auto number = converted.value()->as_Number().value;
             if (function == NativeFunction::StringFromCharCode) {
-                units.push(u16(static_cast<rstd::uint16_t>(number::to_uint32(number))));
+                units.push(code_unit(number));
             } else {
                 if (!(number >= 0 && number <= 0x10ffff &&
                       f64(number).trunc().to_primitive() == number))
@@ -108,6 +121,14 @@ auto require_global_regexp(Context &context, Value search, Span span)
 }
 inline auto clamp_index(double value, double length) -> usize {
     return usize(static_cast<rstd::size_t>(value < 0 ? 0 : value > length ? length : value));
+}
+inline auto substring(const JsString &value, double position, double end) -> JsString {
+    const auto count = static_cast<double>(value.length().to_primitive());
+    auto start = clamp_index(position, count);
+    auto finish = clamp_index(end, count);
+    if (finish < start)
+        rstd::swap(start, finish);
+    return value.substring(start, finish);
 }
 template <class Context>
 auto regexp_method(Context &context, Value receiver, Value pattern, WellKnownSymbol symbol,
@@ -528,14 +549,12 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
                 return Ok(rstd::move(last));
             end = last.value()->as_Number().value;
         }
-        bool slice = function == NativeFunction::StringSlice;
-        auto start = clamp_index(slice && position < 0 ? count + position : position, count);
-        auto finish = clamp_index(slice && end < 0 ? count + end : end, count);
-        if (finish < start) {
-            if (slice)
-                return normal(Value::String(JsString{}));
-            rstd::swap(start, finish);
-        }
+        if (function == NativeFunction::StringSubstring)
+            return normal(Value::String(substring(value, position, end)));
+        auto start = clamp_index(position < 0 ? count + position : position, count);
+        auto finish = clamp_index(end < 0 ? count + end : end, count);
+        if (finish < start)
+            return normal(Value::String(JsString{}));
         return normal(Value::String(value.substring(start, finish)));
     }
     if (function == NativeFunction::StringAt && position < 0)
