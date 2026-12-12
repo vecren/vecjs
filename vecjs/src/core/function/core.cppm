@@ -724,6 +724,16 @@ class NumericBuiltin {
   private:
     Unary unary_{};
     Binary binary_{};
+    struct NumberCall {
+        Unary unary;
+        Binary binary;
+        double first;
+        double second;
+
+        inline auto invoke() const -> double {
+            return binary ? binary(first, second) : unary(first);
+        }
+    };
 
   public:
     explicit NumericBuiltin(Unary function) : unary_(function) {}
@@ -732,13 +742,18 @@ class NumericBuiltin {
     auto unary() const -> Unary { return unary_; }
     auto binary() const -> Binary { return binary_; }
     inline auto arity() const -> unsigned { return binary_ ? 2 : 1; }
+    inline auto match_numbers(slice<Value> arguments) const -> Option<NumberCall> {
+        if (arguments.len() < usize(arity()) || !arguments[usize()].is_Number() ||
+            (binary_ && !arguments[usize(1)].is_Number()))
+            return None<NumberCall>();
+        return Some(NumberCall{unary_, binary_, arguments[usize()].as_Number().value,
+                               binary_ ? arguments[usize(1)].as_Number().value : 0.0});
+    }
     inline auto accepts_numbers(slice<Value> arguments) const -> bool {
-        return arguments.len() >= usize(arity()) && arguments[usize()].is_Number() &&
-               (!binary_ || arguments[usize(1)].is_Number());
+        return match_numbers(arguments).is_some();
     }
     inline auto invoke_numbers(slice<Value> arguments) const -> double {
-        const auto first = arguments[usize()].as_Number().value;
-        return binary_ ? binary_(first, arguments[usize(1)].as_Number().value) : unary_(first);
+        return match_numbers(arguments).unwrap().invoke();
     }
 };
 

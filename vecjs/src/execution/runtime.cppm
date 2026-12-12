@@ -2066,31 +2066,22 @@ class Runtime {
             return true;
         }
     };
-    auto check_bytecode_native(RealmId realm, Span span) -> Result<rstd::empty, Diagnostic> {
-        if (!try_charge_steps(1)) [[unlikely]]
-            rstd_try(tick(span));
+    inline auto check_bytecode_native(RealmId realm, Span span) -> Result<rstd::empty, Diagnostic> {
+        if (owns_realm(realm) && try_charge_steps(1))
+            return Ok(rstd::empty{});
+        return check_bytecode_native_slow(realm, span);
+    }
+    auto check_bytecode_native_slow(RealmId realm, Span span) -> Result<rstd::empty, Diagnostic> {
+        rstd_try(tick(span));
         if (!owns_realm(realm)) [[unlikely]]
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "function Realm does not belong to this Runtime"_str});
         return Ok(rstd::empty{});
     }
-    auto call_bytecode_native(Value &callee, const Value &receiver, slice<Value> arguments,
-                              Span span, NativeFunction function, const Option<RealmId> &created_in,
-                              const Option<NumericBuiltin> &numeric) -> Result<bool, Diagnostic> {
-        if (numeric.is_some() && numeric->accepts_numbers(arguments)) {
-            rstd_try(check_bytecode_native(created_in.is_some() ? *created_in : realm_id(), span));
-            DepthGuard depth(depth_);
-            callee.replace_Number(numeric->invoke_numbers(arguments));
-            return Ok(false);
-        }
-        return call_bytecode_primitive(callee, receiver, arguments, span, function, created_in,
-                                       numeric);
-    }
-    auto call_bytecode_primitive(Value &callee, const Value &receiver, slice<Value> arguments,
-                                 Span span, NativeFunction function,
-                                 const Option<RealmId> &created_in,
-                                 const Option<NumericBuiltin> &numeric)
-        -> Result<bool, Diagnostic> {
+    [[gnu::noinline]] auto call_bytecode_primitive(
+        Value &callee, const Value &receiver, slice<Value> arguments, Span span,
+        NativeFunction function, const Option<RealmId> &created_in,
+        const Option<NumericBuiltin> &numeric) -> Result<bool, Diagnostic> {
         auto enter = [&](auto operation) -> Result<bool, Diagnostic> {
             const auto realm = created_in.is_some() ? *created_in : realm_id();
             rstd_try(check_bytecode_native(realm, span));
@@ -2185,24 +2176,44 @@ class Runtime {
         auto target = CallTarget::Other(Callable::ECMAScript(FunctionCode(code)));
         return call_bytecode_fallback(callee, receiver, arguments, span, &target);
     }
+    struct BytecodeCall {
+        Runtime &runtime;
+        Value &callee;
+        const Value &receiver;
+        slice<Value> arguments;
+        Span span;
+
+        [[gnu::always_inline]] auto native(NativeFunction function, const Option<RealmId> &created_in,
+                                           const Option<NumericBuiltin> &numeric)
+            -> Result<bool, Diagnostic> {
+            if (numeric.is_some()) {
+                if (auto call = numeric->match_numbers(arguments); call.is_some()) {
+                    const auto realm = created_in.is_some() ? *created_in : runtime.realm_id();
+                    rstd_try(runtime.check_bytecode_native(realm, span));
+                    DepthGuard depth(runtime.depth_);
+                    callee.replace_Number(call->invoke());
+                    return Ok(false);
+                }
+            }
+            return runtime.call_bytecode_primitive(callee, receiver, arguments, span, function,
+                                                   created_in, numeric);
+        }
+        auto function(const FunctionCode &code) -> Result<bool, Diagnostic> {
+            return runtime.call_bytecode_function(code, callee, receiver, arguments, span);
+        }
+        auto other(CallTarget target) -> Result<bool, Diagnostic> {
+            return runtime.call_bytecode_fallback(callee, receiver, arguments, span, &target);
+        }
+        auto invalid(HeapError) -> Result<bool, Diagnostic> {
+            return runtime.call_bytecode_fallback(callee, receiver, arguments, span);
+        }
+    };
     auto call_bytecode(Value &callee, const Value &receiver, slice<Value> arguments, Span span)
         -> Result<bool, Diagnostic> {
         if (heap_.collection_due()) [[unlikely]]
             return call_bytecode_fallback(callee, receiver, arguments, span);
-        return heap_.select_call_target(
-            callee,
-            [&](NativeFunction function, const Option<RealmId> &created_in,
-                const Option<NumericBuiltin> &numeric) {
-                return call_bytecode_native(callee, receiver, arguments, span, function, created_in,
-                                            numeric);
-            },
-            [&](const FunctionCode &code) {
-                return call_bytecode_function(code, callee, receiver, arguments, span);
-            },
-            [&](CallTarget target) {
-                return call_bytecode_fallback(callee, receiver, arguments, span, &target);
-            },
-            [&](HeapError) { return call_bytecode_fallback(callee, receiver, arguments, span); });
+        return heap_.select_call_target(callee,
+                                        BytecodeCall{*this, callee, receiver, arguments, span});
     }
     auto invoke(Value callee, Value receiver, slice<Value> arguments, Span span,
                 Value new_target = {}, CallTarget *prepared_target = nullptr)
@@ -2307,9 +2318,8 @@ class Runtime {
             if (!owns_realm(realm))
                 return Err(Diagnostic{DiagnosticKind::HostError, span,
                                       "function Realm does not belong to this Runtime"_str});
-            if (native.numeric->accepts_numbers(arguments))
-                return Ok(Completion::normal(
-                    Value::Number(native.numeric->invoke_numbers(arguments))));
+            if (auto call = native.numeric->match_numbers(arguments); call.is_some())
+                return Ok(Completion::normal(Value::Number(call->invoke())));
             NativeContextGuard restore(*this, realm);
             OperationContext context{*this};
             return builtins::invoke_numeric(context, *native.numeric, arguments, span);
@@ -2955,6 +2965,29 @@ class Runtime {
                                             runtime.context_.strict(), allow_unresolvable,
                                             destination, receiver, span);
         }
+        [[gnu::always_inline]] auto try_load_linked_property(
+            const Value &base, const bytecode::NamedProperty &property,
+            const Heap::NamedPropertyLink &link, Value &destination, Value *receiver,
+            rstd::uint64_t binding_steps) -> bool {
+            ObjectId object;
+            rstd::uint64_t steps;
+            if (!runtime.named_property_target(base, property, object, steps))
+                return false;
+            auto write = [&](const Value &value, auto depth) {
+                if (!try_charge_instructions(1, binding_steps + steps + depth))
+                    return false;
+                if (receiver)
+                    *receiver = base;
+                destination = value;
+                return true;
+            };
+            return runtime.heap_.try_load_named_property(object, link, write);
+        }
+        auto try_load_slot_method(const Value &base, const bytecode::Code &code, usize field,
+                                  Value &callee, Value &receiver) -> bool {
+            return try_load_linked_property(base, code.named_property(field),
+                                            bytecode_links(code).field(field), callee, &receiver, 0);
+        }
         auto try_load_binding(const bytecode::Code &code, usize binding, Value &destination,
                               Value *receiver, const usize *field) -> bytecode::BindingLoad {
             using bytecode::BindingLoad;
@@ -2963,21 +2996,10 @@ class Runtime {
             const auto linked = binding_environment().borrow_binding(binding_start(), site);
             if (!linked.value)
                 return BindingLoad::Miss;
-            ObjectId object;
-            rstd::uint64_t steps;
-            if (field && runtime.named_property_target(*linked.value, code.named_property(*field),
-                                                        object, steps)) {
-                auto write = [&](const Value &value, auto depth) {
-                    if (!try_charge_instructions(1, linked.steps + steps + depth))
-                        return false;
-                    if (receiver)
-                        *receiver = *linked.value;
-                    destination = value;
-                    return true;
-                };
-                if (runtime.heap_.try_load_named_property(object, sites.field(*field), write))
-                    return BindingLoad::Property;
-            }
+            if (field && try_load_linked_property(*linked.value, code.named_property(*field),
+                                                  sites.field(*field), destination, receiver,
+                                                  linked.steps))
+                return BindingLoad::Property;
             if (!try_charge_fused_steps(linked.steps))
                 return BindingLoad::Miss;
             if (receiver && !field)

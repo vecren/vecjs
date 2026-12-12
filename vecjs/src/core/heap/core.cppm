@@ -1095,41 +1095,54 @@ class Heap {
     }
 
   private:
-    template <class Native, class Function, class Other, class Invalid>
-    auto resolve_call_target(ObjectId id, Native &on_native, Function &on_function,
-                             Other &on_other, Invalid &on_invalid) const {
+    template <class Visitor>
+    auto resolve_call_target(const ObjectId *object_id, Visitor &visitor) const {
+        if (!object_id)
+            return visitor.other(CallTarget::NotCallable());
+        const auto id = *object_id;
         auto resolved = storage_->resolve(id);
         if (resolved.is_err())
-            return on_invalid(resolved.unwrap_err());
+            return visitor.invalid(resolved.unwrap_err());
         const auto *object = resolved.unwrap();
         if (object->data.is_Proxy()) {
             const auto &proxy = object->data.as_Proxy().value;
-            return on_other(proxy.callable ? CallTarget::Proxy(proxy) : CallTarget::NotCallable());
+            return visitor.other(proxy.callable ? CallTarget::Proxy(proxy)
+                                                : CallTarget::NotCallable());
         }
         if (object->callable.is_none())
-            return on_other(CallTarget::NotCallable());
+            return visitor.other(CallTarget::NotCallable());
         const auto &callable = *object->callable;
         if (callable.is_ECMAScript())
-            return on_function(callable.as_ECMAScript().code);
+            return visitor.function(callable.as_ECMAScript().code);
         if (callable.is_Native() && callable.as_Native().function != NativeFunction::Closure) {
             const auto &native = callable.as_Native();
             storage_->native_link(id) = {id, native.function, native.realm, native.numeric};
-            return on_native(native.function, native.realm, native.numeric);
+            return visitor.native(native.function, native.realm, native.numeric);
         }
-        return on_other(CallTarget::Other(callable));
+        return visitor.other(CallTarget::Other(callable));
     }
 
   public:
+    template <class Visitor>
+    inline auto select_call_target(const Value &callee, Visitor &&visitor) const {
+        const auto *id = callee.is_Object() ? &callee.as_Object().id : nullptr;
+        if (id && id->heap != 0) {
+            const auto &link = storage_->native_link(*id);
+            if (link.id == *id)
+                return visitor.native(link.function, link.realm, link.numeric);
+        }
+        return resolve_call_target(id, visitor);
+    }
     template <class Native, class Function, class Other, class Invalid>
-    inline auto select_call_target(const Value &callee, Native &&on_native, Function &&on_function,
-                                   Other &&on_other, Invalid &&on_invalid) const {
-        if (!callee.is_Object())
-            return on_other(CallTarget::NotCallable());
-        const auto id = callee.as_Object().id;
-        const auto &link = storage_->native_link(id);
-        if (id.heap != 0 && link.id == id)
-            return on_native(link.function, link.realm, link.numeric);
-        return resolve_call_target(id, on_native, on_function, on_other, on_invalid);
+    auto select_call_target(const Value &callee, Native &&on_native, Function &&on_function,
+                            Other &&on_other, Invalid &&on_invalid) const {
+        struct Visitor {
+            Native &native;
+            Function &function;
+            Other &other;
+            Invalid &invalid;
+        };
+        return select_call_target(callee, Visitor{on_native, on_function, on_other, on_invalid});
     }
     auto call_target(const Value &callee) const -> Result<CallTarget, HeapError> {
         return select_call_target(

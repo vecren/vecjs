@@ -106,8 +106,10 @@ enum class Op {
     StoreReferenceDrop,
     UpdateSlotDrop,
     ResolveBindingUpdateDrop,
+    ResolveBindingUpdate,
     CompareSlotJumpIfFalse,
     BinaryConstant,
+    LoadSlotMethod,
     LoadBindingProperty,
     LoadBindingMethod,
 };
@@ -292,8 +294,10 @@ constexpr InstructionInfo instruction_info[] = {
      usize(1)},
     {"UpdateSlotDrop"_str, Operand::UpdateSlot, usize(0), usize(0)},
     {"ResolveBindingUpdateDrop"_str, Operand::Binding, usize(0), usize(0)},
+    {"ResolveBindingUpdate"_str, Operand::Binding, usize(0), usize(1)},
     {"CompareSlotJumpIfFalse"_str, Operand::Slot, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"BinaryConstant"_str, Operand::Constant, usize(1), usize(1)},
+    {"LoadSlotMethod"_str, Operand::Slot, usize(0), usize(2)},
     {"LoadBindingProperty"_str, Operand::Binding, usize(0), usize(1)},
     {"LoadBindingMethod"_str, Operand::Binding, usize(0), usize(2)},
 };
@@ -1084,11 +1088,21 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> 
 
     for (usize pc(1); pc < length; ++pc) {
         const auto op = instructions[pc].op;
+        if (op == Op::UpdateReference) {
+            auto &binding = instructions[pc - usize(1)];
+            if (binding.op == Op::ResolveBinding && adjacent(pc))
+                binding.op = Op::ResolveBindingUpdate;
+            continue;
+        }
         if (op == Op::LoadNamedProperty || op == Op::LoadNamedPropertyForCall) {
+            if (!adjacent(pc))
+                continue;
             auto &base = instructions[pc - usize(1)];
-            if (base.op == Op::LoadBinding && adjacent(pc))
+            if (base.op == Op::LoadBinding)
                 base.op = op == Op::LoadNamedProperty ? Op::LoadBindingProperty
                                                       : Op::LoadBindingMethod;
+            else if (base.op == Op::LoadSlot && op == Op::LoadNamedPropertyForCall)
+                base.op = Op::LoadSlotMethod;
             continue;
         }
         if ((op != Op::Binary && op != Op::CompareJumpIfFalse) || !adjacent(pc))

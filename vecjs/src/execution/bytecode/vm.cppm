@@ -915,6 +915,24 @@ class Frame {
                 locals[argument.to_primitive()] = Value{};
                 initialized[argument.to_primitive()] = false;
                 break;
+            case Op::ResolveBindingUpdate: {
+                const auto flags = instructions[pc_].flags;
+                double result;
+                auto update = [&](double &number, rstd::uint64_t lookup_steps) {
+                    if (!context.try_charge_instructions(1, lookup_steps))
+                        return false;
+                    const auto previous = number;
+                    number = operators::update_number(previous, (flags & 1u) != 0);
+                    result = (flags & 2u) != 0 ? number : previous;
+                    return true;
+                };
+                if (context.try_update_number(*code_, argument, update)) {
+                    push(Value::Number(result));
+                    ++pc_;
+                    break;
+                }
+                [[fallthrough]];
+            }
             case Op::ResolveName:
             case Op::ResolveBindingUpdateDrop:
             case Op::ResolveBinding: {
@@ -973,6 +991,20 @@ class Frame {
                     } else {
                         rstd_try(discard_fused_result(context));
                     }
+                }
+                break;
+            }
+            case Op::LoadSlotMethod: {
+                const auto *base = read_slot(argument);
+                if (!base) [[unlikely]]
+                    return Ok(context.uninitialized_local(slots[argument].name));
+                if (context.try_load_slot_method(*base, *code_, cursor[1].operand,
+                                                 value_slot(stack_top_),
+                                                 value_slot(stack_top_ + usize(1)))) {
+                    ++pc_;
+                    stack_top_ += usize(2);
+                } else {
+                    push(*base);
                 }
                 break;
             }
