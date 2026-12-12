@@ -12,6 +12,7 @@ import :execution.interpreter.request;
 import :execution.interpreter.suspension;
 import :execution.operators.number;
 import :execution.operators.string;
+import :execution.operators.strict;
 import :core.array.iterator.record;
 import :parse.ast;
 import rstd;
@@ -877,12 +878,15 @@ class Frame {
                                   rstd::uint64_t counted, rstd::uint64_t folded) {
             const bool numbers = left.is_Number() && right.is_Number();
             const bool strings = op == Punctuator::Plus && left.is_String() && right.is_String();
-            if ((!numbers && !strings) || !context.try_charge_instructions(counted, folded))
+            if ((!numbers && !strings && !operators::is_strict_comparison(op)) ||
+                !context.try_charge_instructions(counted, folded))
                 return false;
             if (numbers)
                 operators::apply_number_binary(op, left, right.as_Number().value);
-            else
+            else if (strings)
                 operators::try_string_add(op, left, right);
+            else
+                left.replace_Boolean(operators::strict_comparison(op, left, right));
             return true;
         };
         while (pc_ < instructions.len()) {
@@ -1209,6 +1213,11 @@ class Frame {
                 if (left.is_Number() && rhs.is_Number()) {
                     operators::apply_number_binary(operation, left, rhs.as_Number().value);
                     stack_top_ = right;
+                    break;
+                }
+                if (operators::is_strict_comparison(operation)) {
+                    left.replace_Boolean(operators::strict_comparison(operation, left, rhs));
+                    drop();
                     break;
                 }
                 if (operators::try_string_add(operation, left, rhs)) {

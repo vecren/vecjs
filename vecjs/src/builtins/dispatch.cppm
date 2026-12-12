@@ -59,26 +59,33 @@ inline auto accepts_primitive_constructor(NativeFunction function, const Value *
            (!first->is_Symbol() || (function == NativeFunction::String && !constructing));
 }
 
-inline auto primitive_constructor_value(NativeFunction function, const Value *first) -> Value {
-    if (function == NativeFunction::Boolean)
-        return Value::Boolean(first && first->to_boolean());
-    if (function == NativeFunction::Number) {
-        if (!first)
-            return Value::Number(0);
-        return Value::Number(first->is_BigInt() ? first->as_BigInt().value.to_double()
-                                                : coercion::primitive_number(*first));
+inline void write_primitive_constructor(Value &result, NativeFunction function, const Value *first) {
+    if (function == NativeFunction::Boolean) {
+        result.replace_Boolean(first && first->to_boolean());
+    } else if (function == NativeFunction::Number) {
+        result.replace_Number(!first ? 0.0
+                              : first->is_BigInt() ? first->as_BigInt().value.to_double()
+                                                   : coercion::primitive_number(*first));
+    } else if (!first) {
+        result.replace_String(JsString{});
+    } else {
+        result.replace_String(first->is_Symbol() ? first->as_Symbol().value.descriptive_string()
+                                                 : coercion::primitive_string(*first));
     }
-    if (!first)
-        return Value::String(JsString{});
-    return Value::String(first->is_Symbol() ? first->as_Symbol().value.descriptive_string()
-                                            : coercion::primitive_string(*first));
+}
+
+inline auto primitive_constructor_value(NativeFunction function, const Value *first) -> Value {
+    Value result;
+    write_primitive_constructor(result, function, first);
+    return result;
 }
 
 // Matched signatures cannot invoke user code. The caller enters before executing the kernel.
 template <class Enter, class Fallback, class Finish>
-auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Value> args, Span span,
-                      Enter &&enter, Fallback &&fallback, Finish finish)
-    -> Result<decltype(finish(Value{})), Diagnostic> {
+auto invoke_primitive_into(Value &result, NativeFunction function, const Value &receiver,
+                           slice<Value> args, Span span, Enter &&enter, Fallback &&fallback,
+                           Finish finish)
+    -> Result<decltype(finish()), Diagnostic> {
     const auto *first = args.is_empty() ? nullptr : &args[usize()];
     switch (function) {
     case NativeFunction::Boolean:
@@ -86,7 +93,8 @@ auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Valu
     case NativeFunction::String:
         if (accepts_primitive_constructor(function, first, false))
             return enter([&](auto &) {
-                return Ok(finish(primitive_constructor_value(function, first)));
+                write_primitive_constructor(result, function, first);
+                return Ok(finish());
             });
         break;
     case NativeFunction::StringFromCharCode:
@@ -94,7 +102,10 @@ auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Valu
             if (!argument.is_Number())
                 return fallback();
         return enter([&](auto &context) {
-            return string_factory::from_char_codes(context, args, span, finish);
+            return string_factory::with_char_codes(context, args, span, [&](JsString value) {
+                result.replace_String(rstd::move(value));
+                return finish();
+            });
         });
     case NativeFunction::StringSubstring: {
         const auto *last = args.len() < usize(2) ? nullptr : &args[usize(1)];
@@ -108,7 +119,8 @@ auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Valu
                 const auto end = last && last->is_Number()
                                      ? number::to_integer(last->as_Number().value)
                                      : static_cast<double>(input.length().to_primitive());
-                return Ok(finish(Value::String(string::substring(input, start, end))));
+                result.replace_String(string::substring(input, start, end));
+                return Ok(finish());
             });
         }
         break;
@@ -118,17 +130,27 @@ auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Valu
     case NativeFunction::DecodeURI:
     case NativeFunction::DecodeURIComponent:
         if (first && first->is_String())
-            return enter([&](auto &context) -> Result<decltype(finish(Value{})), Diagnostic> {
-                auto result = uri::convert(function, first->as_String().value);
-                if (result.is_err())
+            return enter([&](auto &context) -> Result<decltype(finish()), Diagnostic> {
+                auto converted = uri::convert(function, first->as_String().value);
+                if (converted.is_err())
                     return Ok(context.uri_error("URI malformed"_str));
-                return Ok(finish(Value::String(rstd::move(result).unwrap())));
+                result.replace_String(rstd::move(converted).unwrap());
+                return Ok(finish());
             });
         break;
     default:
         break;
     }
     return fallback();
+}
+
+template <class Enter, class Fallback, class Finish>
+auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Value> args, Span span,
+                      Enter &&enter, Fallback &&fallback, Finish finish)
+    -> Result<decltype(finish(Value{})), Diagnostic> {
+    Value result;
+    return invoke_primitive_into(result, function, receiver, args, span, enter, fallback,
+                                 [&] { return finish(rstd::move(result)); });
 }
 
 template <class Enter, class Fallback>
@@ -500,7 +522,7 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
                                                                    : PrototypeIntrinsic::String;
         auto *argument = args.is_empty() ? nullptr : &first;
         if (accepts_primitive_constructor(function, argument, !new_target.is_Undefined())) {
-            primitive = primitive_constructor_value(function, argument);
+            write_primitive_constructor(primitive, function, argument);
         } else if (function == NativeFunction::Number) {
             auto converted = rstd_try(coercion::to_numeric(context, first, span));
             if (converted.abrupt())

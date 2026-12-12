@@ -2094,16 +2094,12 @@ class Runtime {
             return operation(context);
         };
         // Keep the callee rooted in its operand slot until the operation finishes.
-        auto finish = [&](Value &&value) {
-            callee = rstd::move(value);
-            return false;
-        };
         auto fallback = [&] {
             auto owned = CallTarget::Native(function, created_in, numeric);
             return call_bytecode_fallback(callee, receiver, arguments, span, &owned);
         };
-        return builtins::invoke_primitive(function, receiver, arguments, span, enter, fallback,
-                                          finish);
+        return builtins::invoke_primitive_into(callee, function, receiver, arguments, span, enter,
+                                               fallback, [] { return false; });
     }
     static auto finish_bytecode_call(Value &destination, Completion &&result) -> bool {
         const bool thrown = result.kind() == CompletionKind::Throw;

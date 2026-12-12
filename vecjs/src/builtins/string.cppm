@@ -17,17 +17,24 @@ inline auto code_unit(double value) -> u16 {
     return u16(static_cast<rstd::uint16_t>(number::to_uint32(value)));
 }
 template <class Context, class Finish>
-auto from_char_codes(Context &context, slice<Value> args, Span span, Finish finish)
-    -> Result<decltype(finish(Value{})), Diagnostic> {
+auto with_char_codes(Context &context, slice<Value> args, Span span, Finish finish)
+    -> Result<decltype(finish(JsString{})), Diagnostic> {
     Vec<u16> units;
     for (const auto &value : args) {
         rstd_try(context.tick(span));
         auto unit = code_unit(value.as_Number().value);
         if (args.len() == usize(1))
-            return Ok(finish(Value::String(JsString::from_code_unit(unit))));
+            return Ok(finish(JsString::from_code_unit(unit)));
         units.push(rstd::move(unit));
     }
-    return Ok(finish(Value::String(JsString::from_units(rstd::move(units)))));
+    return Ok(finish(JsString::from_units(rstd::move(units))));
+}
+template <class Context, class Finish>
+auto from_char_codes(Context &context, slice<Value> args, Span span, Finish finish)
+    -> Result<decltype(finish(Value{})), Diagnostic> {
+    return with_char_codes(context, args, span, [&](JsString value) {
+        return finish(Value::String(rstd::move(value)));
+    });
 }
 template <class Context>
 auto from_char_codes(Context &context, slice<Value> args, Span span)
