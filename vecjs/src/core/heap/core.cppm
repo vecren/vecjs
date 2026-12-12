@@ -280,6 +280,16 @@ class ObjectProperties {
         return None();
     }
     auto operator[](usize position) const -> const Property & { return *entries_[position]; }
+    auto borrow_data_value(usize position, rstd::uint64_t version) const -> const Value * {
+        if (version != layout_version_)
+            return nullptr;
+        const auto &property = *entries_[position];
+        return property.accessor ? nullptr : &property.value;
+    }
+    auto borrow_writable_value(usize position) -> Value * {
+        auto &property = *entries_[position];
+        return !property.accessor && property.writable ? &property.value : nullptr;
+    }
     template <class Visit> void for_each(Visit &&visit) const {
         for (const auto &entry : entries_)
             if (entry.is_some())
@@ -317,10 +327,10 @@ class ObjectProperties {
         *entries_[position] = rstd::move(property);
     }
     auto write_data_value(usize position, const Value &value) -> bool {
-        auto &property = *entries_[position];
-        if (property.accessor || !property.writable)
+        auto *destination = borrow_writable_value(position);
+        if (!destination)
             return false;
-        property.value = value;
+        *destination = value;
         return true;
     }
     void remove(usize position) {
@@ -346,6 +356,7 @@ struct Object {
     Vec<ArgumentMapping> arguments;
     ObjectData data{ObjectData::Ordinary()};
     bool immutable_prototype{};
+    mutable bool linked_prototype{};
     Option<ClassInstanceElements> instance_elements;
     Vec<PrivateElement> private_elements;
 
@@ -535,14 +546,6 @@ struct ActiveRootSource {
 
 struct HeapStorage {
     static constexpr auto minimum_collection_budget = usize(512 * 1024);
-    static constexpr rstd::size_t named_lookup_count = 128;
-
-    struct NamedLookup {
-        JsString name;
-        ObjectId object{};
-        rstd::uint64_t layout_version{};
-        Option<usize> position;
-    };
 
     rstd::uint64_t id;
     Vec<ObjectSlot> objects;
@@ -556,7 +559,7 @@ struct HeapStorage {
     usize root_scope_depth{};
     Vec<ActiveRootSource> active_roots;
     rstd::uint64_t binding_layout_version{1};
-    mutable NamedLookup named_lookups[named_lookup_count];
+    rstd::uint64_t prototype_path_version{1};
 
     HeapStorage() {
         static rstd::uint64_t next_id = 1;
@@ -568,6 +571,14 @@ struct HeapStorage {
     void account_allocation(usize bytes) {
         bytes_until_collection =
             bytes < bytes_until_collection ? bytes_until_collection - bytes : usize();
+    }
+
+    void invalidate_prototype_paths(Object &object) {
+        if (!object.linked_prototype)
+            return;
+        object.linked_prototype = false;
+        if (++prototype_path_version == 0)
+            rstd::panic("prototype path version exhausted");
     }
 
     void invalidate_binding_links() {
@@ -775,22 +786,6 @@ struct EnvironmentBindingLookup {
 
 class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
-
-    auto find_named_property(ObjectId id, const ObjectProperties &properties,
-                             const PropertyKey &key) const -> Option<usize> {
-        const auto &name = key.string();
-        const auto identity = name.storage_identity();
-        const auto index = ((reinterpret_cast<rstd::size_t>(identity) >> 4) ^
-                            (id.slot.to_primitive() * 17)) % HeapStorage::named_lookup_count;
-        auto &entry = storage_->named_lookups[index];
-        const auto version = properties.layout_version();
-        if (entry.layout_version == version && entry.object == id &&
-            entry.name.storage_identity() == identity)
-            return entry.position;
-        auto position = properties.find(key);
-        entry = {name, id, version, position};
-        return position;
-    }
 
     static auto string_length_value(const JsString &value) -> Value {
         return Value::Number(static_cast<double>(value.length().to_primitive()));
@@ -1423,8 +1418,9 @@ class Heap {
         if (link)
             slot.linked = true;
         const auto &declarative = record.as_Declarative().record;
-        auto binding = declarative.find_binding(name).map([id](DeclarativeBindingPosition position) {
-            return DeclarativeBindingSlot(id, position);
+        const auto version = slot.linked ? storage.binding_layout_version : 0;
+        auto binding = declarative.find_binding(name).map([id, version](auto position) {
+            return DeclarativeBindingSlot(id, position, version);
         });
         return Ok(EnvironmentBindingLookup{declarative.outer(), None(), false, binding});
     }
@@ -1572,6 +1568,46 @@ class Heap {
         -> Result<Value, EnvironmentError> {
         return read_binding(slot.environment_, name, Some(slot.position_));
     }
+    auto borrow_direct_binding(const DeclarativeBindingSlot &slot) const -> const Value * {
+        if (slot.layout_version_ != binding_layout_version())
+            return nullptr;
+        auto record = declarative_environment(slot.environment_);
+        return record.is_ok() ? record.unwrap()->borrow_direct(slot.position_) : nullptr;
+    }
+  private:
+    auto mutable_binding(const DeclarativeBindingSlot &slot) -> Value * {
+        if (slot.layout_version_ != binding_layout_version())
+            return nullptr;
+        auto record = declarative_environment(slot.environment_);
+        return record.is_ok() ? record.unwrap()->borrow_mutable(slot.position_) : nullptr;
+    }
+    auto mutable_binding(const OrdinaryDataSlot &slot) -> Value * {
+        auto found = storage_.get()->resolve(slot.object_);
+        if (found.is_err())
+            return nullptr;
+        auto &object = *found.unwrap();
+        if (!object.data.is_Ordinary() || slot.layout_version_ != object.properties.layout_version())
+            return nullptr;
+        return object.properties.borrow_writable_value(slot.position_);
+    }
+
+  public:
+    // The callbacks must not reenter the heap while a cell is borrowed.
+    template <class Slot, class Update>
+    auto try_update_number(const Slot &slot, Update update) -> bool {
+        auto *value = mutable_binding(slot);
+        return value && value->is_Number() && update(value->as_Number().value);
+    }
+    template <class Slot, class Charge>
+    auto write_direct_binding(const Slot &slot, const Value &value, Charge charge)
+        -> Result<bool, HeapError> {
+        auto *destination = mutable_binding(slot);
+        if (!destination || !charge())
+            return Ok(false);
+        rstd_try(storage_->validate(value));
+        *destination = value;
+        return Ok(true);
+    }
     auto set_binding(EnvironmentId id, const JsString &name, Value value, bool strict)
         -> Result<rstd::empty, EnvironmentError> {
         return set_binding(id, None<DeclarativeBindingPosition>(), name, rstd::move(value), strict);
@@ -1692,10 +1728,9 @@ class Heap {
         if (found.is_err())
             return nullptr;
         const auto &object = *found.unwrap();
-        if (!object.data.is_Ordinary() || object.properties.layout_version() != slot.layout_version_)
+        if (!object.data.is_Ordinary())
             return nullptr;
-        const auto &property = object.properties[slot.position_];
-        return property.accessor ? nullptr : &property.value;
+        return object.properties.borrow_data_value(slot.position_, slot.layout_version_);
     }
     auto write_own_ordinary_data_value(const OrdinaryDataSlot &slot, const Value &value)
         -> Result<Option<bool>, HeapError> {
@@ -1781,9 +1816,10 @@ class Heap {
             if (replacement.accessor || !replacement.writable)
                 (void)object->arguments.remove(*mapping);
         }
-        if (index.is_none())
+        if (index.is_none()) {
+            storage_.get()->invalidate_prototype_paths(*object);
             object->properties.append(rstd::move(replacement));
-        else
+        } else
             object->properties.replace(*index, rstd::move(replacement));
         return Ok(true);
     }
@@ -3236,10 +3272,52 @@ class Heap {
                                     Some(rstd::move(property.setter)), Some(property.enumerable),
                                     Some(property.configurable)});
     }
+
+    class NamedPropertyLink {
+        ObjectId base_{};
+        JsString name_;
+        Option<OrdinaryDataSlot> slot_;
+        rstd::uint64_t steps_{};
+        rstd::uint64_t path_version_{};
+        friend class Heap;
+
+      public:
+        auto steps() const -> rstd::uint64_t { return steps_; }
+    };
+
+    auto borrow_named_property(ObjectId id, const PropertyKey &key,
+                               const NamedPropertyLink &link) const -> const Value * {
+        if (link.base_ != id || link.slot_.is_none() || !key.is_string() ||
+            link.name_.storage_identity() != key.string().storage_identity() ||
+            (link.path_version_ && link.path_version_ != storage_->prototype_path_version))
+            return nullptr;
+        const auto &slot = *link.slot_;
+        auto found = storage_->resolve(slot.object_);
+        if (found.is_err())
+            return nullptr;
+        return found.unwrap()->properties.borrow_data_value(slot.position_, slot.layout_version_);
+    }
+
+    class NamedPropertyRead {
+        ObjectId base_;
+        ObjectId object_;
+        const PropertyKey &key_;
+        NamedPropertyLink *link_;
+        rstd::uint64_t steps_{1};
+        rstd::uint64_t path_version_{};
+        friend class Heap;
+
+      public:
+        NamedPropertyRead(ObjectId base, const PropertyKey &key, NamedPropertyLink &link)
+            : base_(base), object_(base), key_(key), link_(&link) {}
+        auto object() const -> ObjectId { return object_; }
+    };
+
   private:
     template <class Read, class Other>
     auto inspect_property(ObjectId id, const PropertyKey &key, PropertyQuery query, Read read,
-                          Other other) const -> Result<decltype(read(Value{})), HeapError> {
+                          Other other, NamedPropertyRead *path = nullptr) const
+        -> Result<decltype(read(Value{})), HeapError> {
         const auto &object = *rstd_try(storage_.get()->resolve(id));
         const auto &data = object.data;
         const bool named = query == PropertyQuery::ReadNamed && key.is_string();
@@ -3261,17 +3339,24 @@ class Heap {
                 return Ok(read(value.is_some() ? rstd::move(*value) : Value{}));
             }
         }
-        auto index = named ? find_named_property(id, object.properties, key)
-                           : object.properties.find(key);
+        auto index = object.properties.find(key);
         if (index.is_some()) {
             if (query == PropertyQuery::Has)
                 return Ok(other(PropertyLookup::Presence(true)));
             const auto &property = object.properties[*index];
             if (property.accessor)
                 return Ok(other(PropertyLookup::Getter(property.getter)));
-            if (object.arguments.is_empty())
-                return Ok(read(property.value));
-            return Ok(read(property_value(object, property)));
+            if (!object.arguments.is_empty())
+                return Ok(read(property_value(object, property)));
+            if (path && path->link_ && named && !data.is_TypedArray() && !data.is_Arguments()) {
+                auto &link = *path->link_;
+                link.base_ = path->base_;
+                link.name_ = key.string();
+                link.slot_ = Some(OrdinaryDataSlot(id, *index, object.properties.layout_version()));
+                link.steps_ = path->steps_;
+                link.path_version_ = path->path_version_;
+            }
+            return Ok(read(property.value));
         }
         if (!ordinary_named) {
             if (auto property = string_property(object, key); property.is_some()) {
@@ -3279,6 +3364,18 @@ class Heap {
                     return Ok(other(PropertyLookup::Presence(true)));
                 return Ok(read(rstd::move(property->value)));
             }
+        }
+        if (path && object.prototype.is_some()) {
+            if (!ordinary_named)
+                path->link_ = nullptr;
+            if (path->link_) {
+                // Only skipped objects need to invalidate links on shadowing or reparenting.
+                object.linked_prototype = true;
+                if (path->steps_ == 1)
+                    path->path_version_ = storage_->prototype_path_version;
+                ++path->steps_;
+            }
+            path->object_ = *object.prototype;
         }
         return Ok(other(PropertyLookup::Prototype(object.prototype)));
     }
@@ -3294,9 +3391,11 @@ class Heap {
                                 [](PropertyLookup lookup) { return lookup; });
     }
 
+  private:
     // The write callback consumes a borrowed value without re-entering the heap.
     template <class Write>
-    auto load_named_property(ObjectId id, const PropertyKey &key, Write write) const
+    auto load_named_property(ObjectId id, const PropertyKey &key, Write &write,
+                             NamedPropertyRead *path) const
         -> Result<Option<PropertyLookup>, HeapError> {
         return inspect_property(id, key, PropertyQuery::ReadNamed,
                                 [&](auto &&value) -> Option<PropertyLookup> {
@@ -3305,7 +3404,20 @@ class Heap {
                                 },
                                 [](PropertyLookup lookup) {
                                     return Some(rstd::move(lookup));
-                                });
+                                },
+                                path);
+    }
+
+  public:
+    template <class Write>
+    auto load_named_property(ObjectId id, const PropertyKey &key, Write write) const
+        -> Result<Option<PropertyLookup>, HeapError> {
+        return load_named_property(id, key, write, nullptr);
+    }
+    template <class Write>
+    auto load_named_property(NamedPropertyRead &path, Write write) const
+        -> Result<Option<PropertyLookup>, HeapError> {
+        return load_named_property(path.object_, path.key_, write, &path);
     }
     auto get_access(ObjectId id, const PropertyKey &key) const -> Result<PropertyRead, HeapError> {
         for (;;) {
@@ -3432,6 +3544,7 @@ class Heap {
         auto mapping = argument_index(*object, key);
         if (mapping.is_some())
             (void)object->arguments.remove(*mapping);
+        storage_.get()->invalidate_prototype_paths(*object);
         object->properties.remove(*index);
         return Ok(true);
     }
@@ -3462,6 +3575,7 @@ class Heap {
                 break;
             ancestor = parent->prototype;
         }
+        storage_.get()->invalidate_prototype_paths(*object);
         object->prototype = prototype;
         return Ok(true);
     }
@@ -3677,6 +3791,7 @@ class Heap {
         for (usize i{}; i < storage.objects.len(); ++i) {
             auto &slot = storage.objects[i];
             if (slot.object.is_some() && !slot.marked) {
+                storage.invalidate_prototype_paths(*slot.object);
                 slot.object = None();
                 if (slot.generation != ~rstd::uint64_t(0))
                     ++slot.generation;

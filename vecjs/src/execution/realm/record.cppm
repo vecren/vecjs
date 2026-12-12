@@ -7,12 +7,38 @@ export import :execution.realm.id;
 import :builtins.dispatch;
 import :builtins.array.typed;
 import :core.value.number;
+import :execution.bytecode.code;
 import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace vecjs {
 class RealmRecord {
+  public:
+    class BytecodeLinks {
+        const rstd::uint64_t identity_;
+        Vec<GlobalEnvironment::IndexedBinding> bindings_;
+        Vec<Heap::NamedPropertyLink> fields_;
+
+      public:
+        explicit BytecodeLinks(const bytecode::Code &code) : identity_(code.identity()) {
+            bindings_.reserve(code.binding_names().len());
+            while (bindings_.len() < code.binding_names().len())
+                bindings_.emplace_back();
+            fields_.reserve(code.named_property_count());
+            while (fields_.len() < code.named_property_count())
+                fields_.emplace_back();
+        }
+        auto identity() const -> rstd::uint64_t { return identity_; }
+        auto binding(usize index) -> GlobalEnvironment::IndexedBinding & {
+            return bindings_[index];
+        }
+        auto field(usize index) -> Heap::NamedPropertyLink & { return fields_[index]; }
+    };
+
+  private:
+    static constexpr rstd::size_t bytecode_link_count = 64;
+    rstd::rc::Rc<BytecodeLinks> bytecode_links_[bytecode_link_count];
     Heap &heap_;
     usize slot_;
     bool initialized_{};
@@ -157,6 +183,13 @@ class RealmRecord {
     auto iterator_constructor() const -> const Root & { return iterator_constructor_; }
     auto global() const -> const Root & { return global_; }
     auto environment() -> GlobalEnvironment & { return environment_; }
+    auto bytecode_links(const bytecode::Code &code) -> rstd::rc::Rc<BytecodeLinks> {
+        // Active frames retain their links if reentrant execution replaces the entry.
+        auto &entry = bytecode_links_[code.identity() % bytecode_link_count];
+        if (!entry || entry->identity() != code.identity())
+            entry = rstd::rc::make_rc<BytecodeLinks>(code);
+        return entry;
+    }
     auto environment() const -> const GlobalEnvironment & { return environment_; }
     auto eval() const -> const Root & { return eval_; }
     auto error_prototype() const -> const Root & { return error_prototype_; }

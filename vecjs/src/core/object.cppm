@@ -17,6 +17,9 @@ class OrdinaryDataSlot {
     OrdinaryDataSlot(ObjectId object, usize position, rstd::uint64_t layout_version)
         : object_(object), position_(position), layout_version_(layout_version) {}
     friend class Heap;
+
+  public:
+    auto object() const -> ObjectId { return object_; }
 };
 
 class PropertyKeyData {

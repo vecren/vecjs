@@ -302,6 +302,66 @@ class GlobalEnvironment {
         : heap_(heap), object_(heap.root(Value::Object(object)).unwrap()), object_id_(object),
           lexical_(heap.make_environment().unwrap()) {}
     auto lexical() const -> EnvironmentId { return lexical_.value(); }
+    template <class Update>
+    auto try_update_number(EnvironmentId start, const IndexedBinding &binding, Update update)
+        -> bool {
+        const auto &link = binding.environment_;
+        if (!link.matches(start, heap_.binding_layout_version()))
+            return false;
+        if (link.binding.is_some())
+            return heap_.try_update_number(*link.binding, [&](double &number) {
+                return update(number, link.steps);
+            });
+        // Global resolution, GetBindingValue and SetMutableBinding cost 1 + 2 + 2.
+        return binding.global_.is_some() &&
+               heap_.try_update_number(*binding.global_, [&](double &number) {
+                   return update(number, link.steps + 5);
+               });
+    }
+    template <class Context>
+    auto try_prepare_binding(Context &context, EnvironmentId start, const IndexedBinding &binding)
+        -> Option<BindingTarget> {
+        const auto &link = binding.environment_;
+        if (!link.matches(start, heap_.binding_layout_version()))
+            return None();
+        if (link.binding.is_some()) {
+            if (context.try_charge_fused_steps(link.steps))
+                return Some(BindingTarget::Declarative(*link.binding));
+        } else if (binding.global_.is_some() &&
+                   heap_.borrow_own_ordinary_data_value(*binding.global_) &&
+                   context.try_charge_fused_steps(link.steps + 1)) {
+            return Some(BindingTarget::Global(*binding.global_));
+        }
+        return None();
+    }
+
+    template <class Context>
+    auto load_prepared(Context &context, const BindingTarget &target, const JsString &name,
+                       bool strict, Span span) -> Result<ValueResult, Diagnostic> {
+        if (target.is_Declarative()) {
+            const auto &slot = target.as_Declarative().slot;
+            if (const auto *value = heap_.borrow_direct_binding(slot))
+                return Ok(ValueResult::normal(*value));
+            return Ok(read_linked_binding(context, slot, name, nullptr));
+        }
+        if (const auto *value = heap_.borrow_own_ordinary_data_value(target.as_Global().slot)) {
+            rstd_try(charge_lookup(context, span, 2));
+            return Ok(ValueResult::normal(*value));
+        }
+        return get_value(context, target.materialize(name, strict), span);
+    }
+
+    template <class Context>
+    auto try_store_prepared(Context &context, const BindingTarget &target, const Value &value)
+        -> bool {
+        if (target.is_Declarative())
+            return heap_.write_direct_binding(target.as_Declarative().slot, value,
+                                              [] { return true; }).unwrap();
+        return heap_.write_direct_binding(target.as_Global().slot, value, [&] {
+            return context.try_charge_fused_steps(2);
+        }).unwrap();
+    }
+
     template <class Context>
     auto resolve(Context &context, EnvironmentId start, const JsString &name, bool strict,
                  Span span, IndexedBinding *indexed = nullptr) -> Result<ReferenceResult, Diagnostic> {
@@ -448,6 +508,24 @@ class GlobalEnvironment {
     auto load_binding(Context &context, EnvironmentId start, IndexedBinding &binding,
                       const JsString &name, bool strict, bool allow_unresolvable, Value &destination,
                       Value *receiver, Span span) -> Result<bool, Diagnostic> {
+        const auto &link = binding.environment_;
+        if (link.matches(start, heap_.binding_layout_version())) {
+            const Value *value = nullptr;
+            auto steps = link.steps;
+            if (link.binding.is_some())
+                value = heap_.borrow_direct_binding(*link.binding);
+            else if (binding.global_.is_some()) {
+                value = heap_.borrow_own_ordinary_data_value(*binding.global_);
+                steps += 3;
+            }
+            if (value) {
+                rstd_try(charge_lookup(context, span, steps));
+                if (receiver)
+                    *receiver = Value{};
+                destination = *value;
+                return Ok(false);
+            }
+        }
         auto write_outcome = [&](ValueResult result) {
             const bool abrupt = result.abrupt();
             destination = rstd::move(result).take_value();

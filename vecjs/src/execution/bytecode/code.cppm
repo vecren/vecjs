@@ -1062,6 +1062,14 @@ class Code {
         friend class Code;
     };
 
+    static auto next_identity() -> rstd::uint64_t {
+        static rstd::uint64_t next = 1;
+        auto id = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+        if (!id)
+            rstd::panic("bytecode identity exhausted");
+        return id;
+    }
+    const rstd::uint64_t identity_{next_identity()};
     Source source_;
     Vec<Instruction> instructions_;
     Vec<Value> constants_;
@@ -1119,9 +1127,11 @@ class Code {
                                 rstd::move(binding_names)));
     }
 
+    auto identity() const -> rstd::uint64_t { return identity_; }
     auto source() const -> const Source & { return source_; }
     auto instructions() const -> slice<Instruction> { return instructions_.as_slice(); }
     auto constants() const -> slice<Value> { return constants_.as_slice(); }
+    auto named_property_count() const -> usize { return named_properties_.len(); }
     auto named_property(usize index) const -> const NamedProperty & {
         return named_properties_[index];
     }

@@ -54,6 +54,27 @@ struct Reference {
     }
 };
 
+class BindingTarget {
+    RSTD_ENUM(BindingTarget, (Declarative, (DeclarativeBindingSlot slot;)),
+              (Global, (OrdinaryDataSlot slot;)))
+  public:
+    template <class VisitValue, class VisitEnvironment>
+    void trace(VisitValue &value, VisitEnvironment &environment) const {
+        if (is_Declarative())
+            environment(as_Declarative().slot.environment());
+        else
+            value(Value::Object(as_Global().slot.object()));
+    }
+    auto materialize(const JsString &name, bool strict) const -> Reference {
+        if (is_Declarative()) {
+            auto slot = as_Declarative().slot;
+            return {ReferenceBase::Declarative(slot.environment(), Some(slot)), name, strict};
+        }
+        auto slot = as_Global().slot;
+        return {ReferenceBase::ObjectEnvironment(slot.object(), false, Some(slot)), name, strict};
+    }
+};
+
 class ReferenceResult {
     RSTD_ENUM(ReferenceResult, (Reference, (vecjs::Reference value;)),
               (Abrupt, (Completion completion;)))

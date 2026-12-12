@@ -912,27 +912,55 @@ class Runtime {
         }
         return get_primitive_property(base, key, receiver, span);
     }
-    auto read_named_property(Value &base, const PropertyKey &key, Value *receiver, Span span)
+    template <class Store>
+    auto lookup_named_property(Heap::NamedPropertyRead &path, const PropertyKey &key,
+                               const Value &base, Span span, Store store)
+        -> Result<Option<Value>, Diagnostic> {
+        for (;;) {
+            rstd_try(tick(span));
+            auto lookup = heap_.load_named_property(path, store).unwrap();
+            if (lookup.is_none())
+                return Ok(None());
+            if (!lookup->is_Prototype()) {
+                auto result =
+                    rstd_try(finish_property_lookup(path.object(), *lookup, key, base, span));
+                if (result.abrupt())
+                    return Ok(Some(rstd::move(result).take_value()));
+                store(rstd::move(result).take_value());
+                return Ok(None());
+            }
+            if (lookup->as_Prototype().object.is_none()) {
+                store(Value{});
+                return Ok(None());
+            }
+        }
+    }
+    auto read_named_property(Value &base, const PropertyKey &key, Value *receiver, Span span,
+                             Heap::NamedPropertyLink &link)
         -> Result<Option<Value>, Diagnostic> {
         auto store = [&](auto &&value) {
             if (receiver)
                 *receiver = rstd::move(base);
             base = rstd::forward<decltype(value)>(value);
         };
-        auto finish = [&](ValueResult result) -> Option<Value> {
-            if (result.abrupt())
-                return Some(rstd::move(result).take_value());
-            store(rstd::move(result).take_value());
-            return None();
-        };
+        // The literal key was charged at dispatch. All remaining steps share the access span.
+        rstd::uint64_t steps = 1;
         ObjectId object;
         if (base.is_Object())
             object = base.as_Object().id;
         else {
-            if (base.is_Null() || base.is_Undefined())
-                return Ok(finish(rstd_try(get_value_property(base, key, base, span))));
-            rstd_try(tick(span));
+            if (base.is_Null() || base.is_Undefined()) {
+                rstd_try(tick(span));
+                auto result = rstd_try(get_value_property(base, key, base, span));
+                if (result.abrupt())
+                    return Ok(Some(rstd::move(result).take_value()));
+                store(rstd::move(result).take_value());
+                return Ok(None());
+            }
+            ++steps;
             if (base.is_String()) {
+                rstd_try(tick_many(span, steps));
+                steps = 0;
                 auto own = Heap::primitive_string_property(base.as_String().value, key);
                 if (own.is_some()) {
                     store(rstd::move(*own));
@@ -941,21 +969,14 @@ class Runtime {
             }
             object = realm().primitive_prototype(base.tag());
         }
-        for (;;) {
-            rstd_try(tick(span));
-            auto lookup = heap_.load_named_property(object, key, store).unwrap();
-            if (lookup.is_none())
-                return Ok(None());
-            if (!lookup->is_Prototype()) {
-                auto result = rstd_try(finish_property_lookup(object, *lookup, key, base, span));
-                return Ok(finish(rstd::move(result)));
-            }
-            if (lookup->as_Prototype().object.is_none()) {
-                store(Value{});
-                return Ok(None());
-            }
-            object = *lookup->as_Prototype().object;
+        if (const auto *value = heap_.borrow_named_property(object, key, link)) {
+            rstd_try(tick_many(span, steps + link.steps()));
+            store(*value);
+            return Ok(None());
         }
+        rstd_try(tick_many(span, steps));
+        Heap::NamedPropertyRead path(object, key, link);
+        return lookup_named_property(path, key, base, span, store);
     }
     auto read_reference(Reference &reference, Span span) -> Result<ValueResult, Diagnostic> {
         auto roots = heap_.retain_scoped(reference);
@@ -2693,9 +2714,7 @@ class Runtime {
         Runtime &runtime;
         const BytecodeBindings *bindings;
         Option<CallRequest> *transfer;
-        static constexpr usize inline_binding_count{4};
-        GlobalEnvironment::IndexedBinding inline_bindings[4]{};
-        Vec<GlobalEnvironment::IndexedBinding> additional_bindings{};
+        Rc<RealmRecord::BytecodeLinks> links{};
         GlobalEnvironment *linked_environment{};
         Option<EnvironmentId> linked_start{};
 
@@ -2709,17 +2728,10 @@ class Runtime {
                 linked_start = Some(runtime.context_.lexical().value());
             return *linked_start;
         }
-        auto binding_link(const bytecode::Code &code, usize index)
-            -> GlobalEnvironment::IndexedBinding & {
-            if (index < inline_binding_count)
-                return inline_bindings[index.to_primitive()];
-            if (additional_bindings.is_empty()) {
-                auto count = code.binding_names().len() - inline_binding_count;
-                additional_bindings.reserve(count);
-                for (usize position{}; position < count; ++position)
-                    additional_bindings.emplace_back();
-            }
-            return additional_bindings[index - inline_binding_count];
+        auto bytecode_links(const bytecode::Code &code) -> RealmRecord::BytecodeLinks & {
+            if (!links)
+                links = runtime.realm().bytecode_links(code);
+            return *links.get();
         }
 
         void collect_if_needed() { runtime.heap_.collect_if_needed(); }
@@ -2773,12 +2785,33 @@ class Runtime {
                                                          runtime.context_.lexical().value(), name,
                                                          runtime.context_.strict(), span);
         }
+        template <class Update>
+        auto try_update_number(const bytecode::Code &code, usize index, Update update) -> bool {
+            return binding_environment().try_update_number(
+                binding_start(), bytecode_links(code).binding(index), update);
+        }
+        auto try_prepare_binding(const bytecode::Code &code, usize index) -> Option<BindingTarget> {
+            return binding_environment().try_prepare_binding(
+                *this, binding_start(), bytecode_links(code).binding(index));
+        }
         auto resolve_binding(const bytecode::Code &code, usize index, Span span)
             -> Result<ReferenceResult, Diagnostic> {
             OperationContext operations{runtime};
-            return binding_environment().resolve(operations, binding_start(), code.binding_names()[index],
-                                                 runtime.context_.strict(), span,
-                                                 &binding_link(code, index));
+            return binding_environment().resolve(
+                operations, binding_start(), code.binding_names()[index],
+                runtime.context_.strict(), span, &bytecode_links(code).binding(index));
+        }
+        auto materialize_binding(const BindingTarget &target, const JsString &name) -> Reference {
+            return target.materialize(name, runtime.context_.strict());
+        }
+        auto load_prepared(const BindingTarget &target, const JsString &name, Span span)
+            -> Result<ValueResult, Diagnostic> {
+            OperationContext operations{runtime};
+            return binding_environment().load_prepared(operations, target, name,
+                                                        runtime.context_.strict(), span);
+        }
+        auto try_store_prepared(const BindingTarget &target, const Value &value) -> bool {
+            return binding_environment().try_store_prepared(*this, target, value);
         }
         auto load_reference(Reference &reference, Span span) -> Result<ValueResult, Diagnostic> {
             if (!reference.property_reference()) {
@@ -2847,18 +2880,19 @@ class Runtime {
                           Value *receiver, bool allow_unresolvable) -> Result<bool, Diagnostic> {
             OperationContext operations{runtime};
             return binding_environment().load_binding(
-                operations, binding_start(), binding_link(code, index), code.binding_names()[index],
-                runtime.context_.strict(), allow_unresolvable, destination, receiver, span);
+                operations, binding_start(), bytecode_links(code).binding(index),
+                code.binding_names()[index], runtime.context_.strict(), allow_unresolvable,
+                destination, receiver, span);
         }
         auto load_property(Value base, Value key, Span span, Value *receiver)
             -> Result<ValueResult, Diagnostic> {
             return read(property_reference(rstd::move(base), rstd::move(key)), span, receiver);
         }
-        auto load_named_property(Value &base, const bytecode::NamedProperty &property,
+        auto load_named_property(Value &base, const bytecode::Code &code, usize index,
                                  Value *receiver) -> Result<Option<Value>, Diagnostic> {
-            // The instruction already charged the literal key's span.
-            rstd_try(runtime.tick(property.access_span));
-            return runtime.read_named_property(base, property.key, receiver, property.access_span);
+            const auto &property = code.named_property(index);
+            return runtime.read_named_property(base, property.key, receiver, property.access_span,
+                                               bytecode_links(code).field(index));
         }
         auto call(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
             -> Result<ValueResult, Diagnostic> {

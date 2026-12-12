@@ -22,14 +22,27 @@ using namespace rstd::literals;
 export namespace vecjs::bytecode {
 
 class Frame {
+    class SavedReference {
+        RSTD_ENUM(SavedReference, (Binding, (BindingTarget target; usize index;)),
+                  (Full, (Reference value;)))
+
+      public:
+        template <class V, class E> void trace(V &value, E &environment) const {
+            if (is_Binding())
+                as_Binding().target.trace(value, environment);
+            else
+                as_Full().value.trace(value, environment);
+        }
+    };
+
   public:
     class Storage {
         friend class Frame;
         Vec<Value> values;
         Vec<bool> initialized;
-        Vec<Reference> references;
+        Vec<SavedReference> references;
 
-        Storage(Vec<Value> values, Vec<bool> initialized, Vec<Reference> references)
+        Storage(Vec<Value> values, Vec<bool> initialized, Vec<SavedReference> references)
             : values(rstd::move(values)), initialized(rstd::move(initialized)),
               references(rstd::move(references)) {}
 
@@ -74,7 +87,7 @@ class Frame {
     usize value_limit_;
     usize stack_top_;
     Vec<bool> initialized_;
-    Vec<Reference> references_;
+    Vec<SavedReference> references_;
     Vec<Vec<Value>> argument_lists_;
     Vec<PendingExit> pending_exits_;
     Vec<Option<LoopIteration>> iterators_;
@@ -108,7 +121,35 @@ class Frame {
     auto operand(usize depth) const -> const Value & {
         return value_slot(stack_top_ - depth);
     }
-    auto reference() -> Reference & { return references_[references_.len() - usize(1)]; }
+    auto reference() -> SavedReference & { return references_[references_.len() - usize(1)]; }
+    void push_reference(Reference &&value) {
+        references_.push(SavedReference::Full(rstd::move(value)));
+    }
+    template <class Context> auto full_reference(Context &context) -> Reference & {
+        auto &saved = reference();
+        if (saved.is_Binding()) {
+            const auto &binding = saved.as_Binding();
+            saved = SavedReference::Full(context.materialize_binding(
+                binding.target, code_->binding_names()[binding.index]));
+        }
+        return saved.as_Full().value;
+    }
+    template <class Context>
+    auto load_reference(Context &context, Span span) -> Result<ValueResult, Diagnostic> {
+        auto &saved = reference();
+        if (saved.is_Full())
+            return context.load_reference(saved.as_Full().value, span);
+        const auto &binding = saved.as_Binding();
+        return context.load_prepared(binding.target, code_->binding_names()[binding.index], span);
+    }
+    template <class Context>
+    auto store_reference(Context &context, const Value &value, Span span)
+        -> Result<Completion, Diagnostic> {
+        auto &saved = reference();
+        if (saved.is_Binding() && context.try_store_prepared(saved.as_Binding().target, value))
+            return Ok(Completion::normal());
+        return context.store_reference(full_reference(context), value, span);
+    }
 
     void push(const Value &value) { value_slot(stack_top_++) = value; }
     void push(Value &&value) { value_slot(stack_top_++) = rstd::move(value); }
@@ -273,7 +314,7 @@ class Frame {
     auto update_reference(Context &context, const Instruction &instruction)
         -> Result<Completion, Diagnostic> {
         const auto span = instruction.span;
-        auto previous = rstd_try(context.load_reference(reference(), span));
+        auto previous = rstd_try(load_reference(context, span));
         if (previous.abrupt())
             return Ok(rstd::move(previous).into_completion());
         push(rstd::move(previous).take_value());
@@ -283,7 +324,7 @@ class Frame {
         if (current.is_Number()) {
             auto next = Value::Number(operators::update_number(current.as_Number().value,
                                                                increment));
-            auto stored = rstd_try(context.store_reference(reference(), next, span));
+            auto stored = rstd_try(store_reference(context, next, span));
             if (stored.abrupt())
                 return Ok(rstd::move(stored));
             if (prefix)
@@ -293,7 +334,7 @@ class Frame {
             if (numeric.abrupt())
                 return Ok(rstd::move(numeric));
             auto next = context.update_numeric(*numeric.value(), increment);
-            auto stored = rstd_try(context.store_reference(reference(), next, span));
+            auto stored = rstd_try(store_reference(context, next, span));
             if (stored.abrupt())
                 return Ok(rstd::move(stored));
             replace_operands(usize(1),
@@ -378,14 +419,35 @@ class Frame {
             case Op::ResolveName:
             case Op::ResolveBindingUpdateDrop:
             case Op::ResolveBinding: {
-                auto result = rstd_try(instruction.op == Op::ResolveName
-                                           ? context.resolve_name(
-                                                 code_->constants()[argument].as_String().value,
-                                                 span)
-                                           : context.resolve_binding(*code_, argument, span));
-                if (result.is_Abrupt())
-                    return Ok(rstd::move(result.as_Abrupt().completion));
-                references_.push(rstd::move(result.as_Reference().value));
+                if (instruction.op == Op::ResolveBindingUpdateDrop) {
+                    auto update = [&](double &number, rstd::uint64_t lookup_steps) {
+                        if (!context.try_charge_fused_steps(lookup_steps + 2))
+                            return false;
+                        const bool increment = (instructions[pc_].flags & 1u) != 0;
+                        number = operators::update_number(number, increment);
+                        return true;
+                    };
+                    if (context.try_update_number(*code_, argument, update)) {
+                        pc_ += usize(2);
+                        break;
+                    }
+                }
+                auto target = instruction.op == Op::ResolveName
+                                  ? None<BindingTarget>()
+                                  : context.try_prepare_binding(*code_, argument);
+                if (target.is_some()) {
+                    // Reentry during the RHS can relink the same code for a different closure.
+                    references_.push(SavedReference::Binding(rstd::move(*target), argument));
+                } else {
+                    auto result = rstd_try(
+                        instruction.op == Op::ResolveName
+                            ? context.resolve_name(code_->constants()[argument].as_String().value,
+                                                   span)
+                            : context.resolve_binding(*code_, argument, span));
+                    if (result.is_Abrupt())
+                        return Ok(rstd::move(result.as_Abrupt().completion));
+                    push_reference(rstd::move(result.as_Reference().value));
+                }
                 if (instruction.op == Op::ResolveBindingUpdateDrop) {
                     const auto &update = instructions[pc_++];
                     rstd_try(context.tick_fused_step(update.span));
@@ -397,12 +459,12 @@ class Frame {
                 break;
             }
             case Op::ResolveProperty:
-                references_.push(context.property_reference(operand(usize(2)), operand(usize(1))));
+                push_reference(context.property_reference(operand(usize(2)), operand(usize(1))));
                 truncate_stack(stack_top_ - usize(2));
                 break;
             case Op::ResolvePrivate: {
                 const auto &name = code_->constants()[argument].as_String().value;
-                references_.push(context.private_reference(pop(), name));
+                push_reference(context.private_reference(pop(), name));
                 break;
             }
             case Op::PrivateIn: {
@@ -414,11 +476,11 @@ class Frame {
                 break;
             }
             case Op::ResolveSuper:
-                references_.push(context.super_reference(operand(usize(2)), operand(usize(1))));
+                push_reference(context.super_reference(operand(usize(2)), operand(usize(1))));
                 truncate_stack(stack_top_ - usize(2));
                 break;
             case Op::LoadReference: {
-                auto result = rstd_try(context.load_reference(reference(), span));
+                auto result = rstd_try(load_reference(context, span));
                 if (result.abrupt())
                     return Ok(rstd::move(result).into_completion());
                 push(rstd::move(result).take_value());
@@ -428,8 +490,8 @@ class Frame {
             case Op::ReadReferenceForCall: {
                 const bool for_call = instruction.op == Op::ReadReferenceForCall;
                 Value receiver;
-                auto result =
-                    rstd_try(context.read(reference(), span, for_call ? &receiver : nullptr));
+                auto result = rstd_try(context.read(full_reference(context), span,
+                                                    for_call ? &receiver : nullptr));
                 if (result.abrupt())
                     return Ok(rstd::move(result).into_completion());
                 push(rstd::move(result).take_value());
@@ -443,8 +505,7 @@ class Frame {
                 break;
             case Op::StoreReferenceDrop:
             case Op::StoreReference: {
-                auto result =
-                    rstd_try(context.store_reference(reference(), operand(usize(1)), span));
+                auto result = rstd_try(store_reference(context, operand(usize(1)), span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 (void)references_.pop();
@@ -453,7 +514,7 @@ class Frame {
                 break;
             }
             case Op::DeleteReference: {
-                auto result = rstd_try(context.delete_reference(reference(), span));
+                auto result = rstd_try(context.delete_reference(full_reference(context), span));
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 (void)references_.pop();
@@ -512,7 +573,7 @@ class Frame {
             case Op::LoadNamedPropertyForCall: {
                 const auto for_call = instruction.op == Op::LoadNamedPropertyForCall;
                 auto thrown = rstd_try(context.load_named_property(
-                    value_slot(stack_top_ - usize(1)), code_->named_property(argument),
+                    value_slot(stack_top_ - usize(1)), *code_, argument,
                     for_call ? &value_slot(stack_top_) : nullptr));
                 if (thrown.is_some())
                     return Ok(Completion::throw_(rstd::move(*thrown)));

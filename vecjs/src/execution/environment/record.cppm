@@ -45,9 +45,11 @@ class DeclarativeBindingPosition {
 class DeclarativeBindingSlot {
     EnvironmentId environment_;
     DeclarativeBindingPosition position_;
+    rstd::uint64_t layout_version_;
 
-    DeclarativeBindingSlot(EnvironmentId environment, DeclarativeBindingPosition position)
-        : environment_(environment), position_(position) {}
+    DeclarativeBindingSlot(EnvironmentId environment, DeclarativeBindingPosition position,
+                           rstd::uint64_t layout_version)
+        : environment_(environment), position_(position), layout_version_(layout_version) {}
     friend class Heap;
 
   public:
@@ -82,6 +84,17 @@ class DeclarativeRecord {
         if (binding.import_target.is_some())
             return Ok(BindingValue::Indirect(ImportTarget(*binding.import_target)));
         return Ok(BindingValue::Direct(Value(binding.value)));
+    }
+    auto direct_binding(DeclarativeBindingPosition position) const -> const Binding * {
+        if (position.index_ >= bindings_.len())
+            return nullptr;
+        const auto &binding = bindings_[position.index_];
+        return binding.initialized && binding.import_target.is_none() ? &binding : nullptr;
+    }
+    friend class Heap;
+    auto borrow_mutable(DeclarativeBindingPosition position) -> Value * {
+        const auto *binding = direct_binding(position);
+        return binding && binding->mutable_ ? &bindings_[position.index_].value : nullptr;
     }
     auto matches(DeclarativeBindingPosition position, const JsString &name) const -> bool {
         return position.index_ < bindings_.len() && bindings_[position.index_].name == name;
@@ -165,6 +178,10 @@ class DeclarativeRecord {
     auto get(DeclarativeBindingPosition position, const JsString &name) const
         -> Result<BindingValue, BindingError> {
         return matches(position, name) ? read(bindings_[position.index_]) : get(name);
+    }
+    auto borrow_direct(DeclarativeBindingPosition position) const -> const Value * {
+        const auto *binding = direct_binding(position);
+        return binding ? &binding->value : nullptr;
     }
     auto set(const JsString &name, Value value, bool strict) -> Result<rstd::empty, BindingError> {
         auto found = index(name);
