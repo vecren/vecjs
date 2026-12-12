@@ -1146,14 +1146,14 @@ class Code {
 
     auto identity() const -> rstd::uint64_t { return identity_; }
     auto source() const -> const Source & { return source_; }
-    auto instructions() const -> slice<Instruction> { return instructions_.as_slice(); }
-    auto constants() const -> slice<Value> { return constants_.as_slice(); }
+    inline auto instructions() const -> slice<Instruction> { return instructions_.as_slice(); }
+    inline auto constants() const -> slice<Value> { return constants_.as_slice(); }
     auto named_property_count() const -> usize { return named_properties_.len(); }
-    auto named_property(usize index) const -> const NamedProperty & {
+    inline auto named_property(usize index) const -> const NamedProperty & {
         return named_properties_[index];
     }
-    auto binding_names() const -> slice<JsString> { return binding_names_.as_slice(); }
-    auto slots() const -> slice<Slot> { return slots_.as_slice(); }
+    inline auto binding_names() const -> slice<JsString> { return binding_names_.as_slice(); }
+    inline auto slots() const -> slice<Slot> { return slots_.as_slice(); }
     auto parameter_count() const -> usize { return layout_.parameters; }
     auto read_only_parameters() const -> usize { return layout_.read_only_parameters; }
     auto has_lexical_slots() const -> bool { return layout_.lexical_slots; }

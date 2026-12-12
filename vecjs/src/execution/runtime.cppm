@@ -3012,8 +3012,9 @@ class Runtime {
                                          span, Some(runtime.realm_id())});
             return Ok(Completion::normal());
         }
-        auto tick(Span span) -> Result<rstd::empty, Diagnostic> {
-            rstd_try(runtime.tick(span));
+        auto tick(const Span &span) -> Result<rstd::empty, Diagnostic> {
+            if (!runtime.try_charge_steps(1)) [[unlikely]]
+                rstd_try(runtime.tick(span));
             ++runtime.bytecode_stats_.instructions;
             return Ok(rstd::empty{});
         }
@@ -3021,7 +3022,7 @@ class Runtime {
             return runtime.tick(span);
         }
         auto try_charge_fused_steps(rstd::uint64_t count) -> bool {
-            return runtime.try_charge_fused_steps(count);
+            return runtime.try_charge_steps(count);
         }
         auto uninitialized_local(const JsString &name) -> Completion {
             return runtime.binding_error(binding_failure(BindingError::Uninitialized, name));
@@ -3450,7 +3451,7 @@ class Runtime {
         ++steps_;
         return Ok(rstd::empty{});
     }
-    auto try_charge_fused_steps(rstd::uint64_t count) -> bool {
+    auto try_charge_steps(rstd::uint64_t count) -> bool {
         if (agent_.control.is_some() || depth_ >= options_.max_depth || steps_ > options_.max_steps ||
             count > options_.max_steps - steps_)
             return false;
