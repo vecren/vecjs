@@ -22,7 +22,10 @@ auto from_char_codes(Context &context, slice<Value> args, Span span, Finish fini
     Vec<u16> units;
     for (const auto &value : args) {
         rstd_try(context.tick(span));
-        units.push(code_unit(value.as_Number().value));
+        auto unit = code_unit(value.as_Number().value);
+        if (args.len() == usize(1))
+            return Ok(finish(Value::String(JsString::from_code_unit(unit))));
+        units.push(rstd::move(unit));
     }
     return Ok(finish(Value::String(JsString::from_units(rstd::move(units)))));
 }

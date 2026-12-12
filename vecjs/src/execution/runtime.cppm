@@ -3048,8 +3048,7 @@ class Runtime {
             return Ok(Completion::normal());
         }
         auto tick(const Span &span) -> Result<rstd::empty, Diagnostic> {
-            if (!runtime.try_charge_steps(1)) [[unlikely]]
-                rstd_try(runtime.tick(span));
+            rstd_try(runtime.tick(span));
             ++runtime.bytecode_stats_.instructions;
             return Ok(rstd::empty{});
         }
@@ -3058,6 +3057,13 @@ class Runtime {
         }
         auto try_charge_fused_steps(rstd::uint64_t count) -> bool {
             return runtime.try_charge_steps(count);
+        }
+        [[gnu::always_inline]] auto try_charge_instructions(rstd::uint64_t count,
+                                                           rstd::uint64_t folded = 0) -> bool {
+            if (!runtime.try_charge_steps(count + folded))
+                return false;
+            runtime.bytecode_stats_.instructions += count;
+            return true;
         }
         auto uninitialized_local(const JsString &name) -> Completion {
             return runtime.binding_error(binding_failure(BindingError::Uninitialized, name));

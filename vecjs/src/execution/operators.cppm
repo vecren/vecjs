@@ -100,7 +100,7 @@ auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
     }
     bool relational = op == Punctuator::Less || op == Punctuator::Greater ||
                       op == Punctuator::LessEqual || op == Punctuator::GreaterEqual;
-    {
+    if (op == Punctuator::Plus || relational) {
         auto hint = op == Punctuator::Plus ? coercion::Hint::Default : coercion::Hint::Number;
         auto a = rstd_try(coercion::to_primitive(context, left, hint, span));
         if (a.abrupt())
@@ -128,9 +128,7 @@ auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
                                                         : !(x < y);
             return normal(Value::Boolean(result));
         }
-    }
-    if (left.is_BigInt() || right.is_BigInt()) {
-        if (relational) {
+        if (relational && (left.is_BigInt() || right.is_BigInt())) {
             Option<int> order;
             if (left.is_BigInt() && right.is_BigInt()) {
                 order = Some(left.as_BigInt().value.compare(right.as_BigInt().value));
@@ -162,6 +160,16 @@ auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
                                                                             : *order >= 0);
             return normal(Value::Boolean(result));
         }
+    }
+    auto first = rstd_try(coercion::to_numeric(context, rstd::move(left), span));
+    if (first.abrupt())
+        return Ok(rstd::move(first));
+    auto second = rstd_try(coercion::to_numeric(context, rstd::move(right), span));
+    if (second.abrupt())
+        return Ok(rstd::move(second));
+    left = rstd::move(first).take_value();
+    right = rstd::move(second).take_value();
+    if (left.is_BigInt() || right.is_BigInt()) {
         if (!left.is_BigInt() || !right.is_BigInt())
             return Ok(context.type_error("cannot mix BigInt and Number"_str));
         const auto &a = left.as_BigInt().value, &b = right.as_BigInt().value;
@@ -208,14 +216,7 @@ auto binary(Context &context, Punctuator op, Value left, Value right, Span span)
             rstd::panic("invalid BigInt binary expression");
         }
     }
-    auto first = rstd_try(coercion::to_number(context, left, span));
-    if (first.abrupt())
-        return Ok(rstd::move(first));
-    auto second = rstd_try(coercion::to_number(context, right, span));
-    if (second.abrupt())
-        return Ok(rstd::move(second));
-    auto result = Value::Number(first.value()->as_Number().value);
-    apply_number_binary(op, result, second.value()->as_Number().value);
-    return normal(rstd::move(result));
+    apply_number_binary(op, left, right.as_Number().value);
+    return normal(rstd::move(left));
 }
 } // namespace vecjs::operators

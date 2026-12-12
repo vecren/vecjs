@@ -70,13 +70,13 @@ inline auto encode(const JsString &input, bool component) -> Result<JsString, Er
 }
 } // namespace vecjs::uri
 namespace vecjs::uri {
-inline auto read_octet(const JsString &input, usize &i) -> Result<unsigned, Error> {
-    if (i >= input.length() || input.length() - i < usize(3) || input.at(i) != u16('%'))
+inline auto read_octet(slice<u16> input, usize &i) -> Result<unsigned, Error> {
+    if (i >= input.len() || input.len() - i < usize(3) || input[i] != u16('%'))
         return Err(Error::Malformed);
-    auto high = rstd::try_from<u8>(input.at(i + usize(1))).ok().and_then([](u8 byte) {
+    auto high = rstd::try_from<u8>(input[i + usize(1)]).ok().and_then([](u8 byte) {
         return digit_value(byte, u8(16));
     });
-    auto low = rstd::try_from<u8>(input.at(i + usize(2))).ok().and_then([](u8 byte) {
+    auto low = rstd::try_from<u8>(input[i + usize(2)]).ok().and_then([](u8 byte) {
         return digit_value(byte, u8(16));
     });
     if (high.is_none() || low.is_none())
@@ -86,19 +86,19 @@ inline auto read_octet(const JsString &input, usize &i) -> Result<unsigned, Erro
 }
 } // namespace vecjs::uri
 export namespace vecjs::uri {
-inline auto decode(const JsString &input, bool component) -> Result<JsString, Error> {
+inline auto decode(const JsString &text, bool component) -> Result<JsString, Error> {
+    const auto input = text.units();
     Vec<u16> out;
-    for (usize i{}; i < input.length();) {
-        if (input.at(i) != u16('%')) {
-            out.push(input.at(i++));
+    for (usize i{}; i < input.len();) {
+        if (input[i] != u16('%')) {
+            out.push(u16(input[i++]));
             continue;
         }
         auto begin = i;
         unsigned first = rstd_try(read_octet(input, i));
         if (first < 0x80) {
             if (!component && reserved(first))
-                for (auto j = begin; j < i; ++j)
-                    out.push(input.at(j));
+                out.extend_from_slice(input.subslice(begin, i - begin));
             else
                 out.push(u16(first));
             continue;

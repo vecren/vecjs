@@ -106,6 +106,8 @@ enum class Op {
     StoreReferenceDrop,
     UpdateSlotDrop,
     ResolveBindingUpdateDrop,
+    CompareSlotJumpIfFalse,
+    BinaryConstant,
 };
 
 struct Instruction {
@@ -288,9 +290,11 @@ constexpr InstructionInfo instruction_info[] = {
      usize(1)},
     {"UpdateSlotDrop"_str, Operand::UpdateSlot, usize(0), usize(0)},
     {"ResolveBindingUpdateDrop"_str, Operand::Binding, usize(0), usize(0)},
+    {"CompareSlotJumpIfFalse"_str, Operand::Slot, usize(0), usize(0), InstructionInfo::Flow::Branch},
+    {"BinaryConstant"_str, Operand::Constant, usize(1), usize(1)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::ResolveBindingUpdateDrop) + 1);
+              static_cast<unsigned>(Op::BinaryConstant) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -1016,6 +1020,10 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> 
             boundary[handler.finally_end] = true;
     }
 
+    auto adjacent = [&](usize pc) {
+        return !boundary[pc] &&
+               instructions[pc].scope_depth == instructions[pc - usize(1)].scope_depth;
+    };
     for (usize pc{}; pc + usize(1) < length; ++pc) {
         auto &first = instructions[pc];
         const auto &second = instructions[pc + usize(1)];
@@ -1062,12 +1070,27 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> 
             continue;
 
         auto next = pc + usize(1);
-        while (next <= last && !boundary[next] &&
-               instructions[next].scope_depth == first.scope_depth)
+        while (next <= last && adjacent(next))
             ++next;
         if (next > last) {
             first.op = fused;
             pc = last;
+        }
+    }
+
+    for (usize pc(1); pc < length; ++pc) {
+        const auto op = instructions[pc].op;
+        if ((op != Op::Binary && op != Op::CompareJumpIfFalse) || !adjacent(pc))
+            continue;
+        auto &right = instructions[pc - usize(1)];
+        if (op == Op::Binary) {
+            if (right.op == Op::Constant)
+                right.op = Op::BinaryConstant;
+        } else if (pc >= usize(2) && adjacent(pc - usize(1)) &&
+                   (right.op == Op::Constant || right.op == Op::LoadSlot)) {
+            auto &left = instructions[pc - usize(2)];
+            if (left.op == Op::LoadSlot)
+                left.op = Op::CompareSlotJumpIfFalse;
         }
     }
 }

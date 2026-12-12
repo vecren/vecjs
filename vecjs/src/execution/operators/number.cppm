@@ -112,10 +112,8 @@ inline void apply_number_binary(Punctuator op, Value &left, double right) {
         bits = x << shift;
         break;
     case Punctuator::RightShift:
-        bits = x >> shift;
-        if (shift != 0 && (x & 0x80000000u))
-            bits |= ~rstd::uint32_t(0) << (32 - shift);
-        break;
+        value = number::int32_from_bits(x) >> shift;
+        return;
     case Punctuator::UnsignedRightShift:
         value = x >> shift;
         return;

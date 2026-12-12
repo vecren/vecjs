@@ -827,11 +827,29 @@ class Frame {
         auto *const initialized = initialized_.is_empty() ? nullptr : initialized_.data();
         auto *const locals = values_.data();
         const auto constants = code_->constants();
-        auto push_slot = [&](usize index) {
+        auto read_slot = [&](usize index) -> const Value * {
             if (initialized && !initialized[index.to_primitive()])
+                return nullptr;
+            return index < borrowed_parameters_.len() ? &borrowed_parameters_[index]
+                                                     : &locals[index.to_primitive()];
+        };
+        auto push_slot = [&](usize index) {
+            const auto *value = read_slot(index);
+            if (!value)
                 return false;
-            push(index < borrowed_parameters_.len() ? borrowed_parameters_[index]
-                                                    : locals[index.to_primitive()]);
+            push(*value);
+            return true;
+        };
+        auto apply_constant = [&](Punctuator op, Value &left, const Value &right,
+                                  rstd::uint64_t counted, rstd::uint64_t folded) {
+            const bool numbers = left.is_Number() && right.is_Number();
+            const bool strings = op == Punctuator::Plus && left.is_String() && right.is_String();
+            if ((!numbers && !strings) || !context.try_charge_instructions(counted, folded))
+                return false;
+            if (numbers)
+                operators::apply_number_binary(op, left, right.as_Number().value);
+            else
+                operators::try_string_add(op, left, right);
             return true;
         };
         while (pc_ < instructions.len()) {
@@ -839,7 +857,8 @@ class Frame {
             // Pure loads advance in order without re-entering the indirect switch.
             for (;;) {
                 ++pc_;
-                rstd_try(context.tick(cursor->span));
+                if (!context.try_charge_instructions(1)) [[unlikely]]
+                    rstd_try(context.tick(cursor->span));
                 if (cursor->op == Op::Constant) {
                     push(constants[cursor->operand]);
                 } else if (cursor->op == Op::LoadSlot) {
@@ -859,14 +878,7 @@ class Frame {
                     slots[argument].kind != SlotKind::Const) {
                     auto &target = locals[argument.to_primitive()];
                     const auto &rhs = constants[instructions[pc_].operand];
-                    const bool numbers = target.is_Number() && rhs.is_Number();
-                    const bool strings = target.is_String() && rhs.is_String();
-                    if ((numbers || strings) && context.try_charge_fused_steps(4)) {
-                        if (numbers)
-                            operators::apply_number_binary(Punctuator::Plus, target,
-                                                           rhs.as_Number().value);
-                        else
-                            operators::try_string_add(Punctuator::Plus, target, rhs);
+                    if (apply_constant(Punctuator::Plus, target, rhs, 0, 4)) {
                         pc_ += usize(4);
                         break;
                     }
@@ -1031,6 +1043,36 @@ class Frame {
                 break;
             case Op::Swap: {
                 rstd::swap(value_slot(stack_top_ - usize(1)), value_slot(stack_top_ - usize(2)));
+                break;
+            }
+            case Op::BinaryConstant: {
+                auto &left = value_slot(stack_top_ - usize(1));
+                const auto &right = constants[argument];
+                const auto operation = static_cast<Punctuator>(cursor[1].operand.to_primitive());
+                if (apply_constant(operation, left, right, 1, 0))
+                    ++pc_;
+                else
+                    push(right);
+                break;
+            }
+            case Op::CompareSlotJumpIfFalse: {
+                const auto *left = read_slot(argument);
+                if (!left) [[unlikely]]
+                    return Ok(context.uninitialized_local(slots[argument].name));
+                const auto &rhs = cursor[1];
+                const auto *right = rhs.op == Op::Constant ? &constants[rhs.operand]
+                                                           : read_slot(rhs.operand);
+                // The second load and comparison are counted. The folded branch only costs a step.
+                if (left->is_Number() && right && right->is_Number() &&
+                    context.try_charge_instructions(2, 1)) {
+                    const auto operation = static_cast<Punctuator>(cursor[2].operand.to_primitive());
+                    pc_ += usize(3);
+                    if (!operators::compare_numbers(operation, left->as_Number().value,
+                                                    right->as_Number().value))
+                        jump(context, cursor[3].operand);
+                } else {
+                    push(*left);
+                }
                 break;
             }
             case Op::CompareJumpIfFalse: {

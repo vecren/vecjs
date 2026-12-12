@@ -27,7 +27,7 @@ static auto decimal_integer(rstd::int64_t value) -> JsString {
     if (value < 0)
         digits[--first] = u16('-');
     auto text = slice<u16>::from_raw_parts(digits + first, usize(17 - first));
-    return JsString::from_units(Vec<u16>::from(text));
+    return JsString::from_slice(text);
 }
 
 static auto scaled_binary64(double value) -> JsBigInt {
@@ -159,17 +159,16 @@ auto same_value_zero(double a, double b) -> bool {
     return a == b || (f64(a).is_nan() && f64(b).is_nan());
 }
 
-auto to_uint32(double value) -> rstd::uint32_t {
-    constexpr double modulus = 4294967296.0;
-    if (value >= -modulus && value < modulus)
+inline auto to_uint32(double value) -> rstd::uint32_t {
+    auto bits = f64(value).to_bits().to_primitive();
+    auto exponent = int((bits >> 52) & 0x7ff) - 1023;
+    if (exponent < 63) [[likely]]
         return static_cast<rstd::uint32_t>(static_cast<rstd::int64_t>(value));
-    auto number = f64(value);
-    if (!number.is_finite())
+    // Only the low fraction bits contribute. At exponent 84 the spacing is already 2^32.
+    if (exponent >= 84)
         return 0;
-    auto reduced = number.trunc() % f64(modulus);
-    if (reduced < f64())
-        reduced += f64(modulus);
-    return static_cast<rstd::uint32_t>(reduced.to_primitive());
+    auto low = static_cast<rstd::uint32_t>(bits) << (exponent - 52);
+    return bits >> 63 ? 0u - low : low;
 }
 
 constexpr auto int32_from_bits(rstd::uint32_t integer) -> rstd::int32_t {

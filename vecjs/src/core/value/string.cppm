@@ -1,4 +1,5 @@
 module;
+#include <rstd/enum.hpp>
 #include <rstd/macro.hpp>
 
 export module vecjs:core.value.string;
@@ -16,28 +17,67 @@ export namespace vecjs {
 enum class NormalizationForm { NFC, NFD, NFKC, NFKD };
 
 class JsString {
-    Rc<Vec<u16>> units_;
+    struct ShortUnits {
+        static constexpr rstd::size_t capacity = (sizeof(Vec<u16>) - sizeof(unsigned)) / sizeof(u16);
+        unsigned length;
+        u16 data[capacity];
 
-    explicit JsString(Vec<u16> units)
-        : units_(make_rc<Vec<u16>, rstd::rc::StoragePolicy::Embed>(rstd::move(units))) {}
+        ShortUnits() : length(0) {}
 
-    static auto concat_units(slice<u16> prefix, slice<u16> suffix) -> JsString {
+        auto view() const -> slice<u16> {
+            return slice<u16>::from_raw_parts(data, usize(length));
+        }
+        void append(slice<u16> source) {
+            rstd_assert(source.len() <= usize(capacity - length));
+            for (rstd::size_t i = 0; i < source.len().to_primitive(); ++i)
+                data[length + i] = source.as_raw_ptr()[i];
+            length += static_cast<unsigned>(source.len().to_primitive());
+        }
+    };
+    class Storage {
+        RSTD_ENUM_DEFAULT(Storage, (Short), (Short, (ShortUnits units;)),
+                          (Buffer, (Vec<u16> units;)))
+    };
+    Rc<Storage> units_;
+
+    static auto join_buffer(slice<u16> prefix, slice<u16> suffix) -> Vec<u16> {
         Vec<u16> result;
         result.reserve(prefix.len() + suffix.len());
         result.extend_from_slice(prefix);
         result.extend_from_slice(suffix);
-        return from_units(rstd::move(result));
+        return result;
+    }
+    static auto from_buffer(Vec<u16> units) -> JsString {
+        JsString result;
+        result.units_ = make_rc<Storage, rstd::rc::StoragePolicy::Embed>(
+            Storage::Buffer(rstd::move(units)));
+        return result;
+    }
+    static auto concat_units(slice<u16> prefix, slice<u16> suffix) -> JsString {
+        if (prefix.len() + suffix.len() > usize(ShortUnits::capacity))
+            return from_buffer(join_buffer(prefix, suffix));
+        JsString result;
+        result.units_ = make_rc<Storage, rstd::rc::StoragePolicy::Embed>();
+        auto &units = result.units_.get()->as_Short().units;
+        units.append(prefix);
+        units.append(suffix);
+        return result;
     }
 
   public:
     JsString() = default;
 
-    static auto from_units(Vec<u16> units) -> JsString { return JsString(rstd::move(units)); }
+    static auto from_units(Vec<u16> units) -> JsString {
+        if (units.len() <= usize(ShortUnits::capacity))
+            return from_slice(units.as_slice());
+        return from_buffer(rstd::move(units));
+    }
+    static auto from_slice(slice<u16> units) -> JsString {
+        return units.is_empty() ? JsString{} : concat_units(units, {});
+    }
 
     static auto from_code_unit(u16 unit) -> JsString {
-        auto make = [&] {
-            return from_units(Vec<u16>::from(slice<u16>::from_raw_parts(&unit, usize(1))));
-        };
+        auto make = [&] { return from_slice(slice<u16>::from_raw_parts(&unit, usize(1))); };
         auto index = unit.to_primitive();
         if (index >= 128)
             return make();
@@ -87,7 +127,12 @@ class JsString {
         return from_units(rstd::move(units));
     }
 
-    auto units() const -> slice<u16> { return units_ ? units_->as_slice() : slice<u16>{}; }
+    inline auto units() const -> slice<u16> {
+        if (!units_)
+            return {};
+        return units_->is_Short() ? units_->as_Short().units.view()
+                                  : units_->as_Buffer().units.as_slice();
+    }
     auto storage_identity() const -> const void * { return units_.get(); }
 
     auto length() const -> usize { return units().len(); }
@@ -102,7 +147,7 @@ class JsString {
             return *this;
         if (end - start == usize(1))
             return from_code_unit(at(start));
-        return from_units(Vec<u16>::from(units().subslice(start, end - start)));
+        return from_slice(units().subslice(start, end - start));
     }
     auto code_point_at(usize index) const -> rstd::uint32_t {
         auto first = at(index).to_primitive();
@@ -237,12 +282,19 @@ class JsString {
         if (suffix.is_empty())
             return;
         auto prefix = units();
-        if (prefix.is_empty())
+        if (prefix.is_empty()) {
             *this = other;
-        else if (this != &other && units_.is_unique())
-            units_.get()->extend_from_slice(suffix);
-        else
+        } else if (this == &other || !units_.is_unique()) {
             *this = concat_units(prefix, suffix);
+        } else {
+            auto &storage = *units_.get();
+            if (storage.is_Buffer())
+                storage.as_Buffer().units.extend_from_slice(suffix);
+            else if (prefix.len() + suffix.len() <= usize(ShortUnits::capacity))
+                storage.as_Short().units.append(suffix);
+            else
+                storage = Storage::Buffer(join_buffer(prefix, suffix));
+        }
     }
 
     // Host display replaces isolated surrogates; language values retain them.
