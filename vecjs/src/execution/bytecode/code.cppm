@@ -100,15 +100,20 @@ enum class Op {
     LoadBinding,
     LoadBindingForCall,
     ResolveBinding,
+    UpdateSlotLoop,
     AddSlotConstantDrop,
     CompareJumpIfFalse,
     StoreSlotDrop,
+    DiscardCompletion,
     StoreReferenceDrop,
     UpdateSlotDrop,
     ResolveBindingUpdateDrop,
     ResolveBindingUpdate,
+    ResolveBindingUpdateDiscard,
     CompareSlotJumpIfFalse,
     BinaryConstant,
+    LoadBindingNumber,
+    LoadSlotNumber,
     LoadSlotMethod,
     LoadBindingProperty,
     LoadBindingMethod,
@@ -146,6 +151,7 @@ enum class SlotKind { Parameter, Var, Let, Const };
 struct Slot {
     JsString name;
     SlotKind kind;
+    bool completion{};
 };
 
 } // namespace vecjs::bytecode
@@ -287,16 +293,21 @@ constexpr InstructionInfo instruction_info[] = {
     {"LoadBindingForCall"_str, Operand::Binding, usize(0), usize(2)},
     {"ResolveBinding"_str, Operand::Binding, usize(0), usize(0), InstructionInfo::Flow::Next,
      usize(0), usize(1)},
+    {"UpdateSlotLoop"_str, Operand::UpdateSlot, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"AddSlotConstantDrop"_str, Operand::Slot, usize(0), usize(0)},
     {"CompareJumpIfFalse"_str, Operand::Binary, usize(2), usize(0), InstructionInfo::Flow::Branch},
     {"StoreSlotDrop"_str, Operand::Slot, usize(1), usize(0)},
+    {"DiscardCompletion"_str, Operand::Slot, usize(1), usize(0)},
     {"StoreReferenceDrop"_str, Operand::None, usize(1), usize(0), InstructionInfo::Flow::Next,
      usize(1)},
     {"UpdateSlotDrop"_str, Operand::UpdateSlot, usize(0), usize(0)},
     {"ResolveBindingUpdateDrop"_str, Operand::Binding, usize(0), usize(0)},
     {"ResolveBindingUpdate"_str, Operand::Binding, usize(0), usize(1)},
+    {"ResolveBindingUpdateDiscard"_str, Operand::Binding, usize(0), usize(0)},
     {"CompareSlotJumpIfFalse"_str, Operand::Slot, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"BinaryConstant"_str, Operand::Constant, usize(1), usize(1)},
+    {"LoadBindingNumber"_str, Operand::Binding, usize(0), usize(1)},
+    {"LoadSlotNumber"_str, Operand::Slot, usize(0), usize(1)},
     {"LoadSlotMethod"_str, Operand::Slot, usize(0), usize(2)},
     {"LoadBindingProperty"_str, Operand::Binding, usize(0), usize(1)},
     {"LoadBindingMethod"_str, Operand::Binding, usize(0), usize(2)},
@@ -1016,7 +1027,49 @@ auto is_comparison(usize operand) -> bool {
     }
 }
 
-auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> void {
+auto mark_dead_completions(Vec<Instruction> &instructions, slice<Slot> slots,
+                           const HandlerTable &table, slice<bool> boundary) -> void {
+    Vec<usize> pending;
+    for (const auto &slot : slots) {
+        if (slot.completion) {
+            pending.resize(slots.len(), instructions.len());
+            break;
+        }
+    }
+    if (pending.is_empty())
+        return;
+
+    // Keep writes observable at control transfers, protected instructions and suspensions.
+    usize begin{};
+    for (usize pc{}; pc < instructions.len(); ++pc) {
+        if (boundary[pc])
+            begin = pc;
+        const auto &instruction = instructions[pc];
+        const auto &info = instruction_info[static_cast<unsigned>(instruction.op)];
+        if (info.flow != InstructionInfo::Flow::Next || instruction.op == Op::Await ||
+            instruction.op == Op::Yield || instruction.op == Op::YieldStar) {
+            begin = pc + usize(1);
+            continue;
+        }
+        if (info.operand != Operand::Slot && info.operand != Operand::UpdateSlot)
+            continue;
+        const auto index = instruction.operand;
+        if (!slots[index].completion || slots[index].kind != SlotKind::Var)
+            continue;
+        auto &previous = pending[index];
+        if (instruction.op == Op::StoreSlotDrop && table.covering(pc).is_none() &&
+            !table.cleanup(pc)) {
+            if (previous >= begin && previous < pc)
+                instructions[previous].op = Op::DiscardCompletion;
+            previous = pc;
+        } else {
+            previous = instructions.len();
+        }
+    }
+}
+
+auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
+                  slice<Slot> slots, slice<Value> constants) -> void {
     const auto length = instructions.len();
     auto boundary = branch_targets(instructions.as_slice());
     for (const auto &handler : table.entries) {
@@ -1086,12 +1139,34 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> 
         }
     }
 
+    mark_dead_completions(instructions, slots, table, boundary.as_slice());
     for (usize pc(1); pc < length; ++pc) {
         const auto op = instructions[pc].op;
+        if (op == Op::Jump && pc >= usize(2) && adjacent(pc)) {
+            auto &update = instructions[pc - usize(2)];
+            const auto target = instructions[pc].operand;
+            const auto &test = instructions[target];
+            if (update.op != Op::UpdateSlotDrop || target >= pc ||
+                test.op != Op::CompareSlotJumpIfFalse || test.operand != update.operand ||
+                test.scope_depth != update.scope_depth)
+                continue;
+            const auto from = table.covering(pc);
+            const auto to = table.covering(target);
+            if (from.is_some() != to.is_some() || (from.is_some() && *from != *to) ||
+                table.cleanup(pc) != table.cleanup(target))
+                continue;
+            update.op = Op::UpdateSlotLoop;
+            continue;
+        }
         if (op == Op::UpdateReference) {
             auto &binding = instructions[pc - usize(1)];
-            if (binding.op == Op::ResolveBinding && adjacent(pc))
-                binding.op = Op::ResolveBindingUpdate;
+            if (binding.op == Op::ResolveBinding && adjacent(pc)) {
+                const auto next = pc + usize(1);
+                binding.op = next < length && instructions[next].op == Op::DiscardCompletion &&
+                                     adjacent(next)
+                                 ? Op::ResolveBindingUpdateDiscard
+                                 : Op::ResolveBindingUpdate;
+            }
             continue;
         }
         if (op == Op::LoadNamedProperty || op == Op::LoadNamedPropertyForCall) {
@@ -1117,6 +1192,27 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> 
             if (left.op == Op::LoadSlot)
                 left.op = Op::CompareSlotJumpIfFalse;
         }
+    }
+
+    for (usize pc(1); pc < length; ++pc) {
+        auto &first = instructions[pc];
+        if (first.op != Op::BinaryConstant)
+            continue;
+        auto &base = instructions[pc - usize(1)];
+        if (base.op != Op::LoadBinding && base.op != Op::LoadSlot)
+            continue;
+        // The first constant records the number of following instructions to charge together.
+        auto next = pc;
+        while (next < length && instructions[next].op == Op::BinaryConstant && adjacent(next) &&
+               constants[instructions[next].operand].is_Number() &&
+               first.flags <= u32::MAX.to_primitive() - 2) {
+            first.flags += 2;
+            next += usize(2);
+            if (is_comparison(instructions[next - usize(1)].operand))
+                break;
+        }
+        if (first.flags != 0)
+            base.op = base.op == Op::LoadSlot ? Op::LoadSlotNumber : Op::LoadBindingNumber;
     }
 }
 
@@ -1189,7 +1285,7 @@ class Code {
         for (auto &property : named_properties)
             property.string_kind = property.key.string_property_kind();
         if (optimize)
-            mark_fusions(instructions, handler_table);
+            mark_fusions(instructions, handler_table, slots.as_slice(), constants.as_slice());
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                 rstd::move(constants), rstd::move(slots), layout,
                                 needs_function_environment, rstd::move(handler_table), suspension,

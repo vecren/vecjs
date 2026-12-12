@@ -186,6 +186,12 @@ class Frame {
         return value;
     }
 
+    inline void pop_into(Value &destination) {
+        auto &slot = value_slot(--stack_top_);
+        destination = rstd::move(slot);
+        slot.release_owned_payload();
+    }
+
     inline void drop() { value_slot(--stack_top_).release_owned_payload(); }
 
     template <class Context>
@@ -842,6 +848,26 @@ class Frame {
             push(*value);
             return true;
         };
+        auto apply_number_constants = [&](Value &left, const Instruction *first) {
+            const auto count = first->flags;
+            if (!left.is_Number() || !context.try_charge_instructions(count))
+                return;
+            for (unsigned i = 0; i < count; i += 2) {
+                const auto &right = constants[first[i].operand];
+                const auto op = static_cast<Punctuator>(first[i + 1].operand.to_primitive());
+                operators::apply_number_binary(op, left, right.as_Number().value);
+            }
+            pc_ += usize(count);
+        };
+        auto comparison_rhs = [&](const Instruction &rhs) -> const Value * {
+            return rhs.op == Op::Constant ? &constants[rhs.operand] : read_slot(rhs.operand);
+        };
+        auto compare_slot = [&](const Instruction *test, double left, double right) {
+            const auto operation = static_cast<Punctuator>(test[2].operand.to_primitive());
+            pc_ += usize(3);
+            if (!operators::compare_numbers(operation, left, right))
+                jump(context, test[3].operand);
+        };
         auto apply_constant = [&](Punctuator op, Value &left, const Value &right,
                                   rstd::uint64_t counted, rstd::uint64_t folded) {
             const bool numbers = left.is_Number() && right.is_Number();
@@ -889,6 +915,15 @@ class Frame {
                     return Ok(context.uninitialized_local(slots[argument].name));
                 break;
             }
+            case Op::DiscardCompletion:
+                locals[argument.to_primitive()].replace_Undefined();
+                if (context.try_charge_fused_steps(1)) {
+                    ++pc_;
+                    drop();
+                } else {
+                    rstd_try(discard_fused_result(context));
+                }
+                break;
             case Op::StoreSlotDrop:
             case Op::StoreSlot:
                 if (initialized && !initialized[argument.to_primitive()]) [[unlikely]]
@@ -896,7 +931,7 @@ class Frame {
                 if (slots[argument].kind == SlotKind::Const) [[unlikely]]
                     return Ok(context.immutable_local(slots[argument].name));
                 if (instruction.op == Op::StoreSlotDrop && context.try_charge_fused_steps(1)) {
-                    locals[argument.to_primitive()] = pop();
+                    pop_into(locals[argument.to_primitive()]);
                     ++pc_;
                     break;
                 }
@@ -908,18 +943,21 @@ class Frame {
                 if (initialized[argument.to_primitive()]) [[unlikely]]
                     return Err(Diagnostic{DiagnosticKind::HostError, span,
                                           "bytecode slot is already initialized"_str});
-                locals[argument.to_primitive()] = pop();
+                pop_into(locals[argument.to_primitive()]);
                 initialized[argument.to_primitive()] = true;
                 break;
             case Op::ResetSlot:
                 locals[argument.to_primitive()] = Value{};
                 initialized[argument.to_primitive()] = false;
                 break;
+            case Op::ResolveBindingUpdateDiscard:
             case Op::ResolveBindingUpdate: {
+                const bool discard = instruction.op == Op::ResolveBindingUpdateDiscard;
                 const auto flags = instructions[pc_].flags;
                 double result;
                 auto update = [&](double &number, rstd::uint64_t lookup_steps) {
-                    if (!context.try_charge_instructions(1, lookup_steps))
+                    if (!context.try_charge_instructions(discard ? 2 : 1,
+                                                         lookup_steps + (discard ? 1 : 0)))
                         return false;
                     const auto previous = number;
                     number = operators::update_number(previous, (flags & 1u) != 0);
@@ -927,8 +965,13 @@ class Frame {
                     return true;
                 };
                 if (context.try_update_number(*code_, argument, update)) {
-                    push(Value::Number(result));
-                    ++pc_;
+                    if (discard) {
+                        locals[cursor[2].operand.to_primitive()].replace_Undefined();
+                        pc_ += usize(3);
+                    } else {
+                        push(Value::Number(result));
+                        ++pc_;
+                    }
                     break;
                 }
                 [[fallthrough]];
@@ -994,6 +1037,15 @@ class Frame {
                 }
                 break;
             }
+            case Op::LoadSlotNumber: {
+                const auto *base = read_slot(argument);
+                if (!base) [[unlikely]]
+                    return Ok(context.uninitialized_local(slots[argument].name));
+                auto &destination = value_slot(stack_top_++);
+                destination = *base;
+                apply_number_constants(destination, cursor + 1);
+                break;
+            }
             case Op::LoadSlotMethod: {
                 const auto *base = read_slot(argument);
                 if (!base) [[unlikely]]
@@ -1010,6 +1062,7 @@ class Frame {
             }
             case Op::LoadBindingProperty:
             case Op::LoadBindingMethod:
+            case Op::LoadBindingNumber:
             case Op::LoadBinding:
             case Op::LoadBindingForCall: {
                 const bool property = instruction.op == Op::LoadBindingProperty ||
@@ -1031,6 +1084,8 @@ class Frame {
                 }
                 if (loaded == BindingLoad::Property)
                     ++pc_;
+                else if (instruction.op == Op::LoadBindingNumber)
+                    apply_number_constants(destination, cursor + 1);
                 stack_top_ += for_call && (!property || loaded == BindingLoad::Property)
                                   ? usize(2) : usize(1);
                 break;
@@ -1104,17 +1159,11 @@ class Frame {
                 const auto *left = read_slot(argument);
                 if (!left) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
-                const auto &rhs = cursor[1];
-                const auto *right = rhs.op == Op::Constant ? &constants[rhs.operand]
-                                                           : read_slot(rhs.operand);
+                const auto *right = comparison_rhs(cursor[1]);
                 // The second load and comparison are counted. The folded branch only costs a step.
                 if (left->is_Number() && right && right->is_Number() &&
                     context.try_charge_instructions(2, 1)) {
-                    const auto operation = static_cast<Punctuator>(cursor[2].operand.to_primitive());
-                    pc_ += usize(3);
-                    if (!operators::compare_numbers(operation, left->as_Number().value,
-                                                    right->as_Number().value))
-                        jump(context, cursor[3].operand);
+                    compare_slot(cursor, left->as_Number().value, right->as_Number().value);
                 } else {
                     push(*left);
                 }
@@ -1158,6 +1207,7 @@ class Frame {
                 replace_operands(usize(2), rstd::move(result).take_value());
                 break;
             }
+            case Op::UpdateSlotLoop:
             case Op::UpdateSlotDrop:
             case Op::UpdateSlot: {
                 if (initialized && !initialized[argument.to_primitive()]) [[unlikely]]
@@ -1171,7 +1221,20 @@ class Frame {
                     auto &slot = target.as_Number().value;
                     auto previous = slot;
                     auto next = operators::update_number(previous, increment);
-                    if (instruction.op == Op::UpdateSlotDrop && context.try_charge_fused_steps(1)) {
+                    if (instruction.op == Op::UpdateSlotLoop) {
+                        const auto header = cursor[2].operand;
+                        const auto *test = &instructions[header];
+                        const auto *right = comparison_rhs(test[1]);
+                        // Count the jump, both loads and comparison. Drop and branch only cost steps.
+                        if (right && right->is_Number() && context.try_charge_instructions(4, 2)) {
+                            slot = next;
+                            jump(context, header);
+                            ++pc_;
+                            compare_slot(test, next, right->as_Number().value);
+                            break;
+                        }
+                    }
+                    if (instruction.op != Op::UpdateSlot && context.try_charge_fused_steps(1)) {
                         slot = next;
                         ++pc_;
                         break;
@@ -1188,7 +1251,7 @@ class Frame {
                     target = next;
                     push(prefix ? rstd::move(next) : rstd::move(result).take_value());
                 }
-                if (instruction.op == Op::UpdateSlotDrop)
+                if (instruction.op != Op::UpdateSlot)
                     rstd_try(discard_fused_result(context));
                 break;
             }
@@ -1204,8 +1267,8 @@ class Frame {
             }
             case Op::Return:
                 if (context.return_slot) {
-                    *context.return_slot = pop();
-                    return Ok(Completion::normal());
+                    pop_into(*context.return_slot);
+                    return Ok<Completion, Diagnostic>(Completion::normal());
                 }
                 return Ok(Completion::return_(pop()));
             default: {
@@ -1461,7 +1524,7 @@ class Frame::Buffer {
         if (value_layout_) {
             // A value-only frame cannot grow side storage or retain continuation state.
             frame.truncate_stack(frame.code_->slots().len());
-            for (usize index{}; index < frame.stack_top_; ++index)
+            for (auto index = frame.borrowed_parameters_.len(); index < frame.stack_top_; ++index)
                 frame.value_slot(index).replace_Undefined();
             frame.borrowed_parameters_ = {};
             frame.pc_ = {};

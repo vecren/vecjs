@@ -169,7 +169,7 @@ class BodyCompiler {
 
     auto new_completion_slot() -> usize {
         const auto slot = slots_.len();
-        slots_.push(Slot{JsString{}, SlotKind::Var});
+        slots_.push(Slot{JsString{}, SlotKind::Var, true});
         return slot;
     }
     void store_completion(Span span) {

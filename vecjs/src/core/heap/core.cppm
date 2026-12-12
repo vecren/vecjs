@@ -570,6 +570,7 @@ auto needs_tracing(const Value &value) -> bool { return value.is_Object() || val
 struct ActiveRootSource {
     const void *state;
     void (*trace)(const void *, Vec<RootData> &);
+    const ActiveRootSource *previous;
 };
 
 struct HeapStorage {
@@ -592,7 +593,7 @@ struct HeapStorage {
     Vec<usize> free_roots;
     Vec<RootData> scoped_roots;
     usize root_scope_depth{};
-    Vec<ActiveRootSource> active_roots;
+    const ActiveRootSource *active_roots{};
     rstd::uint64_t binding_layout_version{1};
     rstd::uint64_t prototype_path_version{1};
     mutable NativeLink native_links[native_link_count];
@@ -791,11 +792,11 @@ class ScopedRoots {
 
 class ActiveRoots {
     Rc<HeapStorage> storage_;
-    const void *state_;
+    ActiveRootSource source_;
 
     template <class State>
     ActiveRoots(Rc<HeapStorage> storage, const State &state)
-        : storage_(rstd::move(storage)), state_(&state) {
+        : storage_(rstd::move(storage)) {
         auto trace = [](const void *pointer, Vec<RootData> &work) {
             auto value = [&](const Value &edge) {
                 if (needs_tracing(edge))
@@ -804,7 +805,9 @@ class ActiveRoots {
             auto environment = [&](EnvironmentId id) { work.push(root_data(id)); };
             static_cast<const State *>(pointer)->trace(value, environment);
         };
-        storage_.get()->active_roots.push(ActiveRootSource{state_, trace});
+        auto &head = storage_.get()->active_roots;
+        source_ = {&state, trace, head};
+        head = &source_;
     }
     friend class Heap;
 
@@ -812,8 +815,9 @@ class ActiveRoots {
     ActiveRoots(const ActiveRoots &) = delete;
     auto operator=(const ActiveRoots &) -> ActiveRoots & = delete;
     ~ActiveRoots() {
-        auto source = storage_.get()->active_roots.pop().unwrap();
-        rstd_assert(source.state == state_);
+        auto &head = storage_.get()->active_roots;
+        rstd_assert(head == &source_);
+        head = source_.previous;
     }
 };
 
@@ -3838,8 +3842,8 @@ class Heap {
                 work.push(RootData(*root));
         for (const auto &root : storage_.get()->scoped_roots)
             work.push(RootData(root));
-        for (const auto &source : storage_.get()->active_roots)
-            source.trace(source.state, work);
+        for (auto *source = storage.active_roots; source; source = source->previous)
+            source->trace(source->state, work);
         auto alive = [&](collection::WeakIdentity identity) {
             auto id = identity.value;
             if (id.heap == 0)
