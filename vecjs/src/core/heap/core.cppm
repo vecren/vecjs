@@ -215,7 +215,8 @@ class PropertyLookup {
 };
 class ObjectData {
     RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RegExp, (Rc<regexp::Program> value;)),
-              (Ordinary), (Arguments), (Array), (Error), (Boolean, (bool value;)),
+              (Ordinary), (Arguments), (Array, (usize dense_prefix;)), (Error),
+              (Boolean, (bool value;)),
               (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
               (ArrayBuffer, (ArrayBufferData value;)),
               (SharedArrayBuffer, (SharedArrayBufferData value;)),
@@ -280,11 +281,16 @@ class ObjectProperties {
         return None();
     }
     auto operator[](usize position) const -> const Property & { return *entries_[position]; }
-    inline auto borrow_data_value(usize position, rstd::uint64_t version) const -> const Value * {
-        if (version != layout_version_)
-            return nullptr;
+    auto has_key_at(usize position, const PropertyKey &key) const -> bool {
+        return position < entries_.len() && entries_[position].is_some() &&
+               entries_[position]->key == key;
+    }
+    inline auto borrow_data_value(usize position) const -> const Value * {
         const auto &property = *entries_[position];
         return property.accessor ? nullptr : &property.value;
+    }
+    inline auto borrow_data_value(usize position, rstd::uint64_t version) const -> const Value * {
+        return version == layout_version_ ? borrow_data_value(position) : nullptr;
     }
     inline auto borrow_writable_value(usize position) -> Value * {
         auto &property = *entries_[position];
@@ -1964,6 +1970,10 @@ class Heap {
             return Ok(PropertyDefinition::Defined(false));
         if (!rstd_try(ordinary_define(id, key, descriptor)))
             return Ok(PropertyDefinition::Defined(false));
+        // The non-configurable length property occupies slot zero.
+        auto &dense = object->data.as_Array().dense_prefix;
+        if (usize(*index) == dense && object->properties().has_key_at(dense + usize(1), key))
+            ++dense;
         if (*index >= old)
             (void)rstd_try(ordinary_define(
                 id, length_key, {.value = Some(Value::Number(static_cast<double>(*index) + 1))}));
@@ -2027,7 +2037,7 @@ class Heap {
         -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(prototype));
         auto id = root.value().as_Object().id;
-        rstd_try(storage_.get()->resolve(id))->data = ObjectData::Array();
+        rstd_try(storage_.get()->resolve(id))->data = ObjectData::Array(usize());
         (void)rstd_try(ordinary_define(id, JsString::from_utf8("length"_str),
                                        {.value = Some(Value::Number(length)),
                                         .writable = Some(true),
@@ -3249,6 +3259,18 @@ class Heap {
         }
         return Ok(true);
     }
+    auto borrow_dense_array_element(const ObjectId &id, double key) const -> const Value * {
+        auto index = array_index(key);
+        if (index.is_none())
+            return nullptr;
+        auto found = storage_->resolve(id);
+        if (found.is_err())
+            return nullptr;
+        const auto *object = found.unwrap();
+        if (!object->data.is_Array() || usize(*index) >= object->data.as_Array().dense_prefix)
+            return nullptr;
+        return object->properties().borrow_data_value(usize(*index) + usize(1));
+    }
     auto is_array(const Value &value) const -> Result<bool, HeapError> {
         if (!value.is_Object())
             return Ok(false);
@@ -3616,6 +3638,12 @@ class Heap {
         if (mapping.is_some())
             (void)object->arguments.remove(*mapping);
         storage_.get()->invalidate_prototype_paths(*object);
+        if (object->data.is_Array()) {
+            // Compaction preserves the order of all slots before the deletion.
+            auto &dense = object->data.as_Array().dense_prefix;
+            if (*index <= dense)
+                dense = *index - usize(1);
+        }
         object->properties().remove(*index);
         return Ok(true);
     }

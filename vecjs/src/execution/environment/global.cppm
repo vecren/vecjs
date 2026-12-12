@@ -502,27 +502,21 @@ class GlobalEnvironment {
             [&] { return load_global(context, start, name, strict, allow_unresolvable, receiver, span); });
     }
 
-    template <class Context>
-    inline auto try_load_binding(Context &context, const EnvironmentId &start,
-                                 const IndexedBinding &binding, Value &destination,
-                                 Value *receiver) -> bool {
+    struct BorrowedBinding {
+        const Value *value;
+        rstd::uint64_t steps;
+    };
+    // The linked value can be borrowed until the next reentrant operation.
+    inline auto borrow_binding(const EnvironmentId &start, const IndexedBinding &binding) const
+        -> BorrowedBinding {
         const auto &link = binding.environment_;
         if (!link.matches(start, heap_.binding_layout_version()))
-            return false;
-        const Value *value = nullptr;
-        auto steps = link.steps;
+            return {};
         if (link.binding.is_some())
-            value = heap_.borrow_direct_binding(*link.binding);
-        else if (binding.global_.is_some()) {
-            value = object_.borrow(*binding.global_);
-            steps += 3;
-        }
-        if (!value || !context.try_charge_fused_steps(steps))
-            return false;
-        if (receiver)
-            *receiver = Value{};
-        destination = *value;
-        return true;
+            return {heap_.borrow_direct_binding(*link.binding), link.steps};
+        if (binding.global_.is_some())
+            return {object_.borrow(*binding.global_), link.steps + 3};
+        return {};
     }
 
     template <class Context>

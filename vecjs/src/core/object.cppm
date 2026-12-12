@@ -97,6 +97,15 @@ inline auto array_index(const PropertyKey &key) -> Option<rstd::uint32_t> {
     return key.is_string() ? array_index(key.string()) : None();
 }
 
+inline auto array_index(double key) -> Option<rstd::uint32_t> {
+    if (!(key >= 0 && key < 0xffffffffu))
+        return None();
+    auto index = static_cast<rstd::uint32_t>(key);
+    if (key != index)
+        return None();
+    return Some(rstd::uint32_t(index));
+}
+
 struct PropertyDescriptor {
     Option<Value> value;
     Option<bool> writable;

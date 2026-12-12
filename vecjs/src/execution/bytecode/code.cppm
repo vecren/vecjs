@@ -108,6 +108,8 @@ enum class Op {
     ResolveBindingUpdateDrop,
     CompareSlotJumpIfFalse,
     BinaryConstant,
+    LoadBindingProperty,
+    LoadBindingMethod,
 };
 
 struct Instruction {
@@ -292,9 +294,11 @@ constexpr InstructionInfo instruction_info[] = {
     {"ResolveBindingUpdateDrop"_str, Operand::Binding, usize(0), usize(0)},
     {"CompareSlotJumpIfFalse"_str, Operand::Slot, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"BinaryConstant"_str, Operand::Constant, usize(1), usize(1)},
+    {"LoadBindingProperty"_str, Operand::Binding, usize(0), usize(1)},
+    {"LoadBindingMethod"_str, Operand::Binding, usize(0), usize(2)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::BinaryConstant) + 1);
+              static_cast<unsigned>(Op::LoadBindingMethod) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -1080,6 +1084,13 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table) -> 
 
     for (usize pc(1); pc < length; ++pc) {
         const auto op = instructions[pc].op;
+        if (op == Op::LoadNamedProperty || op == Op::LoadNamedPropertyForCall) {
+            auto &base = instructions[pc - usize(1)];
+            if (base.op == Op::LoadBinding && adjacent(pc))
+                base.op = op == Op::LoadNamedProperty ? Op::LoadBindingProperty
+                                                      : Op::LoadBindingMethod;
+            continue;
+        }
         if ((op != Op::Binary && op != Op::CompareJumpIfFalse) || !adjacent(pc))
             continue;
         auto &right = instructions[pc - usize(1)];

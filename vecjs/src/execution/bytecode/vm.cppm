@@ -22,6 +22,8 @@ using namespace rstd::literals;
 
 export namespace vecjs::bytecode {
 
+enum class BindingLoad { Miss, Value, Property };
+
 class Frame {
     class SavedReference {
         RSTD_ENUM(SavedReference, (Binding, (BindingTarget target; usize index;)),
@@ -974,32 +976,43 @@ class Frame {
                 }
                 break;
             }
+            case Op::LoadBindingProperty:
+            case Op::LoadBindingMethod:
             case Op::LoadBinding:
             case Op::LoadBindingForCall: {
+                const bool property = instruction.op == Op::LoadBindingProperty ||
+                                      instruction.op == Op::LoadBindingMethod;
+                const bool for_call = instruction.op == Op::LoadBindingForCall ||
+                                      instruction.op == Op::LoadBindingMethod;
                 auto &destination = value_slot(stack_top_);
-                auto *receiver = instruction.op == Op::LoadBindingForCall
-                                     ? &value_slot(stack_top_ + usize(1))
-                                     : nullptr;
-                const bool thrown = rstd_try(context.load_binding(
-                    *code_, argument, span, destination, receiver, instruction.flags != 0));
-                ++stack_top_;
-                if (thrown)
-                    return Ok(Completion::throw_(pop()));
-                if (receiver)
-                    ++stack_top_;
+                auto *receiver = for_call ? &value_slot(stack_top_ + usize(1)) : nullptr;
+                auto loaded = context.try_load_binding(*code_, argument, destination, receiver,
+                                                       property ? &cursor[1].operand : nullptr);
+                if (loaded == BindingLoad::Miss) [[unlikely]] {
+                    const bool thrown = rstd_try(context.load_binding(
+                        *code_, argument, span, destination, property ? nullptr : receiver,
+                        instruction.flags != 0));
+                    if (thrown) {
+                        ++stack_top_;
+                        return Ok(Completion::throw_(pop()));
+                    }
+                }
+                if (loaded == BindingLoad::Property)
+                    ++pc_;
+                stack_top_ += for_call && (!property || loaded == BindingLoad::Property)
+                                  ? usize(2) : usize(1);
                 break;
             }
             case Op::LoadProperty:
             case Op::LoadPropertyForCall: {
-                bool for_call = instruction.op == Op::LoadPropertyForCall;
-                Value receiver;
-                auto result = rstd_try(context.load_property(operand(usize(2)), operand(usize(1)),
-                                                             span, for_call ? &receiver : nullptr));
-                if (result.abrupt())
-                    return Ok(rstd::move(result).into_completion());
-                replace_operands(usize(2), rstd::move(result).take_value());
-                if (for_call)
-                    push(rstd::move(receiver));
+                const bool for_call = instruction.op == Op::LoadPropertyForCall;
+                const bool thrown = rstd_try(context.load_property(
+                    value_slot(stack_top_ - usize(2)), value_slot(stack_top_ - usize(1)),
+                    span, for_call));
+                if (!for_call || thrown)
+                    drop();
+                if (thrown)
+                    return Ok(Completion::throw_(pop()));
                 break;
             }
             case Op::LoadNamedProperty:

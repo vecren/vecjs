@@ -912,8 +912,15 @@ class Runtime {
         }
         return get_primitive_property(base, key, receiver, span);
     }
+    static auto property_destination(Value &base, Value *receiver) {
+        return [&base, receiver](auto &&value) {
+            if (receiver)
+                *receiver = rstd::move(base);
+            base = rstd::forward<decltype(value)>(value);
+        };
+    }
     template <class Store>
-    static auto finish_named_read(Value &base, ValueResult &&result, Store store) -> bool {
+    static auto finish_property_load(Value &base, ValueResult &&result, Store store) -> bool {
         const bool abrupt = result.abrupt();
         if (abrupt)
             base = rstd::move(result).take_value();
@@ -933,7 +940,7 @@ class Runtime {
             if (!lookup->is_Prototype()) {
                 auto result =
                     rstd_try(finish_property_lookup(path.object(), *lookup, key, base, span));
-                return Ok(finish_named_read(base, rstd::move(result), store));
+                return Ok(finish_property_load(base, rstd::move(result), store));
             }
             if (lookup->as_Prototype().object.is_none()) {
                 store(Value{});
@@ -941,39 +948,43 @@ class Runtime {
             }
         }
     }
+    auto named_property_target(const Value &base, const bytecode::NamedProperty &property,
+                               ObjectId &object, rstd::uint64_t &steps) -> bool {
+        // The literal key is charged separately from the property access.
+        steps = 1;
+        if (base.is_Object()) {
+            object = base.as_Object().id;
+            return true;
+        }
+        if (base.is_Null() || base.is_Undefined())
+            return false;
+        ++steps;
+        if (base.is_String() && property.string_kind != PropertyKey::StringPropertyKind::Ordinary)
+            return false;
+        object = realm().primitive_prototype(base.tag());
+        return true;
+    }
     auto read_named_property(Value &base, const bytecode::NamedProperty &property, Value *receiver,
                              Heap::NamedPropertyLink &link)
         -> Result<bool, Diagnostic> {
         const auto &key = link.key();
         const auto span = property.access_span;
-        auto store = [&base, receiver](auto &&value) {
-            if (receiver)
-                *receiver = rstd::move(base);
-            base = rstd::forward<decltype(value)>(value);
-        };
-        // The literal key was charged at dispatch. All remaining steps share the access span.
-        rstd::uint64_t steps = 1;
+        auto store = property_destination(base, receiver);
+        rstd::uint64_t steps;
         ObjectId object;
-        if (base.is_Object())
-            object = base.as_Object().id;
-        else {
-            if (base.is_Null() || base.is_Undefined()) {
-                rstd_try(tick(span));
+        if (!named_property_target(base, property, object, steps)) {
+            rstd_try(tick_many(span, steps));
+            if (!base.is_String()) {
                 auto result = rstd_try(get_value_property(base, key, base, span));
-                return Ok(finish_named_read(base, rstd::move(result), store));
+                return Ok(finish_property_load(base, rstd::move(result), store));
             }
-            ++steps;
-            if (base.is_String() &&
-                property.string_kind != PropertyKey::StringPropertyKind::Ordinary) {
-                rstd_try(tick_many(span, steps));
-                steps = 0;
-                auto own = Heap::primitive_string_property(base.as_String().value, key,
-                                                          property.string_kind);
-                if (own.is_some()) {
-                    store(rstd::move(*own));
-                    return Ok(false);
-                }
+            auto own = Heap::primitive_string_property(base.as_String().value, key,
+                                                      property.string_kind);
+            if (own.is_some()) {
+                store(rstd::move(*own));
+                return Ok(false);
             }
+            steps = 0;
             object = realm().primitive_prototype(base.tag());
         }
         auto try_store = [this, steps, store](const Value &value, auto depth) {
@@ -2939,16 +2950,55 @@ class Runtime {
             auto &environment = binding_environment();
             auto &binding = bytecode_links(code).binding(index);
             const auto &start = binding_start();
-            if (environment.try_load_binding(*this, start, binding, destination, receiver)) [[likely]]
-                return Ok(false);
             OperationContext operations{runtime};
             return environment.load_binding(operations, start, binding, code.binding_names()[index],
                                             runtime.context_.strict(), allow_unresolvable,
                                             destination, receiver, span);
         }
-        auto load_property(Value base, Value key, Span span, Value *receiver)
-            -> Result<ValueResult, Diagnostic> {
-            return read(property_reference(rstd::move(base), rstd::move(key)), span, receiver);
+        auto try_load_binding(const bytecode::Code &code, usize binding, Value &destination,
+                              Value *receiver, const usize *field) -> bytecode::BindingLoad {
+            using bytecode::BindingLoad;
+            auto &sites = bytecode_links(code);
+            const auto &site = sites.binding(binding);
+            const auto linked = binding_environment().borrow_binding(binding_start(), site);
+            if (!linked.value)
+                return BindingLoad::Miss;
+            ObjectId object;
+            rstd::uint64_t steps;
+            if (field && runtime.named_property_target(*linked.value, code.named_property(*field),
+                                                        object, steps)) {
+                auto write = [&](const Value &value, auto depth) {
+                    if (!try_charge_instructions(1, linked.steps + steps + depth))
+                        return false;
+                    if (receiver)
+                        *receiver = *linked.value;
+                    destination = value;
+                    return true;
+                };
+                if (runtime.heap_.try_load_named_property(object, sites.field(*field), write))
+                    return BindingLoad::Property;
+            }
+            if (!try_charge_fused_steps(linked.steps))
+                return BindingLoad::Miss;
+            if (receiver && !field)
+                *receiver = Value{};
+            destination = *linked.value;
+            return BindingLoad::Value;
+        }
+        auto load_property(Value &base, Value &key, Span span, bool for_call)
+            -> Result<bool, Diagnostic> {
+            auto store = property_destination(base, for_call ? &key : nullptr);
+            if (base.is_Object() && key.is_Number()) {
+                const auto *value = runtime.heap_.borrow_dense_array_element(
+                    base.as_Object().id, key.as_Number().value);
+                if (value && runtime.try_charge_steps(1)) {
+                    store(*value);
+                    return Ok(false);
+                }
+            }
+            auto reference = property_reference(base, key);
+            auto result = rstd_try(runtime.read_reference(reference, span));
+            return Ok(finish_property_load(base, rstd::move(result), store));
         }
         auto load_named_property(Value &base, const bytecode::Code &code, usize index,
                                  Value *receiver) -> Result<bool, Diagnostic> {
