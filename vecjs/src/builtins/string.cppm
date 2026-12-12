@@ -19,15 +19,19 @@ inline auto code_unit(double value) -> u16 {
 template <class Context, class Finish>
 auto with_char_codes(Context &context, slice<Value> args, Span span, Finish finish)
     -> Result<decltype(finish(JsString{})), Diagnostic> {
-    Vec<u16> units;
-    for (const auto &value : args) {
+    if (args.len() == usize(1)) {
         rstd_try(context.tick(span));
-        auto unit = code_unit(value.as_Number().value);
-        if (args.len() == usize(1))
-            return Ok(finish(JsString::from_code_unit(unit)));
-        units.push(rstd::move(unit));
+        return Ok(finish(JsString::from_code_unit(code_unit(args[usize()].as_Number().value))));
     }
-    return Ok(finish(JsString::from_units(rstd::move(units))));
+    auto text = rstd_try(JsString::from_bounded_units<Diagnostic>(
+        args.len(), [&](auto &units) -> Result<rstd::empty, Diagnostic> {
+            for (const auto &value : args) {
+                rstd_try(context.tick(span));
+                units.push(code_unit(value.as_Number().value));
+            }
+            return Ok(rstd::empty{});
+        }));
+    return Ok(finish(rstd::move(text)));
 }
 template <class Context, class Finish>
 auto from_char_codes(Context &context, slice<Value> args, Span span, Finish finish)

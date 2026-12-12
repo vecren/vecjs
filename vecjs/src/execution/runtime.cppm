@@ -255,6 +255,8 @@ class Runtime {
     Vec<Root> kept_objects_;
     unsigned depth_{};
     rstd::uint64_t steps_{};
+    // Zero forces positive charges through tick for agent polling or depth errors.
+    rstd::uint64_t fast_step_limit_{};
     struct BytecodeEntry {
         Script script;
         Option<FunctionId> function;
@@ -274,10 +276,25 @@ class Runtime {
         realm().initialize(context);
     }
 
+    struct CounterGuard {
+        unsigned &count;
+        explicit CounterGuard(unsigned &value) : count(value) { ++count; }
+        ~CounterGuard() { --count; }
+    };
+    void set_depth(unsigned depth) {
+        depth_ = depth;
+        fast_step_limit_ =
+            agent_.control.is_none() && depth < options_.max_depth ? options_.max_steps : 0;
+    }
+    void initialize_limits(const RunOptions &options) {
+        options_ = options;
+        steps_ = 0;
+        set_depth(0);
+    }
     struct DepthGuard {
-        unsigned &depth;
-        explicit DepthGuard(unsigned &value) : depth(value) { ++depth; }
-        ~DepthGuard() { --depth; }
+        Runtime &runtime;
+        explicit DepthGuard(Runtime &rt) : runtime(rt) { rt.set_depth(rt.depth_ + 1); }
+        ~DepthGuard() { runtime.set_depth(runtime.depth_ - 1); }
     };
     static auto id(const Root &root) -> ObjectId { return root.value().as_Object().id; }
     static auto string(ref<str> text) -> JsString { return JsString::from_utf8(text); }
@@ -563,7 +580,7 @@ class Runtime {
         auto snapshot = heap_.proxy(object).unwrap();
         if (snapshot.is_some()) {
             rstd_try(tick(span));
-            DepthGuard depth(depth_);
+            DepthGuard depth(*this);
             OperationContext context{*this};
             return proxy_operations::define(context, *snapshot, key, descriptor, span);
         }
@@ -678,7 +695,7 @@ class Runtime {
         if (depth_ >= options_.max_depth)
             return Err(
                 Diagnostic{DiagnosticKind::ResourceLimit, span, "execution depth exceeded"_str});
-        DepthGuard guard(depth_);
+        DepthGuard guard(*this);
         rstd_try(tick(span));
         if (!target.is_Object())
             return Ok(type_error("right operand is not an object"_str));
@@ -776,7 +793,7 @@ class Runtime {
         }
         case PropertyLookup::Tag::Proxy: {
             auto current_root = heap_.root(Value::Object(object)).unwrap();
-            DepthGuard depth(depth_);
+            DepthGuard depth(*this);
             OperationContext context{*this};
             auto result = rstd_try(proxy_operations::get(
                 context, lookup.as_Proxy().snapshot, key, receiver, span));
@@ -845,7 +862,7 @@ class Runtime {
             auto id = current.value().as_Object().id;
             auto snapshot = heap_.proxy(id).unwrap();
             if (snapshot.is_some()) {
-                DepthGuard depth(depth_);
+                DepthGuard depth(*this);
                 return proxy_operations::set(context, *snapshot, key, value, receiver, span);
             }
             if (heap_.is_module_namespace(id).unwrap())
@@ -1154,7 +1171,7 @@ class Runtime {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();
             if (snapshot.is_some()) {
                 rstd_try(runtime.tick(span));
-                DepthGuard depth(runtime.depth_);
+                DepthGuard depth(runtime);
                 return proxy_operations::own_property(*this, *snapshot, key, span);
             }
             auto id = object.as_Object().id;
@@ -1177,7 +1194,7 @@ class Runtime {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();
             if (snapshot.is_some()) {
                 rstd_try(runtime.tick(span));
-                DepthGuard depth(runtime.depth_);
+                DepthGuard depth(runtime);
                 return proxy_operations::own_keys(*this, *snapshot, span);
             }
 
@@ -1187,7 +1204,7 @@ class Runtime {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();
             if (snapshot.is_some()) {
                 rstd_try(runtime.tick(span));
-                DepthGuard depth(runtime.depth_);
+                DepthGuard depth(runtime);
                 return proxy_operations::get_prototype(*this, *snapshot, span);
             }
 
@@ -1200,7 +1217,7 @@ class Runtime {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();
             if (snapshot.is_some()) {
                 rstd_try(runtime.tick(span));
-                DepthGuard depth(runtime.depth_);
+                DepthGuard depth(runtime);
                 return proxy_operations::set_prototype(*this, *snapshot, prototype, span);
             }
 
@@ -1214,7 +1231,7 @@ class Runtime {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();
             if (snapshot.is_some()) {
                 rstd_try(runtime.tick(span));
-                DepthGuard depth(runtime.depth_);
+                DepthGuard depth(runtime);
                 return proxy_operations::extensibility(*this, *snapshot, false, span);
             }
 
@@ -1225,7 +1242,7 @@ class Runtime {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();
             if (snapshot.is_some()) {
                 rstd_try(runtime.tick(span));
-                DepthGuard depth(runtime.depth_);
+                DepthGuard depth(runtime);
                 return proxy_operations::extensibility(*this, *snapshot, true, span);
             }
 
@@ -1237,7 +1254,7 @@ class Runtime {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();
             if (snapshot.is_some()) {
                 rstd_try(runtime.tick(span));
-                DepthGuard depth(runtime.depth_);
+                DepthGuard depth(runtime);
                 return proxy_operations::has_or_delete(*this, *snapshot, key, true, span);
             }
 
@@ -1263,7 +1280,7 @@ class Runtime {
                     return Ok(Completion::normal(Value::Boolean(lookup.as_Presence().found)));
                 if (lookup.is_Proxy()) {
                     auto current_root = runtime.heap_.root(Value::Object(id)).unwrap();
-                    DepthGuard depth(runtime.depth_);
+                    DepthGuard depth(runtime);
                     return proxy_operations::has_or_delete(*this, lookup.as_Proxy().snapshot, key,
                                                            false, span);
                 }
@@ -1819,7 +1836,7 @@ class Runtime {
     }
     auto perform_eval(Value value, bool direct, Span span) -> Result<Completion, Diagnostic> {
         rstd_try(tick(span));
-        DepthGuard depth(depth_);
+        DepthGuard depth(*this);
         if (!value.is_String())
             return Ok(Completion::normal(rstd::move(value)));
         auto input = heap_.root(value).unwrap();
@@ -2089,7 +2106,7 @@ class Runtime {
         auto enter = [&](auto operation) -> Result<bool, Diagnostic> {
             const auto realm = created_in.is_some() ? *created_in : realm_id();
             rstd_try(check_bytecode_call(realm, span));
-            DepthGuard depth(depth_);
+            DepthGuard depth(*this);
             PrimitiveNativeContext context{*this, realm, callee};
             return operation(context);
         };
@@ -2127,7 +2144,7 @@ class Runtime {
                 if (auto call = numeric->match_numbers(arguments); call.is_some()) {
                     const auto realm = created_in.is_some() ? *created_in : runtime.realm_id();
                     rstd_try(runtime.check_bytecode_call(realm, span));
-                    DepthGuard depth(runtime.depth_);
+                    DepthGuard depth(runtime);
                     callee.replace_Number(call->invoke());
                     return Ok(false);
                 }
@@ -2180,7 +2197,7 @@ class Runtime {
         -> Result<bool, Diagnostic> {
         const auto target_realm = code.realm.is_some() ? *code.realm : realm_id();
         rstd_try(check_bytecode_call(target_realm, frame.window.span));
-        DepthGuard depth(depth_);
+        DepthGuard depth(*this);
         // Only the retained body and caller window survive re-entry into JavaScript.
         if (!frame.call.body->has_binding_context() &&
             context_.matches_ordinary_call(code.environment, target_realm, frame.call.strict,
@@ -2314,7 +2331,7 @@ class Runtime {
         const auto span = request.span;
         const auto caller_realm = request.caller_realm;
         rstd_try(tick(span));
-        DepthGuard depth(depth_);
+        DepthGuard depth(*this);
         if (!owns_realm(caller_realm))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "call Realm does not belong to this Runtime"_str});
@@ -2799,21 +2816,20 @@ class Runtime {
         Value *return_slot{};
         Rc<RealmRecord::BytecodeLinks> links{};
         GlobalEnvironment *linked_environment{};
-        Option<EnvironmentId> linked_start{};
+        EnvironmentId linked_start{};
         builtins::math::BinaryExpression common{};
 
         inline auto binding_environment() -> GlobalEnvironment & {
-            if (!linked_environment)
-                linked_environment = &runtime.realm().environment();
-            return *linked_environment;
+            return linked_environment ? *linked_environment : runtime.realm().environment();
         }
-        inline auto binding_start() -> const EnvironmentId & {
-            if (linked_start.is_none())
-                linked_start = Some(runtime.context_.lexical().value());
-            return *linked_start;
+        inline auto binding_start() const -> EnvironmentId {
+            return linked_environment ? linked_start : runtime.context_.lexical().value();
         }
         auto link_bytecode(const bytecode::Code &code) -> RealmRecord::BytecodeLinks & {
-            links = runtime.realm().bytecode_links(code);
+            auto &realm = runtime.realm();
+            linked_environment = &realm.environment();
+            linked_start = runtime.context_.lexical().value();
+            links = realm.bytecode_links(code);
             return *links.get();
         }
         inline auto bytecode_links(const bytecode::Code &code) -> RealmRecord::BytecodeLinks & {
@@ -2826,22 +2842,23 @@ class Runtime {
         auto snapshot() const -> ExecutionContext { return runtime.context_.snapshot(); }
         void set_lexical(EnvironmentId environment) {
             runtime.context_.set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
-            linked_start = Some(environment);
+            linked_start = environment;
         }
         auto enter_scope(const Script &script, ScopeId scope, bool head) -> EnvironmentId {
             auto entered = runtime.enter_lexical_scope(script, scope,
                                                        head ? LexicalEntry::Head : LexicalEntry::Hoisted);
-            linked_start = Some(entered);
+            linked_start = entered;
             return entered;
         }
         auto enter_catch(const Script &script, PatternId pattern) -> EnvironmentId {
             auto entered = runtime.enter_catch_scope(script, pattern);
-            linked_start = Some(entered);
+            linked_start = entered;
             return entered;
         }
         auto enter_with(Value value, Span span) -> Result<Completion, Diagnostic> {
-            linked_start = None();
-            return runtime.enter_with_scope(rstd::move(value), span);
+            auto result = runtime.enter_with_scope(rstd::move(value), span);
+            linked_start = runtime.context_.lexical().value();
+            return result;
         }
         auto to_object(Value value, Span span) -> Result<Completion, Diagnostic> {
             return runtime.to_object(rstd::move(value), span);
@@ -2852,7 +2869,7 @@ class Runtime {
         }
         auto next_iteration(const Script &script, ScopeId scope) -> EnvironmentId {
             auto entered = runtime.next_iteration(script, scope);
-            linked_start = Some(entered);
+            linked_start = entered;
             return entered;
         }
         auto create_closure(const Script &script, ExpressionId expression,
@@ -3002,7 +3019,7 @@ class Runtime {
             using bytecode::BindingLoad;
             auto &sites = bytecode_links(code);
             const auto &site = sites.binding(binding);
-            const auto linked = binding_environment().borrow_binding(binding_start(), site);
+            const auto linked = linked_environment->borrow_binding(linked_start, site);
             if (!linked.value)
                 return BindingLoad::Miss;
             if (field && try_load_linked_property(*linked.value, code.named_property(*field),
@@ -3049,7 +3066,7 @@ class Runtime {
                     const auto realm = created_in.is_some() ? *created_in : runtime.realm_id();
                     if (!runtime.try_charge_bytecode_call(realm))
                         return false;
-                    DepthGuard depth(runtime.depth_);
+                    DepthGuard depth(runtime);
                     callee.replace_Number(common.evaluate(call->binary, call->first, call->second));
                     return true;
                 });
@@ -3159,7 +3176,7 @@ class Runtime {
         }
         [[gnu::always_inline]] auto try_charge_instructions(rstd::uint64_t count,
                                                            rstd::uint64_t folded = 0) -> bool {
-            if (!runtime.try_charge_steps(count + folded))
+            if (folded > ~rstd::uint64_t(0) - count || !runtime.try_charge_steps(count + folded))
                 return false;
             runtime.bytecode_stats_.instructions += count;
             return true;
@@ -3398,13 +3415,13 @@ class Runtime {
             return Ok(type_error("value is not a constructor"_str));
         auto snapshot = heap_.proxy(callee.as_Object().id).unwrap();
         if (snapshot.is_some()) {
-            DepthGuard depth(depth_);
+            DepthGuard depth(*this);
             OperationContext context{*this};
             return proxy_operations::call(context, *snapshot, Value{}, arguments, new_target, span);
         }
         auto target = heap_.callable(callee.as_Object().id).unwrap().unwrap();
         if (target.is_Bound()) {
-            DepthGuard depth(depth_);
+            DepthGuard depth(*this);
             const auto &code = target.as_Bound().code;
             auto combined = bound_arguments(code, arguments);
             return invoke_constructor(code.target(),
@@ -3422,7 +3439,7 @@ class Runtime {
             ContextGuard restore(*this);
             rstd_try(enter_function_realm(callee.as_Object().id, span));
             rstd_try(enter_function_script(code));
-            DepthGuard depth(depth_);
+            DepthGuard depth(*this);
             auto parent = heap_.prototype(callee.as_Object().id).unwrap();
             if (parent.is_none())
                 return Ok(type_error("super constructor is not a constructor"_str));
@@ -3601,9 +3618,10 @@ class Runtime {
         ++steps_;
         return Ok(rstd::empty{});
     }
-    auto try_charge_steps(rstd::uint64_t count) -> bool {
-        if (agent_.control.is_some() || depth_ >= options_.max_depth || steps_ > options_.max_steps ||
-            count > options_.max_steps - steps_)
+    [[gnu::always_inline]] auto try_charge_steps(rstd::uint64_t count) -> bool {
+        if (count == 0)
+            return agent_.control.is_none() && depth_ < options_.max_depth;
+        if (steps_ >= fast_step_limit_ || (count != 1 && count > fast_step_limit_ - steps_))
             return false;
         steps_ += count;
         return true;
@@ -3659,7 +3677,7 @@ class Runtime {
                                            ? Some(ScriptOrModule(*previous.active_script()))
                                            : None<ScriptOrModule>());
             rt.context_ = rstd::move(next);
-            rt.depth_ += additional;
+            rt.set_depth(rt.depth_ + additional);
         }
         ExecutionActivation(ExecutionActivation &&other)
             : runtime(other.runtime), previous(rstd::move(other.previous)), depth(other.depth) {
@@ -3669,7 +3687,7 @@ class Runtime {
             if (runtime) {
                 runtime->context_ = rstd::move(previous);
                 runtime->suspended_scripts_.pop().unwrap();
-                runtime->depth_ = depth;
+                runtime->set_depth(depth);
             }
         }
     };
@@ -4402,6 +4420,7 @@ class Runtime {
               Some(realms_[usize()].as_ptr().as_raw_ptr()->identity())) {
         if (agent_.control.is_some())
             agent_.control->attach_job_queue(job_events_);
+        set_depth(0);
         initialize_realm();
     }
 
@@ -4457,13 +4476,10 @@ class Runtime {
             return Err(Diagnostic{DiagnosticKind::HostError,
                                   {},
                                   "cannot run finalization jobs during execution"_str});
-        DepthGuard active(active_entries_);
+        CounterGuard active(active_entries_);
         ContextGuard restore(*this);
-        if (!running_checkpoint_) {
-            options_ = options;
-            depth_ = 0;
-            steps_ = 0;
-        }
+        if (!running_checkpoint_)
+            initialize_limits(options);
         while (heap_.has_finalization_jobs()) {
             rstd_try(tick({}));
             auto registry = heap_.begin_finalization_job().unwrap();
@@ -4546,7 +4562,7 @@ class Runtime {
         if (active_entries_ != 0)
             return Err(
                 Diagnostic{DiagnosticKind::HostError, {}, "cannot run jobs during execution"_str});
-        DepthGuard active(active_entries_);
+        CounterGuard active(active_entries_);
         rstd_try(check_agent({}));
         running_jobs_ = true;
         auto result = [&]() -> Result<Execution, Diagnostic> {
@@ -4557,11 +4573,8 @@ class Runtime {
             context_.set_strict(false);
             context_.set_generator_kind(GeneratorKind::None);
             context_.set_active_script(None<ScriptOrModule>()).unwrap();
-            if (!running_checkpoint_) {
-                options_ = options;
-                depth_ = 0;
-                steps_ = 0;
-            }
+            if (!running_checkpoint_)
+                initialize_limits(options);
             OperationContext context{*this};
             for (;;) {
                 poll_atomic_waits();
@@ -4676,9 +4689,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "cannot run a job checkpoint during execution"_str});
         running_checkpoint_ = true;
-        options_ = options;
-        depth_ = 0;
-        steps_ = 0;
+        initialize_limits(options);
         auto result = [&]() -> Result<Execution, Diagnostic> {
             for (;;) {
                 rstd_try(tick({}));
@@ -4805,7 +4816,7 @@ class Runtime {
     auto invoke_rooted(Value function, Value receiver, slice<Value> arguments, RunOptions options,
                        Option<Value> new_target) -> Result<Execution, InvocationError> {
         bool reset_limits = active_entries_ == 0;
-        DepthGuard active(active_entries_);
+        CounterGuard active(active_entries_);
         auto retain = [&](Value value) {
             return heap_.root(rstd::move(value)).map_err([](HeapError error) {
                 return InvocationError::Storage(error);
@@ -4818,11 +4829,8 @@ class Runtime {
             roots.push(rstd_try(retain(*new_target)));
         for (const auto &argument : arguments)
             roots.push(rstd_try(retain(argument)));
-        if (reset_limits) {
-            options_ = options;
-            depth_ = 0;
-            steps_ = 0;
-        }
+        if (reset_limits)
+            initialize_limits(options);
         auto owned = new_target.is_none() ? copy_arguments(arguments) : Vec<Value>{};
         auto invoked = new_target.is_some()
                            ? invoke_constructor(function, *new_target, arguments, {})
@@ -5147,15 +5155,12 @@ class Runtime {
                                                   : Completion::normal(Value{});
             return Ok(Execution(heap_.root(*result.value()).unwrap(), rstd::move(result)));
         }
-        DepthGuard active(active_entries_);
+        CounterGuard active(active_entries_);
         ContextGuard context(*this);
         activate_module(module.environment_.value(), module.realm_id());
         context_.set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
-        if (reset_limits) {
-            options_ = options;
-            depth_ = 0;
-            steps_ = 0;
-        }
+        if (reset_limits)
+            initialize_limits(options);
         auto executed = evaluate_script_body(module.script());
         if (executed.is_err()) {
             module.failure_ = Some(executed.unwrap_err());
@@ -5189,7 +5194,7 @@ class Runtime {
     auto execute_async_module(LinkedModuleGraph &graph, usize index)
         -> Result<rstd::empty, Diagnostic> {
         auto &module = graph.records()[index].instance;
-        DepthGuard active(active_entries_);
+        CounterGuard active(active_entries_);
         ContextGuard restore(*this);
         activate_module(module.environment_.value(), module.realm_id());
         context_.set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
@@ -5423,7 +5428,7 @@ class Runtime {
             return Err(Diagnostic{DiagnosticKind::HostError,
                                   {},
                                   "module graph evaluation is already in progress"_str});
-        DepthGuard evaluating(active_module_evaluations_);
+        CounterGuard evaluating(active_module_evaluations_);
         for (const auto &record : graph.records()) {
             if (!owns_realm(record.instance.realm_id()))
                 return Err(Diagnostic{
@@ -5443,9 +5448,7 @@ class Runtime {
         }
         ContextGuard evaluation(*this);
         context_.set_realm(graph.records()[index].instance.realm_id()).unwrap();
-        options_ = options;
-        depth_ = 0;
-        steps_ = 0;
+        initialize_limits(options);
         OperationContext context{*this};
         auto created = rstd_try(
             builtins::promise::capability(context, realm().promise_constructor().value(), {}));
@@ -5579,7 +5582,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::UnsupportedFeature, {}, "use the module evaluation interface"_str});
         bool reset_limits = active_entries_ == 0;
-        DepthGuard active(active_entries_);
+        CounterGuard active(active_entries_);
         ContextGuard context(*this);
         context_.set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
         context_.set_variable(None()).unwrap();
@@ -5588,11 +5591,8 @@ class Runtime {
         context_.set_generator_kind(GeneratorKind::None);
         context_.set_active_script(Some(ScriptOrModule(Script(script), realm().identity())))
             .unwrap();
-        if (reset_limits) {
-            options_ = options;
-            depth_ = 0;
-            steps_ = 0;
-        }
+        if (reset_limits)
+            initialize_limits(options);
         auto declarations = realm().environment().instantiate(script.global_scope());
         auto result = Completion::normal();
         if (declarations.is_err())

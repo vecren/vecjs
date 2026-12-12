@@ -34,17 +34,18 @@ inline void append_octet(Vec<u16> &out, unsigned byte) {
 } // namespace vecjs::uri
 export namespace vecjs::uri {
 inline auto encode(const JsString &input, bool component) -> Result<JsString, Error> {
+    const auto units = input.units();
     Vec<u16> out;
-    for (usize i{}; i < input.length(); ++i) {
-        unsigned cp = input.at(i).to_primitive();
+    for (usize i{}; i < units.len(); ++i) {
+        unsigned cp = units[i].to_primitive();
         if (unescaped(cp) || (!component && reserved(cp))) {
             out.push(u16(cp));
             continue;
         }
         if (cp >= 0xD800 && cp <= 0xDBFF) {
-            if (++i == input.length())
+            if (++i == units.len())
                 return Err(Error::Malformed);
-            unsigned low = input.at(i).to_primitive();
+            unsigned low = units[i].to_primitive();
             if (low < 0xDC00 || low > 0xDFFF)
                 return Err(Error::Malformed);
             cp = 0x10000 + ((cp - 0xD800) << 10) + low - 0xDC00;
@@ -84,11 +85,7 @@ inline auto read_octet(slice<u16> input, usize &i) -> Result<unsigned, Error> {
     i += usize(3);
     return Ok(static_cast<unsigned>((high->to_primitive() << 4) | low->to_primitive()));
 }
-} // namespace vecjs::uri
-export namespace vecjs::uri {
-inline auto decode(const JsString &text, bool component) -> Result<JsString, Error> {
-    const auto input = text.units();
-    Vec<u16> out;
+inline auto decode_into(slice<u16> input, bool component, auto &out) -> Result<rstd::empty, Error> {
     for (usize i{}; i < input.len();) {
         if (input[i] != u16('%')) {
             out.push(u16(input[i++]));
@@ -126,14 +123,15 @@ inline auto decode(const JsString &text, bool component) -> Result<JsString, Err
         }
         if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
             return Err(Error::Malformed);
-        if (cp < 0x10000)
-            out.push(u16(cp));
-        else {
-            cp -= 0x10000;
-            out.push(u16(0xD800 + (cp >> 10)));
-            out.push(u16(0xDC00 + (cp & 1023)));
-        }
+        JsString::append_code_point(out, cp);
     }
-    return Ok(JsString::from_units(rstd::move(out)));
+    return Ok(rstd::empty{});
+}
+} // namespace vecjs::uri
+export namespace vecjs::uri {
+inline auto decode(const JsString &text, bool component) -> Result<JsString, Error> {
+    const auto input = text.units();
+    return JsString::from_bounded_units<Error>(
+        input.len(), [&](auto &out) { return decode_into(input, component, out); });
 }
 } // namespace vecjs::uri

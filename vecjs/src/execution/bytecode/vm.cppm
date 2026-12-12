@@ -835,7 +835,8 @@ class Frame {
         // Slot operands are verified and the local arrays do not resize during execution.
         auto *const initialized = initialized_.is_empty() ? nullptr : initialized_.data();
         auto *const locals = values_.data();
-        const auto constants = code_->constants();
+        // Code verifies constant indices before fusion and keeps the pool immutable.
+        const auto *constants = code_->constants().as_raw_ptr();
         auto read_slot = [&](usize index) -> const Value * {
             if (initialized && !initialized[index.to_primitive()])
                 return nullptr;
@@ -859,14 +860,15 @@ class Frame {
                 if (operation.op == Op::BinaryInt32) {
                     operators::apply_bitwise(op, left.as_Number().value, operation.flags);
                 } else {
-                    const auto &right = constants[first[i].operand];
+                    const auto &right = constants[first[i].operand.to_primitive()];
                     operators::apply_number_binary(op, left, right.as_Number().value);
                 }
             }
             pc_ += usize(count);
         };
         auto comparison_rhs = [&](const Operation &rhs) -> const Value * {
-            return rhs.op == Op::Constant ? &constants[rhs.operand] : read_slot(rhs.operand);
+            return rhs.op == Op::Constant ? &constants[rhs.operand.to_primitive()]
+                                          : read_slot(rhs.operand);
         };
         auto compare_slot = [&](const Operation *test, double left, double right) {
             const auto operation = static_cast<Punctuator>(test[2].operand.to_primitive());
@@ -897,7 +899,7 @@ class Frame {
                 if (!context.try_charge_instructions(1)) [[unlikely]]
                     rstd_try(context.tick(cursor->span));
                 if (cursor->op == Op::Constant) {
-                    push(constants[cursor->operand]);
+                    push(constants[cursor->operand.to_primitive()]);
                 } else if (cursor->op == Op::LoadSlot) {
                     if (!push_slot(cursor->operand)) [[unlikely]]
                         return Ok(context.uninitialized_local(slots[cursor->operand].name));
@@ -914,7 +916,7 @@ class Frame {
                 if ((!initialized || initialized[argument.to_primitive()]) &&
                     slots[argument].kind != SlotKind::Const) {
                     auto &target = locals[argument.to_primitive()];
-                    const auto &rhs = constants[instructions[pc_].operand];
+                    const auto &rhs = constants[instructions[pc_].operand.to_primitive()];
                     if (apply_constant(Punctuator::Plus, target, rhs, 0, 4)) {
                         pc_ += usize(4);
                         break;
@@ -1010,7 +1012,8 @@ class Frame {
                 } else {
                     auto result = rstd_try(
                         instruction.op == Op::ResolveName
-                            ? context.resolve_name(constants[argument].as_String().value, span)
+                            ? context.resolve_name(
+                                  constants[argument.to_primitive()].as_String().value, span)
                             : context.resolve_binding(*code_, argument, span));
                     if (result.is_Abrupt())
                         return Ok(rstd::move(result.as_Abrupt().completion));
@@ -1164,7 +1167,7 @@ class Frame {
             }
             case Op::BinaryConstant: {
                 auto &left = value_slot(stack_top_ - usize(1));
-                const auto &right = constants[argument];
+                const auto &right = constants[argument.to_primitive()];
                 const auto operation = static_cast<Punctuator>(cursor[1].operand.to_primitive());
                 if (apply_constant(operation, left, right, 1, 0))
                     ++pc_;

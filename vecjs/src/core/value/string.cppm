@@ -17,17 +17,23 @@ export namespace vecjs {
 enum class NormalizationForm { NFC, NFD, NFKC, NFKD };
 
 class JsString {
-    struct ShortUnits {
+    class ShortUnits {
+        friend class JsString;
         static constexpr rstd::size_t capacity = (sizeof(Vec<u16>) - sizeof(unsigned)) / sizeof(u16);
         unsigned length;
         u16 data[capacity];
 
+      public:
         ShortUnits() : length(0) {}
 
         auto view() const -> slice<u16> {
             return slice<u16>::from_raw_parts(data, usize(length));
         }
-        void append(slice<u16> source) {
+        void push(u16 unit) {
+            rstd_assert(length < capacity);
+            data[length++] = unit;
+        }
+        void extend_from_slice(slice<u16> source) {
             rstd_assert(source.len() <= usize(capacity - length));
             for (rstd::size_t i = 0; i < source.len().to_primitive(); ++i)
                 data[length + i] = source.as_raw_ptr()[i];
@@ -37,6 +43,44 @@ class JsString {
     class Storage {
         RSTD_ENUM_DEFAULT(Storage, (Short), (Short, (ShortUnits units;)),
                           (Buffer, (Vec<u16> units;)))
+    };
+    template <class T> struct ShortAllocator {
+        static constexpr unsigned capacity = 8;
+        static inline thread_local bool closed{};
+        struct Pool {
+            T *blocks[capacity];
+            unsigned count{};
+            ~Pool() {
+                // Other thread-local strings may outlive the pool.
+                closed = true;
+                while (count)
+                    ::alloc::dealloc(blocks[--count], rstd::alloc::Layout::make<T>());
+            }
+        };
+        static auto pool() -> Pool * {
+            if (closed)
+                return nullptr;
+            static thread_local Pool cache;
+            return &cache;
+        }
+        template <class U> auto rebind() const -> ShortAllocator<U> { return {}; }
+        auto allocate(rstd::size_t count) const -> T * {
+            rstd_assert(count == 1);
+            if (auto *cache = pool(); cache && cache->count)
+                return cache->blocks[--cache->count];
+            constexpr auto layout = rstd::alloc::Layout::make<T>();
+            auto *block = ::alloc::alloc(layout);
+            if (!block)
+                ::alloc::handle_alloc_error(layout);
+            return static_cast<T *>(block);
+        }
+        void deallocate(T *block, rstd::size_t count) const noexcept {
+            rstd_assert(count == 1);
+            if (auto *cache = pool(); cache && cache->count < capacity)
+                cache->blocks[cache->count++] = block;
+            else
+                ::alloc::dealloc(block, rstd::alloc::Layout::make<T>());
+        }
     };
     Rc<Storage> units_;
 
@@ -57,10 +101,11 @@ class JsString {
         if (prefix.len() + suffix.len() > usize(ShortUnits::capacity))
             return from_buffer(join_buffer(prefix, suffix));
         JsString result;
-        result.units_ = make_rc<Storage, rstd::rc::StoragePolicy::Embed>();
+        result.units_ = rstd::rc::allocate_make_rc<Storage, rstd::rc::StoragePolicy::Embed>(
+            ShortAllocator<Storage>{});
         auto &units = result.units_.get()->as_Short().units;
-        units.append(prefix);
-        units.append(suffix);
+        units.extend_from_slice(prefix);
+        units.extend_from_slice(suffix);
         return result;
     }
 
@@ -89,7 +134,21 @@ class JsString {
         return entry;
     }
 
-    static void append_code_point(Vec<u16> &units, rstd::uint32_t value) {
+    template <class Error, class Fill>
+    static auto from_bounded_units(usize upper_bound, Fill fill) -> Result<JsString, Error> {
+        if (upper_bound <= usize(ShortUnits::capacity)) {
+            ShortUnits units;
+            rstd_try(fill(units));
+            if (units.length == 1)
+                return Ok(from_code_unit(units.data[0]));
+            return Ok(from_slice(units.view()));
+        }
+        Vec<u16> units;
+        rstd_try(fill(units));
+        return Ok(from_units(rstd::move(units)));
+    }
+
+    static void append_code_point(auto &units, rstd::uint32_t value) {
         rstd_assert(value <= 0x10ffff);
         if (value <= 0xffff) {
             units.push(u16(static_cast<rstd::uint16_t>(value)));
@@ -140,14 +199,15 @@ class JsString {
     auto at(usize index) const -> u16 { return units()[index]; }
 
     auto substring(usize start, usize end) const -> JsString {
-        rstd_assert(start <= end && end <= length());
+        auto input = units();
+        rstd_assert(start <= end && end <= input.len());
         if (start == end)
             return {};
-        if (start == usize() && end == length())
+        if (start == usize() && end == input.len())
             return *this;
         if (end - start == usize(1))
-            return from_code_unit(at(start));
-        return from_slice(units().subslice(start, end - start));
+            return from_code_unit(input[start]);
+        return from_slice(input.subslice(start, end - start));
     }
     auto code_point_at(usize index) const -> rstd::uint32_t {
         auto first = at(index).to_primitive();
@@ -291,7 +351,7 @@ class JsString {
             if (storage.is_Buffer())
                 storage.as_Buffer().units.extend_from_slice(suffix);
             else if (prefix.len() + suffix.len() <= usize(ShortUnits::capacity))
-                storage.as_Short().units.append(suffix);
+                storage.as_Short().units.extend_from_slice(suffix);
             else
                 storage = Storage::Buffer(join_buffer(prefix, suffix));
         }
