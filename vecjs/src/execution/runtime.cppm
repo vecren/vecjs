@@ -265,8 +265,8 @@ class Runtime {
     Vec<BytecodeEntry> recent_bytecode_;
     BytecodeStats bytecode_stats_;
     static constexpr rstd::size_t frame_buffer_limit = 8;
-    bytecode::Frame::Storage frame_buffers_[frame_buffer_limit];
-    rstd::size_t available_frame_buffers_{};
+    bytecode::Frame::Buffer frame_buffers_[frame_buffer_limit];
+    rstd::size_t active_frame_count_{};
 
     void initialize_realm() {
         OperationContext context{*this};
@@ -2036,50 +2036,93 @@ class Runtime {
     struct PrimitiveNativeContext {
         Runtime &runtime;
         RealmId realm;
+        Value &destination;
 
         auto tick(Span span) -> Result<rstd::empty, Diagnostic> { return runtime.tick(span); }
-        auto uri_error(ref<str> message) -> ValueResult {
+        auto uri_error(ref<str> message) -> bool {
             NativeContextGuard restore(runtime, realm);
-            return ValueResult::from_completion(runtime.uri_error(message));
+            destination = runtime.uri_error(message).take_value();
+            return true;
         }
     };
-    auto call_bytecode_fallback(const Value &callee, const Value &receiver, slice<Value> arguments,
+    auto call_bytecode_native(Value &callee, const Value &receiver, slice<Value> arguments,
+                              Span span, NativeFunction function, const Option<RealmId> &created_in,
+                              const Option<NumericBuiltin> &numeric) -> Result<bool, Diagnostic> {
+        const auto realm = created_in.is_some() ? *created_in : realm_id();
+        auto enter = [&](auto operation) -> Result<bool, Diagnostic> {
+            rstd_try(tick(span));
+            DepthGuard depth(depth_);
+            if (!owns_realm(realm))
+                return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                      "function Realm does not belong to this Runtime"_str});
+            PrimitiveNativeContext context{*this, realm, callee};
+            return operation(context);
+        };
+        // Keep the callee rooted in its operand slot until the operation finishes.
+        auto finish = [&](Value &&value) {
+            callee = rstd::move(value);
+            return false;
+        };
+        if (numeric.is_some() && numeric->accepts_numbers(arguments))
+            return enter([&](auto &) {
+                return Ok(finish(Value::Number(numeric->invoke_numbers(arguments))));
+            });
+        auto fallback = [&] {
+            auto target = CallTarget::Native(function, created_in, numeric);
+            return call_bytecode_fallback(callee, receiver, arguments, span, &target);
+        };
+        return builtins::invoke_primitive(function, receiver, arguments, span, enter, fallback,
+                                          finish);
+    }
+    static auto finish_bytecode_call(Value &destination, Completion &&result) -> bool {
+        const bool thrown = result.kind() == CompletionKind::Throw;
+        rstd_assert(thrown || result.kind() == CompletionKind::Return || !result.abrupt());
+        destination = result.value().is_some() ? rstd::move(result).take_value() : Value{};
+        return thrown;
+    }
+    auto call_bytecode_fallback(Value &callee, const Value &receiver, slice<Value> arguments,
                                 Span span, CallTarget *target = nullptr)
-        -> Result<ValueResult, Diagnostic> {
-        auto completion = rstd_try(invoke(callee, receiver, arguments, span, {}, target));
-        return Ok(ValueResult::from_completion(rstd::move(completion)));
+        -> Result<bool, Diagnostic> {
+        auto result = rstd_try(invoke(callee, receiver, arguments, span, {}, target));
+        return Ok(finish_bytecode_call(callee, rstd::move(result)));
     }
     auto run_prepared_call(const FunctionCode &code, const FunctionInfo &function,
-                           const bytecode::Code &body, const Value &receiver, slice<Value> arguments,
-                           Span span, Option<CallRequest> &transfer)
-        -> Result<ValueResult, Diagnostic> {
+                           const bytecode::Code &body, Value &callee, const Value &receiver,
+                           slice<Value> arguments, Span span, Option<CallRequest> &transfer)
+        -> Result<bool, Diagnostic> {
         rstd_try(tick(span));
         DepthGuard depth(depth_);
         const auto target_realm = code.realm.is_some() ? *code.realm : realm_id();
         if (!owns_realm(target_realm))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "function Realm does not belong to this Runtime"_str});
+        const bool lexical_this = is_arrow(function.kind);
+        const bool global_this = !lexical_this && !function.strict &&
+                                 (receiver.is_Null() || receiver.is_Undefined());
+        // Heap-owned function metadata can move during execution.
+        auto execute = [&]() -> Result<bool, Diagnostic> {
+            const Value global_receiver = global_this ? realm().global().value() : Value{};
+            const Value new_target;
+            BytecodeBindings bindings{global_this ? global_receiver : receiver, new_target};
+            auto result = rstd_try(run_bytecode(body, arguments, lexical_this ? nullptr : &bindings,
+                                                &transfer, &callee));
+            if (transfer.is_some() || !result.abrupt())
+                return Ok(false);
+            return Ok(finish_bytecode_call(callee, rstd::move(result)));
+        };
+        if (!body.has_binding_context() &&
+            context_.matches_ordinary_call(code.environment, target_realm, function.strict,
+                                           code.private_environment, code.script_or_module))
+            return execute();
         ContextGuard restore(*this,
                              Some(RootedExecutionContext(heap_.root(code.environment).unwrap(),
                                                          Some(RealmId(target_realm)))));
         rstd_try(set_function_context(code, function));
-        const bool lexical_this = is_arrow(function.kind);
-        Value global_receiver;
-        if (!lexical_this && !function.strict && (receiver.is_Null() || receiver.is_Undefined()))
-            global_receiver = realm().global().value();
-        const Value new_target;
-        BytecodeBindings bindings{global_receiver.is_Object() ? global_receiver : receiver,
-                                  new_target};
-        // The callee metadata can move in the Heap when execution resumes.
-        auto result = rstd_try(run_bytecode(body, arguments, lexical_this ? nullptr : &bindings,
-                                          &transfer));
-        if (result.kind() == CompletionKind::Return)
-            return Ok(ValueResult::normal(rstd::move(result).take_value()));
-        return Ok(ValueResult::from_completion(rstd::move(result)));
+        return execute();
     }
-    auto call_bytecode_function(const FunctionCode &code, const Value &callee,
+    auto call_bytecode_function(const FunctionCode &code, Value &callee,
                                 const Value &receiver, slice<Value> arguments, Span span)
-        -> Result<ValueResult, Diagnostic> {
+        -> Result<bool, Diagnostic> {
         const auto &function = code.script.function(code.function);
         const auto kind = function.kind;
         const bool ordinary = kind == FunctionKind::Ordinary || kind == FunctionKind::Method ||
@@ -2094,45 +2137,27 @@ class Runtime {
             if (body && !body->needs_function_environment() &&
                 body->suspension_mode() == bytecode::SuspensionMode::None) {
                 Option<CallRequest> transfer;
-                auto result = rstd_try(run_prepared_call(code, function, *body, receiver, arguments,
-                                                       span, transfer));
+                auto result = rstd_try(run_prepared_call(code, function, *body, callee, receiver,
+                                                        arguments, span, transfer));
                 if (transfer.is_none())
-                    return Ok(rstd::move(result));
+                    return Ok(result);
                 auto completion = rstd_try(invoke_view(transfer->view(realm_id()), Value{}, nullptr));
-                return Ok(ValueResult::from_completion(rstd::move(completion)));
+                return Ok(finish_bytecode_call(callee, rstd::move(completion)));
             }
         }
         auto target = CallTarget::Other(Callable::ECMAScript(FunctionCode(code)));
         return call_bytecode_fallback(callee, receiver, arguments, span, &target);
     }
-    auto call_bytecode(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
-        -> Result<ValueResult, Diagnostic> {
+    auto call_bytecode(Value &callee, const Value &receiver, slice<Value> arguments, Span span)
+        -> Result<bool, Diagnostic> {
         if (heap_.collection_due())
             return call_bytecode_fallback(callee, receiver, arguments, span);
         return heap_.select_call_target(
             callee,
-            [&](NativeFunction function, Option<RealmId> created_in,
-                Option<NumericBuiltin> numeric) -> Result<ValueResult, Diagnostic> {
-                const auto realm = created_in.is_some() ? *created_in : realm_id();
-                auto enter = [&](auto operation) -> Result<ValueResult, Diagnostic> {
-                    rstd_try(tick(span));
-                    DepthGuard depth(depth_);
-                    if (!owns_realm(realm))
-                        return Err(Diagnostic{DiagnosticKind::HostError, span,
-                                              "function Realm does not belong to this Runtime"_str});
-                    PrimitiveNativeContext context{*this, realm};
-                    return operation(context);
-                };
-                // The caller's live frame owns the borrowed arguments throughout primitive calls.
-                if (numeric.is_some() && numeric->accepts_numbers(arguments))
-                    return enter([&](auto &) {
-                        return Ok(ValueResult::normal(
-                            Value::Number(numeric->invoke_numbers(arguments))));
-                    });
-                return builtins::invoke_primitive(function, receiver, arguments, span, enter, [&] {
-                    auto target = CallTarget::Native(function, created_in, numeric);
-                    return call_bytecode_fallback(callee, receiver, arguments, span, &target);
-                });
+            [&](NativeFunction function, const Option<RealmId> &created_in,
+                const Option<NumericBuiltin> &numeric) {
+                return call_bytecode_native(callee, receiver, arguments, span, function, created_in,
+                                            numeric);
             },
             [&](const FunctionCode &code) {
                 return call_bytecode_function(code, callee, receiver, arguments, span);
@@ -2714,6 +2739,7 @@ class Runtime {
         Runtime &runtime;
         const BytecodeBindings *bindings;
         Option<CallRequest> *transfer;
+        Value *return_slot{};
         Rc<RealmRecord::BytecodeLinks> links{};
         GlobalEnvironment *linked_environment{};
         Option<EnvironmentId> linked_start{};
@@ -2894,21 +2920,21 @@ class Runtime {
             return runtime.read_named_property(base, property.key, receiver, property.access_span,
                                                bytecode_links(code).field(index));
         }
-        auto call(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
-            -> Result<ValueResult, Diagnostic> {
+        auto call(Value &callee, const Value &receiver, slice<Value> arguments, Span span)
+            -> Result<bool, Diagnostic> {
             return runtime.call_bytecode(callee, receiver, arguments, span);
         }
         auto construct(Value callee, slice<Value> arguments, Span span)
             -> Result<Completion, Diagnostic> {
             return runtime.invoke_constructor(callee, callee, arguments, span);
         }
-        auto call_eval(const Value &callee, const Value &receiver, slice<Value> arguments, Span span)
-            -> Result<ValueResult, Diagnostic> {
+        auto call_eval(Value &callee, const Value &receiver, slice<Value> arguments, Span span)
+            -> Result<bool, Diagnostic> {
             auto completion = rstd_try(
                 runtime.is_realm_eval(callee)
                     ? runtime.perform_eval(argument_at(arguments, {}), true, span)
                     : runtime.invoke(callee, receiver, arguments, span));
-            return Ok(ValueResult::from_completion(rstd::move(completion)));
+            return Ok(finish_bytecode_call(callee, rstd::move(completion)));
         }
         auto make_array(slice<Value> elements, Span) -> Result<Completion, Diagnostic> {
             auto array = runtime.make_array_literal();
@@ -3052,33 +3078,40 @@ class Runtime {
         }
     };
 
-    auto take_frame_storage() -> bytecode::Frame::Storage {
-        if (available_frame_buffers_ == 0)
-            return {};
-        return rstd::move(frame_buffers_[--available_frame_buffers_]);
-    }
     struct SynchronousFrame {
         Runtime &runtime;
-        bytecode::Frame frame;
+        bytecode::Frame::Buffer overflow;
+        bytecode::Frame::Buffer &buffer;
+        bytecode::Frame &frame;
 
         SynchronousFrame(Runtime &runtime, const bytecode::Code &code)
-            : runtime(runtime), frame(code, runtime.take_frame_storage()) {}
+            : runtime(runtime),
+              buffer(runtime.active_frame_count_ < frame_buffer_limit
+                         ? runtime.frame_buffers_[runtime.active_frame_count_]
+                         : overflow),
+              frame(buffer.acquire(code)) {
+            ++runtime.active_frame_count_;
+        }
 
         ~SynchronousFrame() {
-            if (runtime.available_frame_buffers_ < frame_buffer_limit && frame.can_reuse_storage())
-                runtime.frame_buffers_[runtime.available_frame_buffers_++] =
-                    rstd::move(frame).reclaim_storage();
+            --runtime.active_frame_count_;
+            buffer.release();
         }
     };
     auto run_bytecode(const bytecode::Code &code, slice<Value> arguments,
-                      const BytecodeBindings *bindings, Option<CallRequest> *transfer)
-        -> Result<Completion, Diagnostic> {
+                      const BytecodeBindings *bindings, Option<CallRequest> *transfer,
+                      Value *caller_slot = nullptr) -> Result<Completion, Diagnostic> {
         SynchronousFrame activation(*this, code);
         auto &frame = activation.frame;
-        frame.bind_parameters(arguments);
+        if (caller_slot)
+            frame.bind_call_parameters(arguments);
+        else
+            frame.bind_parameters(arguments);
         auto roots = heap_.retain_active(frame);
         heap_.collect_if_needed();
-        BytecodeContext context{*this, bindings, transfer};
+        // A pending finally must see the return completion before the caller sees its value.
+        BytecodeContext context{*this, bindings, transfer,
+                                code.handlers().is_empty() ? caller_slot : nullptr};
         ++bytecode_stats_.calls;
         if (!code.has_binding_context())
             return frame.run(context);

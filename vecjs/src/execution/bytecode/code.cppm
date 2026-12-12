@@ -514,6 +514,13 @@ struct StackDepth {
     auto operator==(const StackDepth &) const -> bool = default;
 };
 
+struct FrameLayout {
+    StackDepth maximum;
+    usize parameters{};
+    usize read_only_parameters{};
+    bool lexical_slots{};
+};
+
 auto protects(const ExceptionHandler &handler, usize pc) -> bool {
     return handler.begin <= pc && pc < handler.end;
 }
@@ -647,7 +654,7 @@ auto build_handlers(const Source &source, slice<Instruction> instructions,
 auto verify(const Source &source, slice<Instruction> instructions, slice<Value> constants,
             slice<Slot> slots, const HandlerTable &table, SuspensionMode suspension,
             usize iterator_slots, const Script *script, slice<NamedProperty> named_properties,
-            usize binding_names) -> Result<StackDepth, Diagnostic> {
+            usize binding_names) -> Result<FrameLayout, Diagnostic> {
     if (instructions.is_empty())
         return Err(invalid(source, {}, "empty bytecode body"_str));
     if (iterator_slots > instructions.len())
@@ -663,23 +670,29 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             property.access_span.end > source.text().length())
             return Err(invalid(source, {}, "invalid bytecode named property"_str));
 
+    FrameLayout layout;
     bool parameters = true;
     for (const auto &slot : slots) {
         switch (slot.kind) {
         case SlotKind::Parameter:
             if (!parameters)
                 return Err(invalid(source, {}, "bytecode parameters must precede locals"_str));
+            ++layout.parameters;
             break;
         case SlotKind::Var:
         case SlotKind::Let:
         case SlotKind::Const:
             parameters = false;
+            if (has_lexical_slot(slot.kind))
+                layout.lexical_slots = true;
             break;
         default:
             return Err(invalid(source, {}, "invalid bytecode slot kind"_str));
         }
     }
 
+    if (suspension == SuspensionMode::None)
+        layout.read_only_parameters = layout.parameters;
     const bool can_await =
         suspension == SuspensionMode::Await || suspension == SuspensionMode::AsyncGenerator;
     const bool can_yield =
@@ -702,6 +715,10 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             !is_valid_operand(instruction, slots, constants, named_properties.len(),
                               binding_names, instructions.len(), iterator_slots, script))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
+        // Only the parameter prefix before the first writable slot may alias caller storage.
+        if ((instruction.op == Op::StoreSlot || instruction.op == Op::UpdateSlot) &&
+            instruction.operand < layout.read_only_parameters)
+            layout.read_only_parameters = instruction.operand;
         if ((!script && instruction.op == Op::EnterWith) ||
             instruction.scope_depth != scope_depth ||
             (instruction.op == Op::ExitScope && scope_depth == 0))
@@ -770,7 +787,7 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
     Vec<usize> pending;
     heights[usize()] = Some(StackDepth{});
     pending.push(usize());
-    StackDepth maximum{};
+    auto &maximum = layout.maximum;
     Vec<bool> catches;
     if (!table.entries.is_empty()) {
         catches.resize(instructions.len(), false);
@@ -870,7 +887,7 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         if (info.flow != InstructionInfo::Flow::Jump)
             rstd_try(reach(pc + usize(1)));
     }
-    return Ok(maximum);
+    return Ok(layout);
 }
 
 auto branch_targets(slice<Instruction> instructions) -> Vec<bool> {
@@ -1076,7 +1093,7 @@ class Code {
     Vec<NamedProperty> named_properties_;
     Vec<JsString> binding_names_;
     Vec<Slot> slots_;
-    StackDepth maximum_;
+    FrameLayout layout_;
     bool needs_function_environment_;
     HandlerTable handler_table_;
     SuspensionMode suspension_;
@@ -1085,12 +1102,12 @@ class Code {
 
   public:
     Code(Verified, Source source, Vec<Instruction> instructions, Vec<Value> constants,
-         Vec<Slot> slots, StackDepth maximum, bool needs_function_environment,
+         Vec<Slot> slots, FrameLayout layout, bool needs_function_environment,
          HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots,
          Option<Script> script, Vec<NamedProperty> named_properties, Vec<JsString> binding_names)
         : source_(rstd::move(source)), instructions_(rstd::move(instructions)),
           constants_(rstd::move(constants)), named_properties_(rstd::move(named_properties)),
-          binding_names_(rstd::move(binding_names)), slots_(rstd::move(slots)), maximum_(maximum),
+          binding_names_(rstd::move(binding_names)), slots_(rstd::move(slots)), layout_(layout),
           needs_function_environment_(needs_function_environment),
           handler_table_(rstd::move(handler_table)), suspension_(suspension),
           iterator_slots_(iterator_slots), script_(rstd::move(script)) {}
@@ -1107,21 +1124,21 @@ class Code {
         auto handler_table =
             rstd_try(build_handlers(source, instructions.as_slice(), rstd::move(handlers)));
         const auto *parsed = script.is_some() ? &*script : nullptr;
-        auto maximum =
+        auto layout =
             rstd_try(verify(source, instructions.as_slice(), constants.as_slice(), slots.as_slice(),
                             handler_table, suspension, iterator_slots, parsed,
                             named_properties.as_slice(), binding_names.len()));
         // Compaction does not yet remap protection or scope boundaries.
         if (optimize && handler_table.entries.is_empty() && !parsed) {
             instructions = optimize_instructions(rstd::move(instructions), constants.as_slice());
-            maximum = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
-                                      slots.as_slice(), handler_table, suspension, iterator_slots,
-                                      parsed, named_properties.as_slice(), binding_names.len()));
+            layout = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
+                                     slots.as_slice(), handler_table, suspension, iterator_slots,
+                                     parsed, named_properties.as_slice(), binding_names.len()));
         }
         if (optimize)
             mark_fusions(instructions, handler_table);
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
-                                rstd::move(constants), rstd::move(slots), maximum,
+                                rstd::move(constants), rstd::move(slots), layout,
                                 needs_function_environment, rstd::move(handler_table), suspension,
                                 iterator_slots, rstd::move(script), rstd::move(named_properties),
                                 rstd::move(binding_names)));
@@ -1137,8 +1154,11 @@ class Code {
     }
     auto binding_names() const -> slice<JsString> { return binding_names_.as_slice(); }
     auto slots() const -> slice<Slot> { return slots_.as_slice(); }
-    auto max_stack() const -> usize { return maximum_.values; }
-    auto max_references() const -> usize { return maximum_.references; }
+    auto parameter_count() const -> usize { return layout_.parameters; }
+    auto read_only_parameters() const -> usize { return layout_.read_only_parameters; }
+    auto has_lexical_slots() const -> bool { return layout_.lexical_slots; }
+    auto max_stack() const -> usize { return layout_.maximum.values; }
+    auto max_references() const -> usize { return layout_.maximum.references; }
     auto iterator_slots() const -> usize { return iterator_slots_; }
     auto script() const -> const Script & { return *script_; }
     auto has_binding_context() const -> bool { return script_.is_some(); }

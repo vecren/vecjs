@@ -75,9 +75,10 @@ inline auto primitive_constructor_value(NativeFunction function, const Value *fi
 }
 
 // Matched signatures cannot invoke user code. The caller enters before executing the kernel.
-template <class Enter, class Fallback>
+template <class Enter, class Fallback, class Finish>
 auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Value> args, Span span,
-                      Enter &&enter, Fallback &&fallback) -> Result<ValueResult, Diagnostic> {
+                      Enter &&enter, Fallback &&fallback, Finish finish)
+    -> Result<decltype(finish(Value{})), Diagnostic> {
     const auto *first = args.is_empty() ? nullptr : &args[usize()];
     switch (function) {
     case NativeFunction::Boolean:
@@ -85,14 +86,16 @@ auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Valu
     case NativeFunction::String:
         if (accepts_primitive_constructor(function, first, false))
             return enter([&](auto &) {
-                return Ok(ValueResult::normal(primitive_constructor_value(function, first)));
+                return Ok(finish(primitive_constructor_value(function, first)));
             });
         break;
     case NativeFunction::StringFromCharCode:
         for (const auto &argument : args)
             if (!argument.is_Number())
                 return fallback();
-        return enter([&](auto &context) { return string_factory::from_char_codes(context, args, span); });
+        return enter([&](auto &context) {
+            return string_factory::from_char_codes(context, args, span, finish);
+        });
     case NativeFunction::StringSubstring: {
         const auto *last = args.len() < usize(2) ? nullptr : &args[usize(1)];
         if (receiver.is_String() && (!first || first->is_Number() || first->is_Undefined()) &&
@@ -105,7 +108,7 @@ auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Valu
                 const auto end = last && last->is_Number()
                                      ? number::to_integer(last->as_Number().value)
                                      : static_cast<double>(input.length().to_primitive());
-                return Ok(ValueResult::normal(Value::String(string::substring(input, start, end))));
+                return Ok(finish(Value::String(string::substring(input, start, end))));
             });
         }
         break;
@@ -115,17 +118,23 @@ auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Valu
     case NativeFunction::DecodeURI:
     case NativeFunction::DecodeURIComponent:
         if (first && first->is_String())
-            return enter([&](auto &context) -> Result<ValueResult, Diagnostic> {
+            return enter([&](auto &context) -> Result<decltype(finish(Value{})), Diagnostic> {
                 auto result = uri::convert(function, first->as_String().value);
                 if (result.is_err())
                     return Ok(context.uri_error("URI malformed"_str));
-                return Ok(ValueResult::normal(Value::String(rstd::move(result).unwrap())));
+                return Ok(finish(Value::String(rstd::move(result).unwrap())));
             });
         break;
     default:
         break;
     }
     return fallback();
+}
+
+template <class Enter, class Fallback>
+auto invoke_primitive(NativeFunction function, const Value &receiver, slice<Value> args, Span span,
+                      Enter &&enter, Fallback &&fallback) -> Result<ValueResult, Diagnostic> {
+    return invoke_primitive(function, receiver, args, span, enter, fallback, ValueResult::normal);
 }
 
 template <class Context>

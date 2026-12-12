@@ -54,6 +54,15 @@ class RootedExecutionContext {
                 realm_};
     }
     auto realm() const -> const Option<RealmId> & { return realm_; }
+    auto matches_ordinary_call(EnvironmentId lexical, RealmId realm, bool strict,
+                               const PrivateEnvironment &private_environment,
+                               const Option<ScriptOrModule> &script) const -> bool {
+        return realm_.is_some() && *realm_ == realm && strict_ == strict &&
+               variable_.is_none() && generator_kind_ == GeneratorKind::None &&
+               lexical_.value() == lexical && private_.same_identity(private_environment) &&
+               active_script_.is_some() == script.is_some() &&
+               (script.is_none() || active_script_->same_identity(*script));
+    }
     auto set_realm(RealmId realm) -> Result<rstd::empty, HeapError> {
         if (realm.heap != lexical_.value().heap)
             return Err(HeapError::ForeignRealm);

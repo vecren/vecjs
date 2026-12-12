@@ -16,6 +16,7 @@ import :core.array.iterator.record;
 import :parse.ast;
 import rstd;
 
+using ::alloc::boxed::Box;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
@@ -35,22 +36,6 @@ class Frame {
         }
     };
 
-  public:
-    class Storage {
-        friend class Frame;
-        Vec<Value> values;
-        Vec<bool> initialized;
-        Vec<SavedReference> references;
-
-        Storage(Vec<Value> values, Vec<bool> initialized, Vec<SavedReference> references)
-            : values(rstd::move(values)), initialized(rstd::move(initialized)),
-              references(rstd::move(references)) {}
-
-      public:
-        Storage() = default;
-    };
-
-  private:
     struct Destination {
         usize pc;
         unsigned slot;
@@ -81,11 +66,44 @@ class Frame {
         RSTD_ENUM(Delegation, (Sync, (IteratorRecordData data;)),
                   (Async, (AsyncIteratorDelegationData data;)))
     };
+    struct Continuation {
+        Option<ExecutionSuspension> suspension;
+        Option<Completion> received;
+        Option<Delegation> delegation;
+        Option<IteratorAwait> iterator_await;
+        Option<BindingRequest> binding;
+        Option<Completion> binding_result;
+        Option<ClassRequest> class_request;
+        Option<Completion> class_result;
+        bool awaiting_yield_return{};
+
+        template <class V, class E> void trace(V &value, E &environment) const {
+            if (suspension.is_some())
+                value(suspension->value);
+            if (received.is_some())
+                received->trace(value);
+            if (delegation.is_some()) {
+                if (delegation->is_Sync())
+                    delegation->as_Sync().data.trace(value);
+                else
+                    delegation->as_Async().data.trace(value);
+            }
+            if (binding.is_some())
+                binding->trace(value, environment);
+            if (binding_result.is_some())
+                binding_result->trace(value);
+            if (class_request.is_some())
+                class_request->trace(value, environment);
+            if (class_result.is_some())
+                class_result->trace(value);
+        }
+    };
 
     const Code *code_;
     Vec<Value> values_;
     usize value_limit_;
     usize stack_top_;
+    slice<Value> borrowed_parameters_{};
     Vec<bool> initialized_;
     Vec<SavedReference> references_;
     Vec<Vec<Value>> argument_lists_;
@@ -94,15 +112,13 @@ class Frame {
     Vec<EnvironmentId> scopes_;
     Option<EnvironmentId> outer_scope_;
     usize pc_{};
-    Option<ExecutionSuspension> suspension_;
-    Option<Completion> received_;
-    Option<Delegation> delegation_;
-    Option<IteratorAwait> iterator_await_;
-    Option<BindingRequest> binding_;
-    Option<Completion> binding_result_;
-    Option<ClassRequest> class_;
-    Option<Completion> class_result_;
-    bool awaiting_yield_return_{};
+    Option<Box<Continuation>> continuation_;
+
+    auto continuation() -> Continuation & {
+        if (continuation_.is_none())
+            continuation_ = Some(Box<Continuation>::make());
+        return **continuation_;
+    }
 
     // Verified code fixes the slot layout and maximum operand depth.
     auto value_slot(usize index) -> Value & {
@@ -240,14 +256,15 @@ class Frame {
         pending.completion = rstd::move(closed);
     }
     void await_iterator(IteratorAwait action, Value value) {
-        iterator_await_ = Some(rstd::move(action));
-        suspension_ = Some(ExecutionSuspension{rstd::move(value), false, SuspensionKind::Await});
+        auto &state = continuation();
+        state.iterator_await = Some(rstd::move(action));
+        state.suspension = Some(ExecutionSuspension{rstd::move(value), false, SuspensionKind::Await});
     }
 
     template <class Context>
     auto resume_iterator(Context &context, Completion received, Span span)
         -> Result<Completion, Diagnostic> {
-        auto action = iterator_await_.take().unwrap();
+        auto action = continuation().iterator_await.take().unwrap();
         if (action.closing) {
             finish_iterator_close(action.slot,
                                   context.finish_async_iterator_close(
@@ -291,21 +308,22 @@ class Frame {
     template <class Context>
     auto advance_delegation(Context &context, Completion received, Span span)
         -> Result<Completion, Diagnostic> {
-        const bool sync = delegation_->is_Sync();
+        auto &state = continuation();
+        const bool sync = state.delegation->is_Sync();
         auto result = rstd_try(
-            sync ? context.delegate(delegation_->as_Sync().data, rstd::move(received), span)
-                 : context.delegate(delegation_->as_Async().data, rstd::move(received), span));
+            sync ? context.delegate(state.delegation->as_Sync().data, rstd::move(received), span)
+                 : context.delegate(state.delegation->as_Async().data, rstd::move(received), span));
         if (result.is_Complete()) {
-            delegation_ = None();
+            state.delegation = None();
             auto completion = rstd::move(result.as_Complete().completion);
             if (completion.abrupt())
                 return Ok(rstd::move(completion));
             push(completion.value().is_some() ? *completion.value() : Value{});
         } else if (result.is_Await()) {
-            suspension_ =
+            state.suspension =
                 Some(ExecutionSuspension{result.as_Await().value, false, SuspensionKind::Await});
         } else {
-            suspension_ = Some(ExecutionSuspension{result.as_Yield().result, sync});
+            state.suspension = Some(ExecutionSuspension{result.as_Yield().result, sync});
         }
         return Ok(Completion::normal());
     }
@@ -347,6 +365,9 @@ class Frame {
     template <class Context> auto dispatch(Context &context) -> Result<Completion, Diagnostic> {
         const auto instructions = code_->instructions();
         const auto slots = code_->slots();
+        // Slot operands are verified and the local arrays do not resize during execution.
+        auto *const initialized = initialized_.is_empty() ? nullptr : initialized_.data();
+        auto *const locals = values_.data();
         while (pc_ < instructions.len()) {
             const auto &instruction = instructions[pc_++];
             const auto argument = instruction.operand;
@@ -358,8 +379,9 @@ class Frame {
                 push(code_->constants()[argument]);
                 break;
             case Op::AddSlotConstantDrop: {
-                if (initialized_[argument] && slots[argument].kind != SlotKind::Const) {
-                    auto &target = value_slot(argument);
+                if ((!initialized || initialized[argument.to_primitive()]) &&
+                    slots[argument].kind != SlotKind::Const) {
+                    auto &target = locals[argument.to_primitive()];
                     const auto &rhs = code_->constants()[instructions[pc_].operand];
                     const bool numbers = target.is_Number() && rhs.is_Number();
                     const bool strings = target.is_String() && rhs.is_String();
@@ -376,35 +398,36 @@ class Frame {
                 [[fallthrough]];
             }
             case Op::LoadSlot:
-                if (!initialized_[argument])
+                if (initialized && !initialized[argument.to_primitive()])
                     return Ok(context.uninitialized_local(slots[argument].name));
-                push(value_slot(argument));
+                push(argument < borrowed_parameters_.len() ? borrowed_parameters_[argument]
+                                                           : locals[argument.to_primitive()]);
                 break;
             case Op::StoreSlotDrop:
             case Op::StoreSlot:
-                if (!initialized_[argument])
+                if (initialized && !initialized[argument.to_primitive()])
                     return Ok(context.uninitialized_local(slots[argument].name));
                 if (slots[argument].kind == SlotKind::Const)
                     return Ok(context.immutable_local(slots[argument].name));
                 if (instruction.op == Op::StoreSlotDrop && context.try_charge_fused_steps(1)) {
-                    value_slot(argument) = pop();
+                    locals[argument.to_primitive()] = pop();
                     ++pc_;
                     break;
                 }
-                value_slot(argument) = operand(usize(1));
+                locals[argument.to_primitive()] = operand(usize(1));
                 if (instruction.op == Op::StoreSlotDrop)
                     rstd_try(discard_fused_result(context));
                 break;
             case Op::InitSlot:
-                if (initialized_[argument])
+                if (initialized[argument.to_primitive()])
                     return Err(Diagnostic{DiagnosticKind::HostError, span,
                                           "bytecode slot is already initialized"_str});
-                value_slot(argument) = pop();
-                initialized_[argument] = true;
+                locals[argument.to_primitive()] = pop();
+                initialized[argument.to_primitive()] = true;
                 break;
             case Op::ResetSlot:
-                value_slot(argument) = Value{};
-                initialized_[argument] = false;
+                locals[argument.to_primitive()] = Value{};
+                initialized[argument.to_primitive()] = false;
                 break;
             case Op::LoadThis:
             case Op::LoadNewTarget: {
@@ -584,22 +607,21 @@ class Frame {
             case Op::Call:
             case Op::CallEval:
             case Op::TailCall: {
-                // Reentrant calls borrow the live operand stack until they return.
-                const auto stack = active_values();
                 const auto consumed = argument + usize(2);
-                const auto start = stack.len() - consumed;
+                const auto start = stack_top_ - consumed;
                 const auto arguments = call_arguments(instruction);
-                const auto &callee = stack[start];
-                const auto &receiver = stack[start + usize(1)];
+                auto &callee = value_slot(start);
+                const auto &receiver = value_slot(start + usize(1));
                 if (instruction.op == Op::TailCall)
                     return context.tail_call(callee, receiver, arguments, span);
-                auto result = rstd_try(instruction.op == Op::CallEval
-                                           ? context.call_eval(callee, receiver, arguments, span)
-                                           : context.call(callee, receiver, arguments, span));
-                if (result.abrupt())
-                    return Ok(rstd::move(result).into_completion());
+                // Keep the entire window live until the callee slot holds the outcome.
+                const bool thrown = rstd_try(instruction.op == Op::CallEval
+                                                 ? context.call_eval(callee, receiver, arguments, span)
+                                                 : context.call(callee, receiver, arguments, span));
+                if (thrown)
+                    return Ok(Completion::throw_(rstd::move(callee)));
                 consume_argument_list(instruction);
-                replace_operands(consumed, rstd::move(result).take_value());
+                truncate_stack(start + usize(1));
                 break;
             }
             case Op::BeginArguments:
@@ -770,11 +792,11 @@ class Frame {
             }
             case Op::UpdateSlotDrop:
             case Op::UpdateSlot: {
-                if (!initialized_[argument])
+                if (initialized && !initialized[argument.to_primitive()])
                     return Ok(context.uninitialized_local(slots[argument].name));
                 const bool increment = (instruction.flags & 1u) != 0;
                 const bool prefix = (instruction.flags & 2u) != 0;
-                auto &target = value_slot(argument);
+                auto &target = locals[argument.to_primitive()];
                 if (target.is_Number()) {
                     if (slots[argument].kind == SlotKind::Const)
                         return Ok(context.immutable_local(slots[argument].name));
@@ -972,8 +994,9 @@ class Frame {
                     context.next_iteration(code_->script(), ScopeId{argument});
                 break;
             case Op::BindPattern:
-                binding_ = Some(BindingRequest{code_->script(), PatternId{argument},
-                                               context.snapshot(), pop(), instruction.flags != 0});
+                continuation().binding = Some(BindingRequest{code_->script(), PatternId{argument},
+                                                            context.snapshot(), pop(),
+                                                            instruction.flags != 0});
                 return Ok(Completion::normal());
             case Op::CreateClosure:
             case Op::CreatePropertyClosure: {
@@ -1012,8 +1035,8 @@ class Frame {
                 else if (instruction.flags != 0)
                     name = Some(JsString(
                         code_->constants()[usize(instruction.flags - 1)].as_String().value));
-                class_ = Some(ClassRequest{code_->script(), ClassId{argument}, context.snapshot(),
-                                           rstd::move(name)});
+                continuation().class_request = Some(ClassRequest{
+                    code_->script(), ClassId{argument}, context.snapshot(), rstd::move(name)});
                 return Ok(Completion::normal());
             }
             case Op::PrepareSuperCall:
@@ -1030,6 +1053,10 @@ class Frame {
                 break;
             }
             case Op::Return:
+                if (context.return_slot) {
+                    *context.return_slot = pop();
+                    return Ok(Completion::normal());
+                }
                 return Ok(Completion::return_(pop()));
             case Op::Throw:
                 return Ok(Completion::throw_(pop()));
@@ -1037,7 +1064,7 @@ class Frame {
             case Op::Yield: {
                 const auto kind =
                     instruction.op == Op::Await ? SuspensionKind::Await : SuspensionKind::Yield;
-                suspension_ = Some(ExecutionSuspension{pop(), false, kind});
+                continuation().suspension = Some(ExecutionSuspension{pop(), false, kind});
                 return Ok(Completion::normal());
             }
             case Op::YieldStar: {
@@ -1046,7 +1073,7 @@ class Frame {
                 if (iterator.is_Abrupt())
                     return Ok(rstd::move(iterator.as_Abrupt().completion));
                 auto record = rstd::move(iterator.as_Iterator().record);
-                delegation_ =
+                continuation().delegation =
                     Some(async ? Delegation::Async(AsyncIteratorDelegationData{rstd::move(record)})
                                : Delegation::Sync(rstd::move(record)));
                 drop();
@@ -1063,13 +1090,11 @@ class Frame {
                               "bytecode execution ran past the final instruction"_str});
     }
 
-  public:
-    explicit Frame(const Code &code, Storage storage = {})
-        : code_(&code), values_(rstd::move(storage.values)),
-          value_limit_(code.slots().len() + code.max_stack()), stack_top_(code.slots().len()),
-          initialized_(rstd::move(storage.initialized)),
-          references_(rstd::move(storage.references)),
-          iterators_(Vec<Option<LoopIteration>>::with_capacity(code.iterator_slots())) {
+    void initialize(const Code &code) {
+        code_ = &code;
+        pc_ = usize();
+        stack_top_ = code.slots().len();
+        value_limit_ = stack_top_ + code.max_stack();
         const auto reused_locals = values_.len() < stack_top_ ? values_.len() : stack_top_;
         for (usize index{}; index < reused_locals; ++index)
             value_slot(index) = Value{};
@@ -1078,58 +1103,103 @@ class Frame {
             while (values_.len() < value_limit_)
                 values_.emplace_back();
         }
-        initialized_.reserve(stack_top_);
-        references_.reserve(code.max_references());
-        for (const auto &slot : code.slots())
-            initialized_.push(slot.kind == SlotKind::Parameter || slot.kind == SlotKind::Var);
-        for (usize i{}; i < code.iterator_slots(); ++i)
-            iterators_.push(None());
+        if (code.has_lexical_slots()) {
+            initialized_.reserve(stack_top_);
+            for (const auto &slot : code.slots())
+                initialized_.push(slot.kind == SlotKind::Parameter || slot.kind == SlotKind::Var);
+        }
+        if (code.max_references() != usize())
+            references_.reserve(code.max_references());
+        if (code.iterator_slots() != usize()) {
+            iterators_.reserve(code.iterator_slots());
+            for (usize i{}; i < code.iterator_slots(); ++i)
+                iterators_.push(None());
+        }
     }
+    auto can_reuse_storage() const -> bool {
+        return values_.capacity() <= usize(256) && references_.capacity() <= usize(64) &&
+               iterators_.capacity() <= usize(64) && scopes_.capacity() <= usize(64) &&
+               argument_lists_.capacity() <= usize(64) && pending_exits_.capacity() <= usize(64);
+    }
+    void clear_for_reuse() {
+        truncate_stack(usize());
+        borrowed_parameters_ = {};
+        initialized_.clear();
+        references_.clear();
+        argument_lists_.clear();
+        pending_exits_.clear();
+        iterators_.clear();
+        scopes_.clear();
+        outer_scope_ = None();
+        continuation_ = None();
+        code_ = nullptr;
+    }
+
+    void copy_parameters(slice<Value> arguments, usize first) {
+        const auto parameters = code_->parameter_count();
+        const auto count = parameters < arguments.len() ? parameters : arguments.len();
+        for (usize index = first; index < count; ++index)
+            value_slot(index) = arguments[index];
+    }
+
+  public:
+    class Buffer;
+
+    explicit Frame(const Code &code) { initialize(code); }
     Frame(const Frame &) = delete;
     auto operator=(const Frame &) -> Frame & = delete;
     Frame(Frame &&) = default;
     auto operator=(Frame &&) -> Frame & = default;
 
-    auto reclaim_storage() && -> Storage {
-        for (usize index{}; index < stack_top_; ++index)
-            value_slot(index).release_owned_payload();
-        initialized_.clear();
-        references_.clear();
-        return {rstd::move(values_), rstd::move(initialized_), rstd::move(references_)};
-    }
-    auto can_reuse_storage() const -> bool {
-        return values_.capacity() <= usize(256) && references_.capacity() <= usize(64);
-    }
     void bind_parameters(slice<Value> arguments) {
-        const auto slots = code_->slots();
-        const auto count = slots.len() < arguments.len() ? slots.len() : arguments.len();
-        for (usize index{}; index < count && slots[index].kind == SlotKind::Parameter; ++index)
-            value_slot(index) = arguments[index];
+        borrowed_parameters_ = {};
+        copy_parameters(arguments, usize());
     }
-
+    // The caller keeps its arguments live and stationary until synchronous execution returns.
+    void bind_call_parameters(slice<Value> arguments) {
+        const auto prefix = code_->read_only_parameters();
+        const auto count = prefix < arguments.len() ? prefix : arguments.len();
+        borrowed_parameters_ = arguments.get(usize(), count).unwrap();
+        copy_parameters(arguments, count);
+    }
     void set_parameter(usize slot, Value value) {
         rstd_assert(code_->slots()[slot].kind == SlotKind::Parameter);
+        if (slot < borrowed_parameters_.len())
+            bind_parameters(borrowed_parameters_);
         value_slot(slot) = rstd::move(value);
     }
 
     auto span() const -> Span {
         return code_->instructions()[pc_ == usize{} ? usize{} : pc_ - usize(1)].span;
     }
-    auto suspended() const -> bool { return suspension_.is_some(); }
-    auto suspension() const -> ExecutionSuspension { return *suspension_; }
-    void resume(Completion completion) {
-        rstd_assert(suspended() && received_.is_none());
-        suspension_ = None();
-        received_ = Some(rstd::move(completion));
+    auto suspended() const -> bool {
+        return continuation_.is_some() && (**continuation_).suspension.is_some();
     }
-    auto has_binding() const -> bool { return binding_.is_some(); }
-    auto take_binding() -> BindingRequest { return binding_.take().unwrap(); }
-    void resume_binding(Completion result) { binding_result_ = Some(rstd::move(result)); }
-    auto has_class() const -> bool { return class_.is_some(); }
-    auto take_class() -> ClassRequest { return class_.take().unwrap(); }
-    void resume_class(Completion result) { class_result_ = Some(rstd::move(result)); }
+    auto suspension() const -> ExecutionSuspension { return *(**continuation_).suspension; }
+    void resume(Completion completion) {
+        rstd_assert(suspended() && (**continuation_).received.is_none());
+        auto &state = **continuation_;
+        state.suspension = None();
+        state.received = Some(rstd::move(completion));
+    }
+    auto has_binding() const -> bool {
+        return continuation_.is_some() && (**continuation_).binding.is_some();
+    }
+    auto take_binding() -> BindingRequest { return (**continuation_).binding.take().unwrap(); }
+    void resume_binding(Completion result) {
+        (**continuation_).binding_result = Some(rstd::move(result));
+    }
+    auto has_class() const -> bool {
+        return continuation_.is_some() && (**continuation_).class_request.is_some();
+    }
+    auto take_class() -> ClassRequest { return (**continuation_).class_request.take().unwrap(); }
+    void resume_class(Completion result) {
+        (**continuation_).class_result = Some(rstd::move(result));
+    }
 
     template <class V, class E> void trace(V &value, E &environment) const {
+        for (const auto &argument : borrowed_parameters_)
+            value(argument);
         for (const auto &slot : active_values())
             value(slot);
         for (const auto &reference : references_)
@@ -1149,28 +1219,12 @@ class Frame {
             if (iterator->current.is_some())
                 value(*iterator->current);
         }
-        if (suspension_.is_some())
-            value(suspension_->value);
-        if (received_.is_some())
-            received_->trace(value);
-        if (delegation_.is_some()) {
-            if (delegation_->is_Sync())
-                delegation_->as_Sync().data.trace(value);
-            else
-                delegation_->as_Async().data.trace(value);
-        }
+        if (continuation_.is_some())
+            (**continuation_).trace(value, environment);
         if (outer_scope_.is_some())
             environment(*outer_scope_);
         for (auto scope : scopes_)
             environment(scope);
-        if (binding_.is_some())
-            binding_->trace(value, environment);
-        if (binding_result_.is_some())
-            binding_result_->trace(value);
-        if (class_.is_some())
-            class_->trace(value, environment);
-        if (class_result_.is_some())
-            class_result_->trace(value);
     }
 
   private:
@@ -1178,34 +1232,35 @@ class Frame {
         rstd_assert(!suspended() && !has_binding() && !has_class());
         if (!scopes_.is_empty())
             restore_scope(context);
-        if (binding_result_.is_some()) {
-            auto completion = binding_result_.take().unwrap();
+        auto *state = continuation_.is_some() ? &**continuation_ : nullptr;
+        if (state && state->binding_result.is_some()) {
+            auto completion = state->binding_result.take().unwrap();
             if (completion.abrupt() && !transfer(context, completion))
                 return Ok(rstd::move(completion));
         }
-        if (class_result_.is_some()) {
-            auto completion = class_result_.take().unwrap();
+        if (state && state->class_result.is_some()) {
+            auto completion = state->class_result.take().unwrap();
             if (!completion.abrupt())
                 push(*completion.value());
             else if (!transfer(context, completion))
                 return Ok(rstd::move(completion));
         }
-        if (received_.is_some()) {
-            auto received = received_.take().unwrap();
-            if (iterator_await_.is_some()) {
+        if (state && state->received.is_some()) {
+            auto received = state->received.take().unwrap();
+            if (state->iterator_await.is_some()) {
                 rstd_try(context.tick(span()));
                 auto completion = rstd_try(resume_iterator(context, rstd::move(received), span()));
                 if (completion.abrupt() && !transfer(context, completion))
                     return Ok(rstd::move(completion));
-            } else if (delegation_.is_some()) {
+            } else if (state->delegation.is_some()) {
                 rstd_try(context.tick(span()));
                 auto completion =
                     rstd_try(advance_delegation(context, rstd::move(received), span()));
                 if ((completion.abrupt() && !transfer(context, completion)) || suspended())
                     return Ok(rstd::move(completion));
             } else {
-                const bool awaited_return = awaiting_yield_return_;
-                awaiting_yield_return_ = false;
+                const bool awaited_return = state->awaiting_yield_return;
+                state->awaiting_yield_return = false;
                 if (!received.abrupt()) {
                     auto value = received.value().is_some() ? *received.value() : Value{};
                     if (awaited_return) {
@@ -1218,9 +1273,9 @@ class Frame {
                 } else if (received.kind() == CompletionKind::Return && !awaited_return &&
                            code_->suspension_mode() == SuspensionMode::AsyncGenerator &&
                            code_->instructions()[pc_ - usize(1)].op == Op::Yield) {
-                    suspension_ =
+                    state->suspension =
                         Some(ExecutionSuspension{*received.value(), false, SuspensionKind::Await});
-                    awaiting_yield_return_ = true;
+                    state->awaiting_yield_return = true;
                     return Ok(Completion::normal());
                 } else if (!transfer(context, received)) {
                     return Ok(rstd::move(received));
@@ -1236,13 +1291,36 @@ class Frame {
 
   public:
     template <class Context> auto run(Context &context) -> Result<Completion, Diagnostic> {
-        auto result = run_frame(context);
+        auto result = continuation_.is_none() && code_->handlers().is_empty()
+                          ? dispatch(context)
+                          : run_frame(context);
         if (result.is_err()) {
             auto error = result.unwrap_err();
             error.set_source(code_->source());
             return Err(rstd::move(error));
         }
         return result;
+    }
+};
+
+class Frame::Buffer {
+    Option<Box<Frame>> frame_;
+
+  public:
+    auto acquire(const Code &code) -> Frame & {
+        if (frame_.is_none())
+            frame_ = Some(Box<Frame>::make(code));
+        else {
+            rstd_assert(!(**frame_).code_);
+            (**frame_).initialize(code);
+        }
+        return **frame_;
+    }
+    void release() {
+        if ((**frame_).can_reuse_storage())
+            (**frame_).clear_for_reuse();
+        else
+            frame_ = None();
     }
 };
 

@@ -38,6 +38,9 @@ class PrivateEnvironment {
 
   public:
     PrivateEnvironment() : names_(make_rc<Vec<PrivateName>>()) {}
+    auto same_identity(const PrivateEnvironment &other) const -> bool {
+        return names_.get() == other.names_.get();
+    }
     auto extend(slice<JsString> identifiers) const -> PrivateEnvironment {
         Vec<PrivateName> names;
         for (const auto &identifier : identifiers) {
