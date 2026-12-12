@@ -63,7 +63,7 @@ class GlobalEnvironment {
   public:
     class IndexedBinding {
         EnvironmentLink environment_;
-        Option<OrdinaryDataSlot> global_;
+        Heap::DataRead global_;
         friend class GlobalEnvironment;
     };
 
@@ -79,15 +79,11 @@ class GlobalEnvironment {
     auto own_global_data(const JsString &name) -> Option<Value> {
         return heap_.own_ordinary_data_value(object_id(), name, global_data_slot(name)).unwrap();
     }
-    auto indexed_global_data(const JsString &name, Option<OrdinaryDataSlot> &slot)
-        -> const Value * {
-        if (slot.is_some())
-            if (const auto *value = object_.borrow(*slot))
-                return value;
-        auto &shared = global_data_slot(name);
-        auto value = heap_.borrow_own_ordinary_data_value(object_id(), name, shared).unwrap();
-        slot = shared;
-        return value;
+    auto indexed_global_data(const JsString &name, Heap::DataRead &link) -> const Value * {
+        if (const auto *value = object_.borrow(link))
+            return value;
+        return heap_.borrow_own_ordinary_data_value(object_id(), name, global_data_slot(name),
+                                                    &link).unwrap();
     }
 
     auto has_var(const JsString &name) const -> bool {
@@ -313,8 +309,7 @@ class GlobalEnvironment {
             return heap_.try_update_number(*link.binding, apply);
         // Global resolution, GetBindingValue and SetMutableBinding cost 1 + 2 + 2.
         steps += 5;
-        return binding.global_.is_some() &&
-               heap_.try_update_number(Heap::GlobalBinding{object_, *binding.global_}, apply);
+        return heap_.try_update_number(Heap::GlobalBinding{object_, binding.global_.slot()}, apply);
     }
     template <class Context>
     auto try_prepare_binding(Context &context, const EnvironmentId &start,
@@ -325,10 +320,9 @@ class GlobalEnvironment {
         if (link.binding.is_some()) {
             if (context.try_charge_fused_steps(link.steps))
                 return Some(BindingTarget::Declarative(*link.binding));
-        } else if (binding.global_.is_some() &&
-                   object_.borrow(*binding.global_) &&
+        } else if (object_.borrow(binding.global_) &&
                    context.try_charge_fused_steps(link.steps + 1)) {
-            return Some(BindingTarget::Global(*binding.global_));
+            return Some(BindingTarget::Global(binding.global_.slot()));
         }
         return None();
     }
@@ -373,10 +367,16 @@ class GlobalEnvironment {
                 return Ok(rstd::move(result));
             },
             [&]() -> Result<ReferenceResult, Diagnostic> {
-                auto &slot = indexed ? indexed->global_ : global_data_slot(name);
-                const bool own = indexed ? indexed_global_data(name, slot) != nullptr
-                                         : heap_.has_own_ordinary_data(object_id(), name, slot).unwrap();
-                if (own) {
+                Option<OrdinaryDataSlot> slot;
+                if (indexed) {
+                    if (indexed_global_data(name, indexed->global_))
+                        slot = Some(OrdinaryDataSlot(indexed->global_.slot()));
+                } else {
+                    auto &shared = global_data_slot(name);
+                    if (heap_.has_own_ordinary_data(object_id(), name, shared).unwrap())
+                        slot = shared;
+                }
+                if (slot.is_some()) {
                     rstd_try(context.tick(span));
                     return Ok(ReferenceResult::Reference(
                         Reference{ReferenceBase::ObjectEnvironment(object_id(), false, slot), name,
@@ -514,9 +514,7 @@ class GlobalEnvironment {
             return {};
         if (link.binding.is_some())
             return {heap_.borrow_direct_binding(*link.binding), link.steps};
-        if (binding.global_.is_some())
-            return {object_.borrow(*binding.global_), link.steps + 3};
-        return {};
+        return {object_.borrow(binding.global_), link.steps + 3};
     }
 
     template <class Context>

@@ -582,6 +582,8 @@ struct HeapStorage {
         Option<NumericBuiltin> numeric;
     };
     static constexpr rstd::size_t native_link_count = 32;
+    static_assert(native_link_count >= 2 && (native_link_count & (native_link_count - 1)) == 0);
+    static constexpr rstd::size_t native_way_bit = native_link_count / 2;
 
     rstd::uint64_t id;
     Vec<ObjectSlot> objects;
@@ -598,8 +600,26 @@ struct HeapStorage {
     rstd::uint64_t prototype_path_version{1};
     mutable NativeLink native_links[native_link_count];
 
-    inline auto native_link(ObjectId id) const -> NativeLink & {
-        return native_links[id.slot.to_primitive() % native_link_count];
+    static inline auto native_index(const ObjectId &id) -> rstd::size_t {
+        const auto slot = id.slot.to_primitive();
+        return (slot ^ (slot / native_link_count)) % native_link_count;
+    }
+
+    inline auto native_link(const ObjectId &id) const -> const NativeLink * {
+        const auto index = native_index(id);
+        const auto &first = native_links[index];
+        if (first.id == id)
+            return &first;
+        const auto &second = native_links[index ^ native_way_bit];
+        return second.id == id ? &second : nullptr;
+    }
+
+    void remember_native(NativeLink value) const {
+        const auto index = native_index(value.id);
+        auto &first = native_links[index];
+        if (first.id.heap != 0)
+            native_links[index ^ native_way_bit] = first;
+        first = rstd::move(value);
     }
 
     HeapStorage() {
@@ -648,7 +668,7 @@ struct HeapStorage {
         free_roots.push(usize(slot));
     }
 
-    auto object_index(ObjectId object) const -> Result<usize, HeapError> {
+    auto object_index(const ObjectId &object) const -> Result<usize, HeapError> {
         if (object.heap != id)
             return Err(HeapError::ForeignObject);
         if (object.slot >= objects.len())
@@ -659,12 +679,12 @@ struct HeapStorage {
         return Ok(usize(object.slot));
     }
 
-    auto resolve(ObjectId object) -> Result<Object *, HeapError> {
+    auto resolve(const ObjectId &object) -> Result<Object *, HeapError> {
         auto index = rstd_try(object_index(object));
         return Ok(&*objects[index].object);
     }
 
-    auto resolve(ObjectId object) const -> Result<const Object *, HeapError> {
+    auto resolve(const ObjectId &object) const -> Result<const Object *, HeapError> {
         auto index = rstd_try(object_index(object));
         return Ok(&*objects[index].object);
     }
@@ -1103,7 +1123,7 @@ class Heap {
     auto resolve_call_target(const ObjectId *object_id, Visitor &visitor) const {
         if (!object_id)
             return visitor.other(CallTarget::NotCallable());
-        const auto id = *object_id;
+        const auto &id = *object_id;
         auto resolved = storage_->resolve(id);
         if (resolved.is_err())
             return visitor.invalid(resolved.unwrap_err());
@@ -1120,19 +1140,14 @@ class Heap {
             return visitor.function(callable.as_ECMAScript().code);
         if (callable.is_Native() && callable.as_Native().function != NativeFunction::Closure) {
             const auto &native = callable.as_Native();
-            storage_->native_link(id) = {id, native.function, native.realm, native.numeric};
+            storage_->remember_native({id, native.function, native.realm, native.numeric});
             return visitor.native(native.function, native.realm, native.numeric);
         }
         return visitor.other(CallTarget::Other(callable));
     }
 
     inline auto linked_native(const ObjectId *id) const -> const HeapStorage::NativeLink * {
-        if (id && id->heap != 0) {
-            const auto &link = storage_->native_link(*id);
-            if (link.id == *id)
-                return &link;
-        }
-        return nullptr;
+        return id && id->heap != 0 ? storage_->native_link(*id) : nullptr;
     }
 
   public:
@@ -1649,6 +1664,27 @@ class Heap {
         return record.is_ok() ? record.unwrap()->borrow_direct(slot.position_) : nullptr;
     }
 
+    class DataRead {
+        OrdinaryDataSlot slot_{ObjectId{}, usize(), 0};
+        const Property *property_{};
+        friend class Heap;
+
+        DataRead(OrdinaryDataSlot slot, const Property &property)
+            : slot_(slot), property_(&property) {}
+
+        // The caller verifies the holder's identity and liveness. Moving a Vec transfers its
+        // buffer, and reallocation or erasure changes the layout before moving entries.
+        inline auto borrow(const ObjectProperties &table) const -> const Value * {
+            if (slot_.layout_version_ != table.layout_version() || property_->accessor)
+                return nullptr;
+            return &property_->value;
+        }
+
+      public:
+        DataRead() = default;
+        inline auto slot() const -> const OrdinaryDataSlot & { return slot_; }
+    };
+
     class GlobalObject {
         Root root_;
         ObjectId id_;
@@ -1659,6 +1695,11 @@ class Heap {
             : root_(rstd::move(root)), id_(id), table_(rstd::move(table)) {}
 
       public:
+        inline auto borrow(const DataRead &read) const -> const Value * {
+            if (!table_ || read.slot_.object_ != id_)
+                return nullptr;
+            return read.borrow(*table_);
+        }
         inline auto id() const -> ObjectId { return id_; }
         inline auto borrow(const OrdinaryDataSlot &slot) const -> const Value * {
             if (!table_ || slot.object_ != id_)
@@ -1822,10 +1863,12 @@ class Heap {
         return Ok(value ? Some(Value(*value)) : None<Value>());
     }
     auto borrow_own_ordinary_data_value(ObjectId id, const JsString &name,
-                                        Option<OrdinaryDataSlot> &slot) const
+                                        Option<OrdinaryDataSlot> &slot, DataRead *read = nullptr) const
         -> Result<const Value *, HeapError> {
         const auto *object = rstd_try(storage_->resolve(id));
         const auto *property = find_own_ordinary_data(id, *object, name, slot);
+        if (read)
+            *read = property ? DataRead(*slot, *property) : DataRead{};
         return Ok(property ? &property->value : nullptr);
     }
     auto write_own_ordinary_data_value(const OrdinaryDataSlot &slot, const Value &value)
@@ -3388,7 +3431,7 @@ class Heap {
     class NamedPropertyLink {
         ObjectId base_{};
         PropertyKey key_;
-        Option<OrdinaryDataSlot> slot_;
+        DataRead data_;
         rstd::uint64_t steps_{};
         rstd::uint64_t path_version_{};
         friend class Heap;
@@ -3401,14 +3444,13 @@ class Heap {
   private:
     auto borrow_named_property(const ObjectId &id, const NamedPropertyLink &link) const
         -> const Value * {
-        if (link.base_ != id || link.slot_.is_none() ||
+        if (link.base_ != id ||
             (link.path_version_ && link.path_version_ != storage_->prototype_path_version))
             return nullptr;
-        const auto &slot = *link.slot_;
-        auto found = storage_->resolve(slot.object_);
+        auto found = storage_->resolve(link.data_.slot_.object_);
         if (found.is_err())
             return nullptr;
-        return found.unwrap()->properties().borrow_data_value(slot.position_, slot.layout_version_);
+        return link.data_.borrow(found.unwrap()->properties());
     }
 
   public:
@@ -3473,7 +3515,8 @@ class Heap {
             if (path && path->link_ && named && !data.is_TypedArray() && !data.is_Arguments()) {
                 auto &link = *path->link_;
                 link.base_ = path->base_;
-                link.slot_ = Some(OrdinaryDataSlot(id, *index, object.properties().layout_version()));
+                link.data_ = DataRead(OrdinaryDataSlot(id, *index, object.properties().layout_version()),
+                                      property);
                 link.steps_ = path->steps_;
                 link.path_version_ = path->path_version_;
             }

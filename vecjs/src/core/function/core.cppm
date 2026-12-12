@@ -742,12 +742,19 @@ class NumericBuiltin {
     auto unary() const -> Unary { return unary_; }
     auto binary() const -> Binary { return binary_; }
     inline auto arity() const -> unsigned { return binary_ ? 2 : 1; }
-    inline auto match_numbers(slice<Value> arguments) const -> Option<NumberCall> {
-        if (arguments.len() < usize(arity()) || !arguments[usize()].is_Number() ||
-            (binary_ && !arguments[usize(1)].is_Number()))
+    inline auto match_binary(const Value &first, const Value &second) const -> Option<NumberCall> {
+        if (!binary_ || !first.is_Number() || !second.is_Number())
             return None<NumberCall>();
-        return Some(NumberCall{unary_, binary_, arguments[usize()].as_Number().value,
-                               binary_ ? arguments[usize(1)].as_Number().value : 0.0});
+        return Some(NumberCall{unary_, binary_, first.as_Number().value, second.as_Number().value});
+    }
+    inline auto match_numbers(slice<Value> arguments) const -> Option<NumberCall> {
+        if (arguments.len() < usize(arity()))
+            return None<NumberCall>();
+        if (binary_)
+            return match_binary(arguments[usize()], arguments[usize(1)]);
+        if (!arguments[usize()].is_Number())
+            return None<NumberCall>();
+        return Some(NumberCall{unary_, binary_, arguments[usize()].as_Number().value, 0.0});
     }
     inline auto accepts_numbers(slice<Value> arguments) const -> bool {
         return match_numbers(arguments).is_some();

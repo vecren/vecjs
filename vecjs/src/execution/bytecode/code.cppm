@@ -1098,16 +1098,21 @@ auto mark_repeated_calls(Vec<Instruction> &instructions, slice<Value> constants,
         auto &call = instructions[pc];
         if (call.op != Op::Call || call.flags || call.operand != usize(2))
             continue;
-        const auto *current = &instructions[pc - usize(4)];
+        auto *current = &instructions[pc - usize(4)];
         if ((current->op != Op::LoadBindingMethod && current->op != Op::LoadSlotMethod) ||
             current[1].op != Op::LoadNamedPropertyForCall || boundary[pc] ||
-            boundary[pc - usize(1)] || boundary[pc - usize(2)])
+            boundary[pc - usize(1)] || boundary[pc - usize(2)] ||
+            current[1].scope_depth != call.scope_depth ||
+            current[2].scope_depth != call.scope_depth ||
+            current[3].scope_depth != call.scope_depth)
             continue;
         if (previous != instructions.len()) {
             auto *prior = &instructions[previous - usize(4)];
             if (prior->op == current->op && prior->operand == current->operand &&
                 properties[prior[1].operand].key == properties[current[1].operand].key &&
                 same_input(prior[2], current[2]) && same_input(prior[3], current[3])) {
+                // A linked method load can borrow both inputs before materializing the call.
+                prior[1].flags = current[1].flags = 1;
                 instructions[previous].op = Op::CallRepeated;
                 call.op = Op::CallRepeated;
             }

@@ -2084,8 +2084,11 @@ class Runtime {
             return true;
         }
     };
-    inline auto try_charge_bytecode_call(RealmId realm) -> bool {
-        return owns_realm(realm) && try_charge_steps(1);
+    inline auto try_charge_bytecode_call(RealmId realm, unsigned instructions = 0) -> bool {
+        if (!owns_realm(realm) || !try_charge_steps(rstd::uint64_t(instructions) + 1))
+            return false;
+        bytecode_stats_.instructions += instructions;
+        return true;
     }
     inline auto check_bytecode_call(RealmId realm, Span span) -> Result<rstd::empty, Diagnostic> {
         if (try_charge_bytecode_call(realm))
@@ -2098,25 +2101,6 @@ class Runtime {
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "function Realm does not belong to this Runtime"_str});
         return Ok(rstd::empty{});
-    }
-    [[gnu::noinline]] auto call_bytecode_primitive(
-        Value &callee, const Value &receiver, slice<Value> arguments, Span span,
-        NativeFunction function, const Option<RealmId> &created_in,
-        const Option<NumericBuiltin> &numeric) -> Result<bool, Diagnostic> {
-        auto enter = [&](auto operation) -> Result<bool, Diagnostic> {
-            const auto realm = created_in.is_some() ? *created_in : realm_id();
-            rstd_try(check_bytecode_call(realm, span));
-            DepthGuard depth(*this);
-            PrimitiveNativeContext context{*this, realm, callee};
-            return operation(context);
-        };
-        // Keep the callee rooted in its operand slot until the operation finishes.
-        auto fallback = [&] {
-            auto owned = CallTarget::Native(function, created_in, numeric);
-            return call_bytecode_fallback(callee, receiver, arguments, span, &owned);
-        };
-        return builtins::invoke_primitive_into(callee, function, receiver, arguments, span, enter,
-                                               fallback, [] { return false; });
     }
     static auto finish_bytecode_call(Value &destination, Completion &&result) -> bool {
         const bool thrown = result.kind() == CompletionKind::Throw;
@@ -2137,6 +2121,25 @@ class Runtime {
         slice<Value> arguments;
         Span span;
 
+        [[gnu::noinline]] auto primitive(NativeFunction function,
+                                          const Option<RealmId> &created_in,
+                                          const Option<NumericBuiltin> &numeric)
+            -> Result<bool, Diagnostic> {
+            auto enter = [&](auto &&operation) -> Result<bool, Diagnostic> {
+                const auto realm = created_in.is_some() ? *created_in : runtime.realm_id();
+                rstd_try(runtime.check_bytecode_call(realm, span));
+                DepthGuard depth(runtime);
+                PrimitiveNativeContext context{runtime, realm, callee};
+                return operation(context);
+            };
+            // Keep the callee rooted in its operand slot until the operation finishes.
+            auto fallback = [&] {
+                auto owned = CallTarget::Native(function, created_in, numeric);
+                return runtime.call_bytecode_fallback(callee, receiver, arguments, span, &owned);
+            };
+            return builtins::invoke_primitive_into(callee, function, receiver, arguments, span,
+                                                   enter, fallback, [] { return false; });
+        }
         [[gnu::always_inline]] auto native(NativeFunction function, const Option<RealmId> &created_in,
                                            const Option<NumericBuiltin> &numeric)
             -> Result<bool, Diagnostic> {
@@ -2149,8 +2152,7 @@ class Runtime {
                     return Ok(false);
                 }
             }
-            return runtime.call_bytecode_primitive(callee, receiver, arguments, span, function,
-                                                   created_in, numeric);
+            return primitive(function, created_in, numeric);
         }
         auto function(const FunctionCode &code) -> Result<bool, Diagnostic> {
             return runtime.call_bytecode_function(code, *this);
@@ -3053,18 +3055,17 @@ class Runtime {
             return runtime.read_named_property(base, code.named_property(index), receiver,
                                                bytecode_links(code).field(index));
         }
-        inline auto try_binary_call(Value &callee, slice<Value> arguments) -> bool {
+        inline auto try_binary_call(Value &callee, const Value &first, const Value &second,
+                                    unsigned instructions = 0) -> bool {
             if (runtime.heap_.collection_due()) [[unlikely]]
                 return false;
             return runtime.heap_.try_linked_numeric(
                 callee, [&](const NumericBuiltin &numeric, const Option<RealmId> &created_in) {
-                    if (!numeric.binary())
-                        return false;
-                    const auto call = numeric.match_numbers(arguments);
+                    const auto call = numeric.match_binary(first, second);
                     if (call.is_none())
                         return false;
                     const auto realm = created_in.is_some() ? *created_in : runtime.realm_id();
-                    if (!runtime.try_charge_bytecode_call(realm))
+                    if (!runtime.try_charge_bytecode_call(realm, instructions))
                         return false;
                     DepthGuard depth(runtime);
                     callee.replace_Number(common.evaluate(call->binary, call->first, call->second));

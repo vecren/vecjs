@@ -837,7 +837,7 @@ class Frame {
         auto *const locals = values_.data();
         // Code verifies constant indices before fusion and keeps the pool immutable.
         const auto *constants = code_->constants().as_raw_ptr();
-        auto read_slot = [&](usize index) -> const Value * {
+        auto read_slot = [this, initialized, locals](usize index) -> const Value * {
             if (initialized && !initialized[index.to_primitive()])
                 return nullptr;
             return index < borrowed_parameters_.len() ? &borrowed_parameters_[index]
@@ -866,9 +866,22 @@ class Frame {
             }
             pc_ += usize(count);
         };
-        auto comparison_rhs = [&](const Operation &rhs) -> const Value * {
-            return rhs.op == Op::Constant ? &constants[rhs.operand.to_primitive()]
-                                          : read_slot(rhs.operand);
+        auto read_input = [constants, read_slot](const Operation &input) -> const Value * {
+            return input.op == Op::Constant ? &constants[input.operand.to_primitive()]
+                                            : read_slot(input.operand);
+        };
+        auto try_direct_call = [this, &context, read_input](const Operation *field, Value &callee,
+                                                          Value &receiver) {
+            if (!field->flags)
+                return false;
+            const auto *first = read_input(field[1]);
+            const auto *second = read_input(field[2]);
+            constexpr unsigned count = 3;
+            if (!first || !second || !context.try_binary_call(callee, *first, *second, count))
+                return false;
+            receiver.release_owned_payload();
+            pc_ += usize(count);
+            return true;
         };
         auto compare_slot = [&](const Operation *test, double left, double right) {
             const auto operation = static_cast<Punctuator>(test[2].operand.to_primitive());
@@ -1062,11 +1075,13 @@ class Frame {
                 const auto *base = read_slot(argument);
                 if (!base) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
-                if (context.try_load_slot_method(*base, *code_, cursor[1].operand,
-                                                 value_slot(stack_top_),
-                                                 value_slot(stack_top_ + usize(1)))) {
+                auto &callee = value_slot(stack_top_);
+                auto &receiver = value_slot(stack_top_ + usize(1));
+                if (context.try_load_slot_method(*base, *code_, cursor[1].operand, callee,
+                                                 receiver)) {
                     ++pc_;
-                    stack_top_ += usize(2);
+                    const bool called = try_direct_call(cursor + 1, callee, receiver);
+                    stack_top_ += called ? usize(1) : usize(2);
                 } else {
                     push(*base);
                 }
@@ -1094,9 +1109,13 @@ class Frame {
                         return Ok(Completion::throw_(pop()));
                     }
                 }
-                if (loaded == BindingLoad::Property)
+                if (loaded == BindingLoad::Property) {
                     ++pc_;
-                else if (instruction.op == Op::LoadBindingNumber)
+                    if (for_call && try_direct_call(cursor + 1, destination, *receiver)) {
+                        ++stack_top_;
+                        break;
+                    }
+                } else if (instruction.op == Op::LoadBindingNumber)
                     apply_number_constants(destination, cursor + 1);
                 stack_top_ += for_call && (!property || loaded == BindingLoad::Property)
                                   ? usize(2) : usize(1);
@@ -1128,7 +1147,7 @@ class Frame {
             }
             case Op::CallRepeated: {
                 const auto start = stack_top_ - usize(4);
-                if (context.try_binary_call(value_slot(start), call_arguments(instruction))) {
+                if (context.try_binary_call(value_slot(start), operand(usize(2)), operand(usize(1)))) {
                     truncate_stack(start + usize(1));
                     break;
                 }
@@ -1179,7 +1198,7 @@ class Frame {
                 const auto *left = read_slot(argument);
                 if (!left) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
-                const auto *right = comparison_rhs(cursor[1]);
+                const auto *right = read_input(cursor[1]);
                 // The second load and comparison are counted. The folded branch only costs a step.
                 if (left->is_Number() && right && right->is_Number() &&
                     context.try_charge_instructions(2, 1)) {
@@ -1250,7 +1269,7 @@ class Frame {
                     if (instruction.op == Op::UpdateSlotLoop) {
                         const auto header = cursor[2].operand;
                         const auto *test = &instructions[header];
-                        const auto *right = comparison_rhs(test[1]);
+                        const auto *right = read_input(test[1]);
                         // Count the jump, both loads and comparison. Drop and branch only cost steps.
                         if (right && right->is_Number() && context.try_charge_instructions(4, 2)) {
                             slot = next;
