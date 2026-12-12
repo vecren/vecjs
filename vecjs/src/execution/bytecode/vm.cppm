@@ -205,12 +205,12 @@ class Frame {
         return argument_lists_[argument_lists_.len() - usize(1)];
     }
     inline auto call_arguments(const Instruction &instruction) const -> slice<Value> {
-        if (instruction.flags != 0)
+        if (instruction.flags != 0) [[unlikely]]
             return argument_lists_[argument_lists_.len() - usize(1)].as_slice();
         return active_values().get(stack_top_ - instruction.operand, instruction.operand).unwrap();
     }
-    void consume_argument_list(const Instruction &instruction) {
-        if (instruction.flags != 0)
+    inline void consume_argument_list(const Instruction &instruction) {
+        if (instruction.flags != 0) [[unlikely]]
             (void)argument_lists_.pop();
     }
 
@@ -819,21 +819,39 @@ class Frame {
         // Slot operands are verified and the local arrays do not resize during execution.
         auto *const initialized = initialized_.is_empty() ? nullptr : initialized_.data();
         auto *const locals = values_.data();
+        const auto constants = code_->constants();
+        auto push_slot = [&](usize index) {
+            if (initialized && !initialized[index.to_primitive()])
+                return false;
+            push(index < borrowed_parameters_.len() ? borrowed_parameters_[index]
+                                                    : locals[index.to_primitive()]);
+            return true;
+        };
         while (pc_ < instructions.len()) {
-            const auto &instruction = instructions[pc_++];
+            auto *cursor = &instructions[pc_];
+            // Pure loads advance in order without re-entering the indirect switch.
+            for (;;) {
+                ++pc_;
+                rstd_try(context.tick(cursor->span));
+                if (cursor->op == Op::Constant) {
+                    push(constants[cursor->operand]);
+                } else if (cursor->op == Op::LoadSlot) {
+                    if (!push_slot(cursor->operand)) [[unlikely]]
+                        return Ok(context.uninitialized_local(slots[cursor->operand].name));
+                } else
+                    break;
+                rstd_assert(pc_ < instructions.len());
+                ++cursor;
+            }
+            const auto &instruction = *cursor;
             const auto argument = instruction.operand;
             const auto &span = instruction.span;
-            rstd_try(context.tick(span));
-
             switch (instruction.op) {
-            case Op::Constant:
-                push(code_->constants()[argument]);
-                break;
             case Op::AddSlotConstantDrop: {
                 if ((!initialized || initialized[argument.to_primitive()]) &&
                     slots[argument].kind != SlotKind::Const) {
                     auto &target = locals[argument.to_primitive()];
-                    const auto &rhs = code_->constants()[instructions[pc_].operand];
+                    const auto &rhs = constants[instructions[pc_].operand];
                     const bool numbers = target.is_Number() && rhs.is_Number();
                     const bool strings = target.is_String() && rhs.is_String();
                     if ((numbers || strings) && context.try_charge_fused_steps(4)) {
@@ -846,19 +864,15 @@ class Frame {
                         break;
                     }
                 }
-                [[fallthrough]];
-            }
-            case Op::LoadSlot:
-                if (initialized && !initialized[argument.to_primitive()])
+                if (!push_slot(argument)) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
-                push(argument < borrowed_parameters_.len() ? borrowed_parameters_[argument]
-                                                           : locals[argument.to_primitive()]);
                 break;
+            }
             case Op::StoreSlotDrop:
             case Op::StoreSlot:
-                if (initialized && !initialized[argument.to_primitive()])
+                if (initialized && !initialized[argument.to_primitive()]) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
-                if (slots[argument].kind == SlotKind::Const)
+                if (slots[argument].kind == SlotKind::Const) [[unlikely]]
                     return Ok(context.immutable_local(slots[argument].name));
                 if (instruction.op == Op::StoreSlotDrop && context.try_charge_fused_steps(1)) {
                     locals[argument.to_primitive()] = pop();
@@ -870,7 +884,7 @@ class Frame {
                     rstd_try(discard_fused_result(context));
                 break;
             case Op::InitSlot:
-                if (initialized[argument.to_primitive()])
+                if (initialized[argument.to_primitive()]) [[unlikely]]
                     return Err(Diagnostic{DiagnosticKind::HostError, span,
                                           "bytecode slot is already initialized"_str});
                 locals[argument.to_primitive()] = pop();
@@ -903,11 +917,10 @@ class Frame {
                     // Reentry during the RHS can relink the same code for a different closure.
                     references_.push(SavedReference::Binding(rstd::move(*target), argument));
                 } else {
-                    auto result =
-                        rstd_try(instruction.op == Op::ResolveName
-                                     ? context.resolve_name(
-                                           code_->constants()[argument].as_String().value, span)
-                                     : context.resolve_binding(*code_, argument, span));
+                    auto result = rstd_try(
+                        instruction.op == Op::ResolveName
+                            ? context.resolve_name(constants[argument].as_String().value, span)
+                            : context.resolve_binding(*code_, argument, span));
                     if (result.is_Abrupt())
                         return Ok(rstd::move(result.as_Abrupt().completion));
                     push_reference(rstd::move(result.as_Reference().value));
@@ -1043,13 +1056,13 @@ class Frame {
             }
             case Op::UpdateSlotDrop:
             case Op::UpdateSlot: {
-                if (initialized && !initialized[argument.to_primitive()])
+                if (initialized && !initialized[argument.to_primitive()]) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
                 const bool increment = (instruction.flags & 1u) != 0;
                 const bool prefix = (instruction.flags & 2u) != 0;
                 auto &target = locals[argument.to_primitive()];
                 if (target.is_Number()) {
-                    if (slots[argument].kind == SlotKind::Const)
+                    if (slots[argument].kind == SlotKind::Const) [[unlikely]]
                         return Ok(context.immutable_local(slots[argument].name));
                     auto &slot = target.as_Number().value;
                     auto previous = slot;
@@ -1066,7 +1079,7 @@ class Frame {
                     if (result.abrupt())
                         return Ok(rstd::move(result));
                     auto next = context.update_numeric(*result.value(), increment);
-                    if (slots[argument].kind == SlotKind::Const)
+                    if (slots[argument].kind == SlotKind::Const) [[unlikely]]
                         return Ok(context.immutable_local(slots[argument].name));
                     target = next;
                     push(prefix ? rstd::move(next) : rstd::move(result).take_value());
@@ -1149,7 +1162,7 @@ class Frame {
         code_ = nullptr;
     }
 
-    void copy_parameters(slice<Value> arguments, usize first) {
+    inline void copy_parameters(slice<Value> arguments, usize first) {
         const auto parameters = code_->parameter_count();
         const auto count = parameters < arguments.len() ? parameters : arguments.len();
         for (usize index = first; index < count; ++index)
@@ -1170,10 +1183,11 @@ class Frame {
         copy_parameters(arguments, usize());
     }
     // The caller keeps its arguments live and stationary until synchronous execution returns.
-    void bind_call_parameters(slice<Value> arguments) {
+    inline void bind_call_parameters(slice<Value> arguments) {
         const auto prefix = code_->read_only_parameters();
         const auto count = prefix < arguments.len() ? prefix : arguments.len();
-        borrowed_parameters_ = arguments.get(usize(), count).unwrap();
+        borrowed_parameters_ =
+            count == arguments.len() ? arguments : arguments.get(usize(), count).unwrap();
         copy_parameters(arguments, count);
     }
     void set_parameter(usize slot, Value value) {
@@ -1304,7 +1318,7 @@ class Frame {
     }
 
   public:
-    template <class Context> auto run(Context &context) -> Result<Completion, Diagnostic> {
+    template <class Context> inline auto run(Context &context) -> Result<Completion, Diagnostic> {
         auto result = continuation_.is_none() && code_->handlers().is_empty()
                           ? dispatch(context)
                           : run_frame(context);
@@ -1319,22 +1333,40 @@ class Frame {
 
 class Frame::Buffer {
     Option<Box<Frame>> frame_;
+    rstd::uint64_t value_layout_{};
 
   public:
-    auto acquire(const Code &code) -> Frame & {
+    inline auto acquire(const Code &code) -> Frame & {
         if (frame_.is_none())
             frame_ = Some(Box<Frame>::make(code));
         else {
-            rstd_assert(!(**frame_).code_);
-            (**frame_).initialize(code);
+            auto &frame = **frame_;
+            rstd_assert(!frame.code_);
+            if (value_layout_ == code.identity()) {
+                frame.code_ = &code;
+                return frame;
+            }
+            frame.initialize(code);
         }
+        value_layout_ =
+            code.has_only_values() && (**frame_).can_reuse_storage() ? code.identity() : 0;
         return **frame_;
     }
-    void release() {
-        if ((**frame_).can_reuse_storage())
-            (**frame_).clear_for_reuse();
-        else
+    inline void release() {
+        auto &frame = **frame_;
+        if (value_layout_) {
+            // A value-only frame cannot grow side storage or retain continuation state.
+            frame.truncate_stack(frame.code_->slots().len());
+            for (usize index{}; index < frame.stack_top_; ++index)
+                frame.value_slot(index).replace_Undefined();
+            frame.borrowed_parameters_ = {};
+            frame.pc_ = {};
+            frame.code_ = nullptr;
+        } else if (frame.can_reuse_storage()) {
+            frame.clear_for_reuse();
+        } else {
             frame_ = None();
+        }
     }
 };
 

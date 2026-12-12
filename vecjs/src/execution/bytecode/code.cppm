@@ -830,6 +830,8 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             maximum.values = after.values;
         if (after.references > maximum.references)
             maximum.references = after.references;
+        if (after.argument_lists > maximum.argument_lists)
+            maximum.argument_lists = after.argument_lists;
         if ((info.flow == InstructionInfo::Flow::Exit || instruction.op == Op::Leave) &&
             after != StackDepth{})
             return Err(invalid(source, instruction.span, "unbalanced bytecode exit"_str));
@@ -1144,7 +1146,7 @@ class Code {
                                 rstd::move(binding_names)));
     }
 
-    auto identity() const -> rstd::uint64_t { return identity_; }
+    inline auto identity() const -> rstd::uint64_t { return identity_; }
     auto source() const -> const Source & { return source_; }
     inline auto instructions() const -> slice<Instruction> { return instructions_.as_slice(); }
     inline auto constants() const -> slice<Value> { return constants_.as_slice(); }
@@ -1154,17 +1156,23 @@ class Code {
     }
     inline auto binding_names() const -> slice<JsString> { return binding_names_.as_slice(); }
     inline auto slots() const -> slice<Slot> { return slots_.as_slice(); }
-    auto parameter_count() const -> usize { return layout_.parameters; }
-    auto read_only_parameters() const -> usize { return layout_.read_only_parameters; }
+    auto has_only_values() const -> bool {
+        return !layout_.lexical_slots && layout_.maximum.references == usize() &&
+               layout_.maximum.argument_lists == usize() && iterator_slots_ == usize() &&
+               suspension_ == SuspensionMode::None && script_.is_none() &&
+               handler_table_.entries.is_empty();
+    }
+    inline auto parameter_count() const -> usize { return layout_.parameters; }
+    inline auto read_only_parameters() const -> usize { return layout_.read_only_parameters; }
     auto has_lexical_slots() const -> bool { return layout_.lexical_slots; }
     auto max_stack() const -> usize { return layout_.maximum.values; }
     auto max_references() const -> usize { return layout_.maximum.references; }
     auto iterator_slots() const -> usize { return iterator_slots_; }
     auto script() const -> const Script & { return *script_; }
-    auto has_binding_context() const -> bool { return script_.is_some(); }
+    inline auto has_binding_context() const -> bool { return script_.is_some(); }
     auto needs_function_environment() const -> bool { return needs_function_environment_; }
     auto suspension_mode() const -> SuspensionMode { return suspension_; }
-    auto handlers() const -> slice<ExceptionHandler> { return handler_table_.entries.as_slice(); }
+    inline auto handlers() const -> slice<ExceptionHandler> { return handler_table_.entries.as_slice(); }
     auto handler_at(usize pc) const -> Option<usize> {
         auto index = handler_table_.covering(pc);
         if (index.is_none())

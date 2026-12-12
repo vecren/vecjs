@@ -20,9 +20,31 @@ enum class ConstructorKind { Base, Derived };
 class ScriptBytecode {
     friend class Runtime;
 
+    struct PreparedCall {
+        Rc<bytecode::Code> body;
+        bool strict{};
+        bool lexical_this{};
+    };
     struct Body {
         bool prepared{};
+        bool ordinary{};
+        bool strict{};
+        bool lexical_this{};
         Option<Rc<bytecode::Code>> code;
+
+        void prepare(Option<Rc<bytecode::Code>> compiled, const FunctionInfo *function) {
+            code = rstd::move(compiled);
+            prepared = true;
+            if (!function || code.is_none() || (**code).needs_function_environment() ||
+                (**code).suspension_mode() != bytecode::SuspensionMode::None)
+                return;
+            const auto kind = function->kind;
+            strict = function->strict;
+            lexical_this = is_arrow(kind);
+            ordinary = kind == FunctionKind::Ordinary || kind == FunctionKind::Method ||
+                       kind == FunctionKind::Arrow || kind == FunctionKind::Getter ||
+                       kind == FunctionKind::Setter;
+        }
 
         auto retain_code() const -> Option<Rc<bytecode::Code>> {
             return code.is_some() ? Some(Rc<bytecode::Code>(*code)) : None<Rc<bytecode::Code>>();
@@ -48,12 +70,16 @@ class ScriptBytecode {
         return optimize ? modes->optimized : modes->plain;
     }
 
-    auto retained_function(FunctionId function, bool optimize) const -> Rc<bytecode::Code> {
-        if (function.index >= functions_.len())
+    inline auto retained_call(const Script &script, FunctionId function, bool optimize,
+                              const Value &receiver) const -> PreparedCall {
+        if (!script_.same_identity(script) || function.index >= functions_.len())
             return {};
         const auto &modes = functions_[function.index];
-        const auto &code = (optimize ? modes.optimized : modes.plain).code;
-        return code.is_some() ? Rc<bytecode::Code>(*code) : Rc<bytecode::Code>{};
+        const auto &body = optimize ? modes.optimized : modes.plain;
+        if (!body.ordinary || (!body.strict && !body.lexical_this && !receiver.is_Object() &&
+                               !receiver.is_Null() && !receiver.is_Undefined()))
+            return {};
+        return {Rc<bytecode::Code>(*body.code), body.strict, body.lexical_this};
     }
 
   public:
@@ -705,12 +731,12 @@ class NumericBuiltin {
 
     auto unary() const -> Unary { return unary_; }
     auto binary() const -> Binary { return binary_; }
-    auto arity() const -> unsigned { return binary_ ? 2 : 1; }
-    auto accepts_numbers(slice<Value> arguments) const -> bool {
+    inline auto arity() const -> unsigned { return binary_ ? 2 : 1; }
+    inline auto accepts_numbers(slice<Value> arguments) const -> bool {
         return arguments.len() >= usize(arity()) && arguments[usize()].is_Number() &&
                (!binary_ || arguments[usize(1)].is_Number());
     }
-    auto invoke_numbers(slice<Value> arguments) const -> double {
+    inline auto invoke_numbers(slice<Value> arguments) const -> double {
         const auto first = arguments[usize()].as_Number().value;
         return binary_ ? binary_(first, arguments[usize(1)].as_Number().value) : unary_(first);
     }

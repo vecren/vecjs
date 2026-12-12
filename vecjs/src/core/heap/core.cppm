@@ -546,6 +546,13 @@ struct ActiveRootSource {
 
 struct HeapStorage {
     static constexpr auto minimum_collection_budget = usize(512 * 1024);
+    struct NativeLink {
+        ObjectId id{};
+        NativeFunction function{};
+        Option<RealmId> realm;
+        Option<NumericBuiltin> numeric;
+    };
+    static constexpr rstd::size_t native_link_count = 32;
 
     rstd::uint64_t id;
     Vec<ObjectSlot> objects;
@@ -560,6 +567,11 @@ struct HeapStorage {
     Vec<ActiveRootSource> active_roots;
     rstd::uint64_t binding_layout_version{1};
     rstd::uint64_t prototype_path_version{1};
+    mutable NativeLink native_links[native_link_count];
+
+    inline auto native_link(ObjectId id) const -> NativeLink & {
+        return native_links[id.slot.to_primitive() % native_link_count];
+    }
 
     HeapStorage() {
         static rstd::uint64_t next_id = 1;
@@ -1061,12 +1073,12 @@ class Heap {
             return Ok(None<Callable>());
         return Ok(Some(Callable(*object->callable)));
     }
+
+  private:
     template <class Native, class Function, class Other, class Invalid>
-    auto select_call_target(const Value &callee, Native &&on_native, Function &&on_function,
-                            Other &&on_other, Invalid &&on_invalid) const {
-        if (!callee.is_Object())
-            return on_other(CallTarget::NotCallable());
-        auto resolved = storage_->resolve(callee.as_Object().id);
+    auto resolve_call_target(ObjectId id, Native &on_native, Function &on_function,
+                             Other &on_other, Invalid &on_invalid) const {
+        auto resolved = storage_->resolve(id);
         if (resolved.is_err())
             return on_invalid(resolved.unwrap_err());
         const auto *object = resolved.unwrap();
@@ -1081,9 +1093,23 @@ class Heap {
             return on_function(callable.as_ECMAScript().code);
         if (callable.is_Native() && callable.as_Native().function != NativeFunction::Closure) {
             const auto &native = callable.as_Native();
+            storage_->native_link(id) = {id, native.function, native.realm, native.numeric};
             return on_native(native.function, native.realm, native.numeric);
         }
         return on_other(CallTarget::Other(callable));
+    }
+
+  public:
+    template <class Native, class Function, class Other, class Invalid>
+    inline auto select_call_target(const Value &callee, Native &&on_native, Function &&on_function,
+                                   Other &&on_other, Invalid &&on_invalid) const {
+        if (!callee.is_Object())
+            return on_other(CallTarget::NotCallable());
+        const auto id = callee.as_Object().id;
+        const auto &link = storage_->native_link(id);
+        if (id.heap != 0 && link.id == id)
+            return on_native(link.function, link.realm, link.numeric);
+        return resolve_call_target(id, on_native, on_function, on_other, on_invalid);
     }
     auto call_target(const Value &callee) const -> Result<CallTarget, HeapError> {
         return select_call_target(
@@ -3670,7 +3696,8 @@ class Heap {
         return Ok(rstd::empty{});
     }
 
-    auto collection_due() const -> bool { return storage_->bytes_until_collection == usize(); }
+    inline auto identity() const -> rstd::uint64_t { return storage_->id; }
+    inline auto collection_due() const -> bool { return storage_->bytes_until_collection == usize(); }
 
     void collect_if_needed() {
         if (collection_due())
@@ -3679,6 +3706,8 @@ class Heap {
 
     void collect() {
         auto &storage = *storage_.get();
+        for (auto &link : storage.native_links)
+            link.id = {};
         SymbolMarking symbols;
         auto candidate = [&](const JsSymbol::Weak &symbol) { symbols.candidate(symbol); };
         for (const auto &slot : storage_.get()->objects) {

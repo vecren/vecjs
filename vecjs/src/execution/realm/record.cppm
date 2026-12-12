@@ -649,6 +649,6 @@ class RealmRecord {
     RealmRecord(RealmRecord &&) = default;
     auto operator=(const RealmRecord &) -> RealmRecord & = delete;
     auto operator=(RealmRecord &&) -> RealmRecord & = delete;
-    auto identity() const -> RealmId { return {id(object_prototype_).heap, slot_}; }
+    inline auto identity() const -> RealmId { return {heap_.identity(), slot_}; }
 };
 } // namespace vecjs
