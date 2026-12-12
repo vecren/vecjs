@@ -83,6 +83,26 @@ const MathMethod methods[] = {
 } // namespace vecjs::builtins::math
 
 export namespace vecjs::builtins::math {
+class BinaryExpression {
+    NumericBuiltin::Binary kernel_{};
+    u64 x_{}, y_{};
+    double result_{};
+
+  public:
+    inline auto evaluate(NumericBuiltin::Binary kernel, double left, double right) -> double {
+        if (kernel != number::exponentiate && kernel != atan2 && kernel != imul)
+            return kernel(left, right);
+        const auto x = f64(left).to_bits(), y = f64(right).to_bits();
+        if (kernel_ != kernel || x != x_ || y != y_) {
+            result_ = kernel(left, right);
+            kernel_ = kernel;
+            x_ = x;
+            y_ = y;
+        }
+        return result_;
+    }
+};
+
 inline auto handles(NativeFunction function) -> bool {
     return function >= NativeFunction::MathAbs && function <= NativeFunction::MathRandom;
 }

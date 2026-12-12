@@ -16,6 +16,7 @@ import :execution.bytecode.code;
 import :execution.bytecode.compiler;
 import :execution.bytecode.vm;
 import :builtins.dispatch;
+import :builtins.math;
 import :builtins.json;
 import :builtins.array.typed;
 import :execution.enumeration.core;
@@ -2066,8 +2067,11 @@ class Runtime {
             return true;
         }
     };
+    inline auto try_charge_bytecode_call(RealmId realm) -> bool {
+        return owns_realm(realm) && try_charge_steps(1);
+    }
     inline auto check_bytecode_call(RealmId realm, Span span) -> Result<rstd::empty, Diagnostic> {
-        if (owns_realm(realm) && try_charge_steps(1))
+        if (try_charge_bytecode_call(realm))
             return Ok(rstd::empty{});
         return check_bytecode_call_slow(realm, span);
     }
@@ -2800,6 +2804,7 @@ class Runtime {
         Rc<RealmRecord::BytecodeLinks> links{};
         GlobalEnvironment *linked_environment{};
         Option<EnvironmentId> linked_start{};
+        builtins::math::BinaryExpression common{};
 
         inline auto binding_environment() -> GlobalEnvironment & {
             if (!linked_environment)
@@ -3034,6 +3039,24 @@ class Runtime {
                                  Value *receiver) -> Result<bool, Diagnostic> {
             return runtime.read_named_property(base, code.named_property(index), receiver,
                                                bytecode_links(code).field(index));
+        }
+        inline auto try_binary_call(Value &callee, slice<Value> arguments) -> bool {
+            if (runtime.heap_.collection_due()) [[unlikely]]
+                return false;
+            return runtime.heap_.try_linked_numeric(
+                callee, [&](const NumericBuiltin &numeric, const Option<RealmId> &created_in) {
+                    if (!numeric.binary())
+                        return false;
+                    const auto call = numeric.match_numbers(arguments);
+                    if (call.is_none())
+                        return false;
+                    const auto realm = created_in.is_some() ? *created_in : runtime.realm_id();
+                    if (!runtime.try_charge_bytecode_call(realm))
+                        return false;
+                    DepthGuard depth(runtime.depth_);
+                    callee.replace_Number(common.evaluate(call->binary, call->first, call->second));
+                    return true;
+                });
         }
         auto call(Value &callee, const Value &receiver, slice<Value> arguments, Span span)
             -> Result<bool, Diagnostic> {

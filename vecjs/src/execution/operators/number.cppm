@@ -61,6 +61,35 @@ inline auto assignment_operation(Punctuator op) -> Punctuator {
     }
 }
 
+inline void apply_bitwise(Punctuator op, double &value, rstd::uint32_t y) {
+    const auto x = number::to_uint32(value);
+    auto shift = y & 31;
+    rstd::uint32_t bits;
+    switch (op) {
+    case Punctuator::BitAnd:
+        bits = x & y;
+        break;
+    case Punctuator::BitOr:
+        bits = x | y;
+        break;
+    case Punctuator::BitXor:
+        bits = x ^ y;
+        break;
+    case Punctuator::LeftShift:
+        bits = x << shift;
+        break;
+    case Punctuator::RightShift:
+        value = number::int32_from_bits(x) >> shift;
+        return;
+    case Punctuator::UnsignedRightShift:
+        value = x >> shift;
+        return;
+    default:
+        rstd::panic("invalid binary expression");
+    }
+    value = number::int32_from_bits(bits);
+}
+
 inline void apply_number_binary(Punctuator op, Value &left, double right) {
     auto &value = left.as_Number().value;
     switch (op) {
@@ -90,36 +119,11 @@ inline void apply_number_binary(Punctuator op, Value &left, double right) {
     case Punctuator::Greater:
     case Punctuator::LessEqual:
     case Punctuator::GreaterEqual:
-        left = Value::Boolean(compare_numbers(op, value, right));
+        left.replace_Boolean(compare_numbers(op, value, right));
         return;
     default:
         break;
     }
-    auto x = number::to_uint32(value), y = number::to_uint32(right);
-    auto shift = y & 31;
-    rstd::uint32_t bits;
-    switch (op) {
-    case Punctuator::BitAnd:
-        bits = x & y;
-        break;
-    case Punctuator::BitOr:
-        bits = x | y;
-        break;
-    case Punctuator::BitXor:
-        bits = x ^ y;
-        break;
-    case Punctuator::LeftShift:
-        bits = x << shift;
-        break;
-    case Punctuator::RightShift:
-        value = number::int32_from_bits(x) >> shift;
-        return;
-    case Punctuator::UnsignedRightShift:
-        value = x >> shift;
-        return;
-    default:
-        rstd::panic("invalid binary expression");
-    }
-    value = number::int32_from_bits(bits);
+    apply_bitwise(op, value, number::to_uint32(right));
 }
 } // namespace vecjs::operators

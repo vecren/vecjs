@@ -196,7 +196,7 @@ class Frame {
 
     template <class Context>
     auto discard_fused_result(Context &context) -> Result<rstd::empty, Diagnostic> {
-        rstd_try(context.tick_fused_step(code_->instructions()[pc_++].span));
+        rstd_try(context.tick_fused_step(code_->operations()[pc_++].span));
         drop();
         return Ok(rstd::empty{});
     }
@@ -219,12 +219,12 @@ class Frame {
     auto argument_list() -> Vec<Value> & {
         return argument_lists_[argument_lists_.len() - usize(1)];
     }
-    inline auto call_arguments(const Instruction &instruction) const -> slice<Value> {
+    inline auto call_arguments(const Operation &instruction) const -> slice<Value> {
         if (instruction.flags != 0) [[unlikely]]
             return argument_lists_[argument_lists_.len() - usize(1)].as_slice();
         return active_values().get(stack_top_ - instruction.operand, instruction.operand).unwrap();
     }
-    inline void consume_argument_list(const Instruction &instruction) {
+    inline void consume_argument_list(const Operation &instruction) {
         if (instruction.flags != 0) [[unlikely]]
             (void)argument_lists_.pop();
     }
@@ -237,7 +237,7 @@ class Frame {
     template <class Context> void jump(Context &context, usize target) {
         const bool backward = target < pc_;
         if (!scopes_.is_empty()) {
-            auto depth = usize(code_->instructions()[target].scope_depth);
+            auto depth = usize(code_->scope_depth_at(target));
             if (depth < scopes_.len()) {
                 scopes_.truncate(depth);
                 restore_scope(context);
@@ -344,7 +344,7 @@ class Frame {
     }
 
     template <class Context>
-    auto update_reference(Context &context, const Instruction &instruction)
+    auto update_reference(Context &context, const Operation &instruction)
         -> Result<Completion, Diagnostic> {
         const auto span = instruction.span;
         auto previous = rstd_try(load_reference(context, span));
@@ -379,7 +379,7 @@ class Frame {
 
     // The caller has advanced the PC and charged the instruction. An empty result continues.
     template <class Context>
-    auto dispatch_extended(Context &context, const Instruction &instruction)
+    auto dispatch_extended(Context &context, const Operation &instruction)
         -> Result<Option<Completion>, Diagnostic> {
         const auto argument = instruction.operand;
         const auto span = instruction.span;
@@ -829,7 +829,7 @@ class Frame {
     }
 
     template <class Context> auto dispatch(Context &context) -> Result<Completion, Diagnostic> {
-        const auto instructions = code_->instructions();
+        const auto instructions = code_->operations();
         const auto slots = code_->slots();
         // Slot operands are verified and the local arrays do not resize during execution.
         auto *const initialized = initialized_.is_empty() ? nullptr : initialized_.data();
@@ -848,21 +848,26 @@ class Frame {
             push(*value);
             return true;
         };
-        auto apply_number_constants = [&](Value &left, const Instruction *first) {
+        auto apply_number_constants = [&](Value &left, const Operation *first) {
             const auto count = first->flags;
             if (!left.is_Number() || !context.try_charge_instructions(count))
                 return;
             for (unsigned i = 0; i < count; i += 2) {
-                const auto &right = constants[first[i].operand];
-                const auto op = static_cast<Punctuator>(first[i + 1].operand.to_primitive());
-                operators::apply_number_binary(op, left, right.as_Number().value);
+                const auto &operation = first[i + 1];
+                const auto op = static_cast<Punctuator>(operation.operand.to_primitive());
+                if (operation.op == Op::BinaryInt32) {
+                    operators::apply_bitwise(op, left.as_Number().value, operation.flags);
+                } else {
+                    const auto &right = constants[first[i].operand];
+                    operators::apply_number_binary(op, left, right.as_Number().value);
+                }
             }
             pc_ += usize(count);
         };
-        auto comparison_rhs = [&](const Instruction &rhs) -> const Value * {
+        auto comparison_rhs = [&](const Operation &rhs) -> const Value * {
             return rhs.op == Op::Constant ? &constants[rhs.operand] : read_slot(rhs.operand);
         };
-        auto compare_slot = [&](const Instruction *test, double left, double right) {
+        auto compare_slot = [&](const Operation *test, double left, double right) {
             const auto operation = static_cast<Punctuator>(test[2].operand.to_primitive());
             pc_ += usize(3);
             if (!operators::compare_numbers(operation, left, right))
@@ -1114,6 +1119,14 @@ class Frame {
                     ++stack_top_;
                 break;
             }
+            case Op::CallRepeated: {
+                const auto start = stack_top_ - usize(4);
+                if (context.try_binary_call(value_slot(start), call_arguments(instruction))) {
+                    truncate_stack(start + usize(1));
+                    break;
+                }
+            }
+                [[fallthrough]];
             case Op::Call:
             case Op::CallEval:
             case Op::TailCall: {
@@ -1184,6 +1197,7 @@ class Frame {
                 }
             }
                 [[fallthrough]];
+            case Op::BinaryInt32:
             case Op::Binary:
             case Op::Compound: {
                 auto operation = static_cast<Punctuator>(argument.to_primitive());
@@ -1365,7 +1379,7 @@ class Frame {
     }
 
     auto span() const -> Span {
-        return code_->instructions()[pc_ == usize{} ? usize{} : pc_ - usize(1)].span;
+        return code_->operations()[pc_ == usize{} ? usize{} : pc_ - usize(1)].span;
     }
     auto suspended() const -> bool {
         return continuation_.is_some() && (**continuation_).suspension.is_some();
@@ -1467,7 +1481,7 @@ class Frame {
                     }
                 } else if (received.kind() == CompletionKind::Return && !awaited_return &&
                            code_->suspension_mode() == SuspensionMode::AsyncGenerator &&
-                           code_->instructions()[pc_ - usize(1)].op == Op::Yield) {
+                           code_->operations()[pc_ - usize(1)].op == Op::Yield) {
                     state->suspension =
                         Some(ExecutionSuspension{*received.value(), false, SuspensionKind::Await});
                     state->awaiting_yield_return = true;

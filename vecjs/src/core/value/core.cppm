@@ -104,6 +104,12 @@ class Value {
         tag_ = other.tag_;
     }
 
+    template <class T> constexpr void replace_immediate(T *target, Tag tag, T next) noexcept {
+        release_owned_payload();
+        rstd::construct_at(target, next);
+        tag_ = tag;
+    }
+
     constexpr void assign_immediate(const Value &other) noexcept {
         payload_.immediate = other.payload_.immediate;
         tag_ = other.tag_;
@@ -233,7 +239,12 @@ class Value {
         requires rstd::mtp::init<Name##_payload, Args...>                                         \
     constexpr void replace_##Name(Args &&...args)                                                \
         noexcept(rstd::mtp::noex_init_v<Name##_payload, Args...>) {                                \
-        *this = Name(rstd::forward<Args>(args)...);                                                \
+        if constexpr (owns_payload(Tag::Name)) {                                                 \
+            *this = Name(rstd::forward<Args>(args)...);                                          \
+        } else {                                                                                 \
+            replace_immediate(&payload_.Member, Tag::Name,                                       \
+                              Name##_payload(rstd::forward<Args>(args)...));                     \
+        }                                                                                        \
     }                                                                                            \
     [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool { return tag_ == Tag::Name; } \
     [[nodiscard]] constexpr auto as_##Name() & noexcept -> Name##_payload & {                    \

@@ -5,6 +5,7 @@ export module vecjs:execution.bytecode.code;
 export import :parse.ast;
 export import :core.value.core;
 import :core.object;
+import :core.value.number;
 import rstd;
 
 using rstd::rc::make_rc;
@@ -112,8 +113,10 @@ enum class Op {
     ResolveBindingUpdateDiscard,
     CompareSlotJumpIfFalse,
     BinaryConstant,
+    BinaryInt32,
     LoadBindingNumber,
     LoadSlotNumber,
+    CallRepeated,
     LoadSlotMethod,
     LoadBindingProperty,
     LoadBindingMethod,
@@ -125,6 +128,13 @@ struct Instruction {
     Span span{};
     unsigned flags{};
     unsigned scope_depth{};
+};
+
+struct Operation {
+    Op op;
+    unsigned flags;
+    usize operand;
+    Span span;
 };
 
 struct NamedProperty {
@@ -306,8 +316,10 @@ constexpr InstructionInfo instruction_info[] = {
     {"ResolveBindingUpdateDiscard"_str, Operand::Binding, usize(0), usize(0)},
     {"CompareSlotJumpIfFalse"_str, Operand::Slot, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"BinaryConstant"_str, Operand::Constant, usize(1), usize(1)},
+    {"BinaryInt32"_str, Operand::Binary, usize(2), usize(1)},
     {"LoadBindingNumber"_str, Operand::Binding, usize(0), usize(1)},
     {"LoadSlotNumber"_str, Operand::Slot, usize(0), usize(1)},
+    {"CallRepeated"_str, Operand::ArgumentCount, usize(2), usize(1)},
     {"LoadSlotMethod"_str, Operand::Slot, usize(0), usize(2)},
     {"LoadBindingProperty"_str, Operand::Binding, usize(0), usize(1)},
     {"LoadBindingMethod"_str, Operand::Binding, usize(0), usize(2)},
@@ -1068,8 +1080,45 @@ auto mark_dead_completions(Vec<Instruction> &instructions, slice<Slot> slots,
     }
 }
 
+auto mark_repeated_calls(Vec<Instruction> &instructions, slice<Value> constants,
+                         slice<NamedProperty> properties, slice<bool> boundary) -> void {
+    auto same_input = [&](const Instruction &a, const Instruction &b) {
+        if (a.op != b.op)
+            return false;
+        if (a.op == Op::LoadSlot)
+            return a.operand == b.operand;
+        if (a.op != Op::Constant)
+            return false;
+        const auto &x = constants[a.operand], &y = constants[b.operand];
+        return x.is_Number() && y.is_Number() &&
+               f64(x.as_Number().value).to_bits() == f64(y.as_Number().value).to_bits();
+    };
+    auto previous = instructions.len();
+    for (usize pc(4); pc < instructions.len(); ++pc) {
+        auto &call = instructions[pc];
+        if (call.op != Op::Call || call.flags || call.operand != usize(2))
+            continue;
+        const auto *current = &instructions[pc - usize(4)];
+        if ((current->op != Op::LoadBindingMethod && current->op != Op::LoadSlotMethod) ||
+            current[1].op != Op::LoadNamedPropertyForCall || boundary[pc] ||
+            boundary[pc - usize(1)] || boundary[pc - usize(2)])
+            continue;
+        if (previous != instructions.len()) {
+            auto *prior = &instructions[previous - usize(4)];
+            if (prior->op == current->op && prior->operand == current->operand &&
+                properties[prior[1].operand].key == properties[current[1].operand].key &&
+                same_input(prior[2], current[2]) && same_input(prior[3], current[3])) {
+                instructions[previous].op = Op::CallRepeated;
+                call.op = Op::CallRepeated;
+            }
+        }
+        previous = pc;
+    }
+}
+
 auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
-                  slice<Slot> slots, slice<Value> constants) -> void {
+                  slice<Slot> slots, slice<Value> constants,
+                  slice<NamedProperty> properties) -> void {
     const auto length = instructions.len();
     auto boundary = branch_targets(instructions.as_slice());
     for (const auto &handler : table.entries) {
@@ -1206,6 +1255,13 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
         while (next < length && instructions[next].op == Op::BinaryConstant && adjacent(next) &&
                constants[instructions[next].operand].is_Number() &&
                first.flags <= u32::MAX.to_primitive() - 2) {
+            auto &operation = instructions[next + usize(1)];
+            const auto op = static_cast<Punctuator>(operation.operand.to_primitive());
+            if (op >= Punctuator::LeftShift && op <= Punctuator::BitXor) {
+                const auto &right = constants[instructions[next].operand];
+                operation.op = Op::BinaryInt32;
+                operation.flags = number::to_uint32(right.as_Number().value);
+            }
             first.flags += 2;
             next += usize(2);
             if (is_comparison(instructions[next - usize(1)].operand))
@@ -1214,6 +1270,7 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
         if (first.flags != 0)
             base.op = base.op == Op::LoadSlot ? Op::LoadSlotNumber : Op::LoadBindingNumber;
     }
+    mark_repeated_calls(instructions, constants, properties, boundary.as_slice());
 }
 
 } // namespace vecjs::bytecode
@@ -1235,7 +1292,9 @@ class Code {
     }
     const rstd::uint64_t identity_{next_identity()};
     Source source_;
-    Vec<Instruction> instructions_;
+    Vec<Operation> operations_;
+    Vec<unsigned> depths_;
+    rstd::sync::OnceLock<Vec<Instruction>> inspection_;
     Vec<Value> constants_;
     Vec<NamedProperty> named_properties_;
     Vec<JsString> binding_names_;
@@ -1252,12 +1311,24 @@ class Code {
          Vec<Slot> slots, FrameLayout layout, bool needs_function_environment,
          HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots,
          Option<Script> script, Vec<NamedProperty> named_properties, Vec<JsString> binding_names)
-        : source_(rstd::move(source)), instructions_(rstd::move(instructions)),
+        : source_(rstd::move(source)),
           constants_(rstd::move(constants)), named_properties_(rstd::move(named_properties)),
           binding_names_(rstd::move(binding_names)), slots_(rstd::move(slots)), layout_(layout),
           needs_function_environment_(needs_function_environment),
           handler_table_(rstd::move(handler_table)), suspension_(suspension),
-          iterator_slots_(iterator_slots), script_(rstd::move(script)) {}
+          iterator_slots_(iterator_slots), script_(rstd::move(script)) {
+        operations_.reserve(instructions.len());
+        for (const auto &instruction : instructions) {
+            if (instruction.scope_depth && depths_.is_empty()) {
+                depths_.reserve(instructions.len());
+                depths_.resize(operations_.len(), 0u);
+            }
+            if (instruction.scope_depth || !depths_.is_empty())
+                depths_.push(unsigned(instruction.scope_depth));
+            operations_.push(Operation{instruction.op, instruction.flags, instruction.operand,
+                                       instruction.span});
+        }
+    }
     Code(const Code &) = delete;
     auto operator=(const Code &) -> Code & = delete;
 
@@ -1285,7 +1356,8 @@ class Code {
         for (auto &property : named_properties)
             property.string_kind = property.key.string_property_kind();
         if (optimize)
-            mark_fusions(instructions, handler_table, slots.as_slice(), constants.as_slice());
+            mark_fusions(instructions, handler_table, slots.as_slice(), constants.as_slice(),
+                         named_properties.as_slice());
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                 rstd::move(constants), rstd::move(slots), layout,
                                 needs_function_environment, rstd::move(handler_table), suspension,
@@ -1295,7 +1367,22 @@ class Code {
 
     inline auto identity() const -> rstd::uint64_t { return identity_; }
     auto source() const -> const Source & { return source_; }
-    inline auto instructions() const -> slice<Instruction> { return instructions_.as_slice(); }
+    inline auto operations() const -> slice<Operation> { return operations_.as_slice(); }
+    inline auto scope_depth_at(usize pc) const -> unsigned {
+        return depths_.is_empty() ? 0 : depths_[pc];
+    }
+    auto instruction_at(usize pc) const -> Instruction {
+        const auto &operation = operations_[pc];
+        return {operation.op, operation.operand, operation.span, operation.flags, scope_depth_at(pc)};
+    }
+    auto instructions() const -> slice<Instruction> {
+        return inspection_.get_or_init([&] {
+            auto result = Vec<Instruction>::with_capacity(operations_.len());
+            for (usize pc{}; pc < operations_.len(); ++pc)
+                result.push(instruction_at(pc));
+            return result;
+        })->as_slice();
+    }
     inline auto constants() const -> slice<Value> { return constants_.as_slice(); }
     auto named_property_count() const -> usize { return named_properties_.len(); }
     inline auto named_property(usize index) const -> const NamedProperty & {
@@ -1345,10 +1432,10 @@ auto disassemble(const Code &code) -> String {
                 rstd::format("handler [{}:{}) -> {}\n", handler.begin, handler.end, handler.target)
                     .as_str());
     }
-    usize pc{};
-    for (auto instruction : code.instructions()) {
+    for (usize pc{}; pc < code.operations().len(); ++pc) {
+        const auto instruction = code.instruction_at(pc);
         auto info = instruction_info[static_cast<unsigned>(instruction.op)];
-        output.push_str(rstd::format("{}  {}", pc++, info.name).as_str());
+        output.push_str(rstd::format("{}  {}", pc, info.name).as_str());
         switch (info.operand) {
         case Operand::None:
             break;

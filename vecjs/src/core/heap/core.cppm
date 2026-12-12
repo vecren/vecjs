@@ -1126,15 +1126,26 @@ class Heap {
         return visitor.other(CallTarget::Other(callable));
     }
 
-  public:
-    template <class Visitor>
-    inline auto select_call_target(const Value &callee, Visitor &&visitor) const {
-        const auto *id = callee.is_Object() ? &callee.as_Object().id : nullptr;
+    inline auto linked_native(const ObjectId *id) const -> const HeapStorage::NativeLink * {
         if (id && id->heap != 0) {
             const auto &link = storage_->native_link(*id);
             if (link.id == *id)
-                return visitor.native(link.function, link.realm, link.numeric);
+                return &link;
         }
+        return nullptr;
+    }
+
+  public:
+    template <class Visitor>
+    inline auto try_linked_numeric(const Value &callee, Visitor &&visitor) const -> bool {
+        const auto *link = linked_native(callee.is_Object() ? &callee.as_Object().id : nullptr);
+        return link && link->numeric.is_some() && visitor(*link->numeric, link->realm);
+    }
+    template <class Visitor>
+    inline auto select_call_target(const Value &callee, Visitor &&visitor) const {
+        const auto *id = callee.is_Object() ? &callee.as_Object().id : nullptr;
+        if (const auto *link = linked_native(id))
+            return visitor.native(link->function, link->realm, link->numeric);
         return resolve_call_target(id, visitor);
     }
     template <class Native, class Function, class Other, class Invalid>
