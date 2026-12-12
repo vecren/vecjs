@@ -31,10 +31,9 @@ inline auto binding_failure(BindingError kind, const JsString &name) -> BindingF
 }
 class GlobalEnvironment {
     Heap &heap_;
-    Root object_;
-    ObjectId object_id_;
+    Heap::GlobalObject object_;
 
-    auto object_id() const -> ObjectId { return object_id_; }
+    auto object_id() const -> ObjectId { return object_.id(); }
     EnvironmentRoot lexical_;
     Vec<JsString> var_names_;
 
@@ -52,7 +51,7 @@ class GlobalEnvironment {
         rstd::uint64_t steps{};
         Option<DeclarativeBindingSlot> binding;
 
-        auto matches(EnvironmentId environment, rstd::uint64_t version) const -> bool {
+        inline auto matches(const EnvironmentId &environment, rstd::uint64_t version) const -> bool {
             return layout_version == version && start == environment;
         }
     };
@@ -83,7 +82,7 @@ class GlobalEnvironment {
     auto indexed_global_data(const JsString &name, Option<OrdinaryDataSlot> &slot)
         -> const Value * {
         if (slot.is_some())
-            if (const auto *value = heap_.borrow_own_ordinary_data_value(*slot))
+            if (const auto *value = object_.borrow(*slot))
                 return value;
         auto &shared = global_data_slot(name);
         auto value = heap_.borrow_own_ordinary_data_value(object_id(), name, shared).unwrap();
@@ -299,28 +298,27 @@ class GlobalEnvironment {
 
   public:
     GlobalEnvironment(Heap &heap, ObjectId object)
-        : heap_(heap), object_(heap.root(Value::Object(object)).unwrap()), object_id_(object),
+        : heap_(heap), object_(heap.root_global_object(object).unwrap()),
           lexical_(heap.make_environment().unwrap()) {}
     auto lexical() const -> EnvironmentId { return lexical_.value(); }
     template <class Update>
-    auto try_update_number(EnvironmentId start, const IndexedBinding &binding, Update update)
-        -> bool {
+    auto try_update_number(const EnvironmentId &start, const IndexedBinding &binding,
+                           Update update) -> bool {
         const auto &link = binding.environment_;
         if (!link.matches(start, heap_.binding_layout_version()))
             return false;
+        auto steps = link.steps;
+        auto apply = [&](double &number) { return update(number, steps); };
         if (link.binding.is_some())
-            return heap_.try_update_number(*link.binding, [&](double &number) {
-                return update(number, link.steps);
-            });
+            return heap_.try_update_number(*link.binding, apply);
         // Global resolution, GetBindingValue and SetMutableBinding cost 1 + 2 + 2.
+        steps += 5;
         return binding.global_.is_some() &&
-               heap_.try_update_number(*binding.global_, [&](double &number) {
-                   return update(number, link.steps + 5);
-               });
+               heap_.try_update_number(Heap::GlobalBinding{object_, *binding.global_}, apply);
     }
     template <class Context>
-    auto try_prepare_binding(Context &context, EnvironmentId start, const IndexedBinding &binding)
-        -> Option<BindingTarget> {
+    auto try_prepare_binding(Context &context, const EnvironmentId &start,
+                             const IndexedBinding &binding) -> Option<BindingTarget> {
         const auto &link = binding.environment_;
         if (!link.matches(start, heap_.binding_layout_version()))
             return None();
@@ -328,7 +326,7 @@ class GlobalEnvironment {
             if (context.try_charge_fused_steps(link.steps))
                 return Some(BindingTarget::Declarative(*link.binding));
         } else if (binding.global_.is_some() &&
-                   heap_.borrow_own_ordinary_data_value(*binding.global_) &&
+                   object_.borrow(*binding.global_) &&
                    context.try_charge_fused_steps(link.steps + 1)) {
             return Some(BindingTarget::Global(*binding.global_));
         }
@@ -344,7 +342,7 @@ class GlobalEnvironment {
                 return Ok(ValueResult::normal(*value));
             return Ok(read_linked_binding(context, slot, name, nullptr));
         }
-        if (const auto *value = heap_.borrow_own_ordinary_data_value(target.as_Global().slot)) {
+        if (const auto *value = object_.borrow(target.as_Global().slot)) {
             rstd_try(charge_lookup(context, span, 2));
             return Ok(ValueResult::normal(*value));
         }
@@ -357,9 +355,9 @@ class GlobalEnvironment {
         if (target.is_Declarative())
             return heap_.write_direct_binding(target.as_Declarative().slot, value,
                                               [] { return true; }).unwrap();
-        return heap_.write_direct_binding(target.as_Global().slot, value, [&] {
-            return context.try_charge_fused_steps(2);
-        }).unwrap();
+        return heap_.write_direct_binding(Heap::GlobalBinding{object_, target.as_Global().slot},
+                                          value, [&] { return context.try_charge_fused_steps(2); })
+            .unwrap();
     }
 
     template <class Context>
@@ -456,7 +454,7 @@ class GlobalEnvironment {
         const auto &environment = reference.base.as_ObjectEnvironment();
         if (!environment.with_environment && environment.object == object_id()) {
             if (environment.slot.is_some()) {
-                if (const auto *value = heap_.borrow_own_ordinary_data_value(*environment.slot)) {
+                if (const auto *value = object_.borrow(*environment.slot)) {
                     rstd_try(charge_lookup(context, span, 2));
                     return Ok(ValueResult::normal(*value));
                 }
@@ -505,27 +503,32 @@ class GlobalEnvironment {
     }
 
     template <class Context>
+    inline auto try_load_binding(Context &context, const EnvironmentId &start,
+                                 const IndexedBinding &binding, Value &destination,
+                                 Value *receiver) -> bool {
+        const auto &link = binding.environment_;
+        if (!link.matches(start, heap_.binding_layout_version()))
+            return false;
+        const Value *value = nullptr;
+        auto steps = link.steps;
+        if (link.binding.is_some())
+            value = heap_.borrow_direct_binding(*link.binding);
+        else if (binding.global_.is_some()) {
+            value = object_.borrow(*binding.global_);
+            steps += 3;
+        }
+        if (!value || !context.try_charge_fused_steps(steps))
+            return false;
+        if (receiver)
+            *receiver = Value{};
+        destination = *value;
+        return true;
+    }
+
+    template <class Context>
     auto load_binding(Context &context, EnvironmentId start, IndexedBinding &binding,
                       const JsString &name, bool strict, bool allow_unresolvable, Value &destination,
                       Value *receiver, Span span) -> Result<bool, Diagnostic> {
-        const auto &link = binding.environment_;
-        if (link.matches(start, heap_.binding_layout_version())) {
-            const Value *value = nullptr;
-            auto steps = link.steps;
-            if (link.binding.is_some())
-                value = heap_.borrow_direct_binding(*link.binding);
-            else if (binding.global_.is_some()) {
-                value = heap_.borrow_own_ordinary_data_value(*binding.global_);
-                steps += 3;
-            }
-            if (value) {
-                rstd_try(charge_lookup(context, span, steps));
-                if (receiver)
-                    *receiver = Value{};
-                destination = *value;
-                return Ok(false);
-            }
-        }
         auto write_outcome = [&](ValueResult result) {
             const bool abrupt = result.abrupt();
             destination = rstd::move(result).take_value();
@@ -587,8 +590,7 @@ class GlobalEnvironment {
         if (reference.base.is_ObjectEnvironment()) {
             const auto &environment = reference.base.as_ObjectEnvironment();
             if (!environment.with_environment && environment.object == object_id()) {
-                const auto *slot = environment.slot.is_some() &&
-                                           heap_.borrow_own_ordinary_data_value(*environment.slot)
+                const auto *slot = environment.slot.is_some() && object_.borrow(*environment.slot)
                                        ? &*environment.slot
                                        : nullptr;
                 if (!slot) {

@@ -267,7 +267,7 @@ class ObjectProperties {
     }
 
   public:
-    auto layout_version() const -> rstd::uint64_t { return layout_version_; }
+    inline auto layout_version() const -> rstd::uint64_t { return layout_version_; }
 
     auto find(const PropertyKey &key) const -> Option<usize> {
         if (index_.is_some()) {
@@ -280,13 +280,13 @@ class ObjectProperties {
         return None();
     }
     auto operator[](usize position) const -> const Property & { return *entries_[position]; }
-    auto borrow_data_value(usize position, rstd::uint64_t version) const -> const Value * {
+    inline auto borrow_data_value(usize position, rstd::uint64_t version) const -> const Value * {
         if (version != layout_version_)
             return nullptr;
         const auto &property = *entries_[position];
         return property.accessor ? nullptr : &property.value;
     }
-    auto borrow_writable_value(usize position) -> Value * {
+    inline auto borrow_writable_value(usize position) -> Value * {
         auto &property = *entries_[position];
         return !property.accessor && property.writable ? &property.value : nullptr;
     }
@@ -348,9 +348,14 @@ class ObjectProperties {
     }
 };
 
+class PropertyStorage {
+    RSTD_ENUM_DEFAULT(PropertyStorage, (Local), (Local, (ObjectProperties table;)),
+                      (Shared, (Rc<ObjectProperties> table;)))
+};
+
 struct Object {
     Option<ObjectId> prototype;
-    ObjectProperties properties;
+    PropertyStorage property_storage;
     bool extensible{true};
     Option<Callable> callable;
     Vec<ArgumentMapping> arguments;
@@ -359,6 +364,23 @@ struct Object {
     mutable bool linked_prototype{};
     Option<ClassInstanceElements> instance_elements;
     Vec<PrivateElement> private_elements;
+
+    inline auto properties() const -> const ObjectProperties & {
+        return property_storage.is_Local() ? property_storage.as_Local().table
+                                           : *property_storage.as_Shared().table;
+    }
+    inline auto properties() -> ObjectProperties & {
+        return property_storage.is_Local() ? property_storage.as_Local().table
+                                           : *property_storage.as_Shared().table.get();
+    }
+    auto share_properties() -> Rc<ObjectProperties> {
+        // The object can move on heap growth. Only the table is stable, never an entry.
+        if (property_storage.is_Local()) {
+            auto table = make_rc<ObjectProperties>(rstd::move(property_storage.as_Local().table));
+            property_storage = PropertyStorage::Shared(rstd::move(table));
+        }
+        return property_storage.as_Shared().table;
+    }
 
     template <class V, class S> void visit_symbol_ownership(V &visit, S &shared) const {
         auto value = [&](const Value &v) {
@@ -417,7 +439,7 @@ struct Object {
             if (callable->is_Native())
                 callable->as_Native().closure.visit_symbol_ownership(visit, shared);
         }
-        properties.visit_symbol_ownership(visit, value);
+        properties().visit_symbol_ownership(visit, value);
     }
     template <class V, class E> void trace(V &mark_value, E &mark_environment) const {
         if (prototype.is_some())
@@ -502,7 +524,7 @@ struct Object {
         }
         for (const auto &argument : arguments)
             mark_environment(argument.environment);
-        properties.for_each([&](const Property &property) {
+        properties().for_each([&](const Property &property) {
             if (!property.key.is_string())
                 mark_value(property.key.value());
             mark_value(property.value);
@@ -803,9 +825,6 @@ class Heap {
         return Value::Number(static_cast<double>(value.length().to_primitive()));
     }
     static auto string_index_value(const JsString &value, const JsString &key) -> Option<Value> {
-        if (key.empty() || key.at(usize()).to_primitive() < '0' ||
-            key.at(usize()).to_primitive() > '9')
-            return None();
         auto index = number::canonical_numeric_index(key);
         if (index.is_none() || !f64(*index).is_finite() || *index < 0 ||
             f64(*index).is_sign_negative() || f64(*index).trunc().to_primitive() != *index ||
@@ -814,18 +833,9 @@ class Heap {
         auto offset = usize(static_cast<rstd::size_t>(*index));
         return Some(Value::String(value.substring(offset, offset + usize(1))));
     }
-    static auto is_string_length_key(const JsString &key) -> bool {
-        constexpr char16_t name[] = u"length";
-        constexpr auto length = usize(sizeof(name) / sizeof(*name) - 1);
-        if (key.length() != length)
-            return false;
-        for (usize i{}; i < length; ++i)
-            if (key.at(i).to_primitive() != name[i.to_primitive()])
-                return false;
-        return true;
-    }
     static auto string_property(const Object &object, const PropertyKey &key) -> Option<Property> {
-        if (!object.data.is_String() || !key.is_string())
+        if (!object.data.is_String() ||
+            key.string_property_kind() != PropertyKey::StringPropertyKind::PossibleIndex)
             return None();
         auto element = string_index_value(object.data.as_String().value, key.string());
         if (element.is_none())
@@ -850,7 +860,7 @@ class Heap {
         -> Option<Property> {
         if (index.is_none())
             return string_property(object, key);
-        auto property = object.properties[*index];
+        auto property = object.properties()[*index];
         if (!property.accessor && !object.arguments.is_empty())
             property.value = property_value(object, property);
         return Some(rstd::move(property));
@@ -876,13 +886,17 @@ class Heap {
     Heap(Heap &&) = default;
     auto operator=(Heap &&) -> Heap & = default;
 
+    static auto primitive_string_property(const JsString &value, const PropertyKey &key,
+                                          PropertyKey::StringPropertyKind kind) -> Option<Value> {
+        if (kind == PropertyKey::StringPropertyKind::Length)
+            return Some(string_length_value(value));
+        if (kind == PropertyKey::StringPropertyKind::PossibleIndex)
+            return string_index_value(value, key.string());
+        return None();
+    }
     static auto primitive_string_property(const JsString &value, const PropertyKey &key)
         -> Option<Value> {
-        if (!key.is_string())
-            return None();
-        if (is_string_length_key(key.string()))
-            return Some(string_length_value(value));
-        return string_index_value(value, key.string());
+        return primitive_string_property(value, key, key.string_property_kind());
     }
 
     auto root(Value value) -> Result<Root, HeapError> {
@@ -1428,7 +1442,7 @@ class Heap {
         return Ok(record->is_Object() ? Some(ObjectEnvironmentRecord(record->as_Object().record))
                                       : None<ObjectEnvironmentRecord>());
     }
-    auto binding_layout_version() const -> rstd::uint64_t {
+    inline auto binding_layout_version() const -> rstd::uint64_t {
         return storage_->binding_layout_version;
     }
     auto lookup_environment_binding(EnvironmentId id, const JsString &name, bool link = false)
@@ -1600,6 +1614,38 @@ class Heap {
         auto record = declarative_environment(slot.environment_);
         return record.is_ok() ? record.unwrap()->borrow_direct(slot.position_) : nullptr;
     }
+
+    class GlobalObject {
+        Root root_;
+        ObjectId id_;
+        Rc<ObjectProperties> table_;
+        friend class Heap;
+
+        GlobalObject(Root root, ObjectId id, Rc<ObjectProperties> table)
+            : root_(rstd::move(root)), id_(id), table_(rstd::move(table)) {}
+
+      public:
+        inline auto id() const -> ObjectId { return id_; }
+        inline auto borrow(const OrdinaryDataSlot &slot) const -> const Value * {
+            if (!table_ || slot.object_ != id_)
+                return nullptr;
+            return table_->borrow_data_value(slot.position_, slot.layout_version_);
+        }
+    };
+
+    auto root_global_object(ObjectId id) -> Result<GlobalObject, HeapError> {
+        auto &object = *rstd_try(storage_.get()->resolve(id));
+        Rc<ObjectProperties> table;
+        if (object.data.is_Ordinary())
+            table = object.share_properties();
+        return Ok(GlobalObject(Root(storage_, Value::Object(id)), id, rstd::move(table)));
+    }
+
+    struct GlobalBinding {
+        GlobalObject &object;
+        const OrdinaryDataSlot &slot;
+    };
+
   private:
     auto mutable_binding(const DeclarativeBindingSlot &slot) -> Value * {
         if (slot.layout_version_ != binding_layout_version())
@@ -1607,20 +1653,19 @@ class Heap {
         auto record = declarative_environment(slot.environment_);
         return record.is_ok() ? record.unwrap()->borrow_mutable(slot.position_) : nullptr;
     }
-    auto mutable_binding(const OrdinaryDataSlot &slot) -> Value * {
-        auto found = storage_.get()->resolve(slot.object_);
-        if (found.is_err())
+    auto mutable_binding(GlobalBinding binding) -> Value * {
+        const auto &slot = binding.slot;
+        auto &object = binding.object;
+        if (!object.table_ || slot.object_ != object.id_ || slot.object_.heap != storage_->id ||
+            slot.layout_version_ != object.table_->layout_version())
             return nullptr;
-        auto &object = *found.unwrap();
-        if (!object.data.is_Ordinary() || slot.layout_version_ != object.properties.layout_version())
-            return nullptr;
-        return object.properties.borrow_writable_value(slot.position_);
+        return object.table_.get()->borrow_writable_value(slot.position_);
     }
 
   public:
     // The callbacks must not reenter the heap while a cell is borrowed.
     template <class Slot, class Update>
-    auto try_update_number(const Slot &slot, Update update) -> bool {
+    inline auto try_update_number(const Slot &slot, Update update) -> bool {
         auto *value = mutable_binding(slot);
         return value && value->is_Number() && update(value->as_Number().value);
     }
@@ -1693,7 +1738,7 @@ class Heap {
                 return Ok(None<Property>());
             return Ok(Some(Property(DataProperty{key, *value, true, true, true})));
         }
-        return Ok(ordinary_own_property(*object, key, object->properties.find(key)));
+        return Ok(ordinary_own_property(*object, key, object->properties().find(key)));
     }
     auto own_data_property(ObjectId id, const PropertyKey &key) const
         -> Result<Option<DataProperty>, HeapError> {
@@ -1710,7 +1755,7 @@ class Heap {
             slot = None();
             return nullptr;
         }
-        const auto &properties = object.properties;
+        const auto &properties = object.properties();
         auto layout_version = properties.layout_version();
         if (slot.is_some() && slot->object_ == id && slot->layout_version_ == layout_version) {
             const auto &property = properties[slot->position_];
@@ -1749,19 +1794,10 @@ class Heap {
         const auto *property = find_own_ordinary_data(id, *object, name, slot);
         return Ok(property ? &property->value : nullptr);
     }
-    auto borrow_own_ordinary_data_value(const OrdinaryDataSlot &slot) const -> const Value * {
-        auto found = storage_->resolve(slot.object_);
-        if (found.is_err())
-            return nullptr;
-        const auto &object = *found.unwrap();
-        if (!object.data.is_Ordinary())
-            return nullptr;
-        return object.properties.borrow_data_value(slot.position_, slot.layout_version_);
-    }
     auto write_own_ordinary_data_value(const OrdinaryDataSlot &slot, const Value &value)
         -> Result<Option<bool>, HeapError> {
         auto *object = rstd_try(storage_.get()->resolve(slot.object_));
-        auto &properties = object->properties;
+        auto &properties = object->properties();
         if (!object->data.is_Ordinary() || slot.layout_version_ != properties.layout_version() ||
             properties[slot.position_].accessor)
             return Ok(None<bool>());
@@ -1773,11 +1809,11 @@ class Heap {
         auto *object = rstd_try(storage_.get()->resolve(id));
         if (!object->data.is_Ordinary())
             return Ok(false);
-        auto index = object->properties.find(key);
+        auto index = object->properties().find(key);
         if (index.is_none())
             return Ok(false);
         rstd_try(storage_->validate(value));
-        return Ok(object->properties.write_data_value(*index, value));
+        return Ok(object->properties().write_data_value(*index, value));
     }
 
   private:
@@ -1796,7 +1832,7 @@ class Heap {
         }
         if (descriptor.is_data() && descriptor.is_accessor())
             return Ok(false);
-        auto index = object->properties.find(key);
+        auto index = object->properties().find(key);
         auto current = ordinary_own_property(*object, key, index);
         if (!compatible_property_descriptor(object->extensible, descriptor, current))
             return Ok(false);
@@ -1844,9 +1880,9 @@ class Heap {
         }
         if (index.is_none()) {
             storage_.get()->invalidate_prototype_paths(*object);
-            object->properties.append(rstd::move(replacement));
+            object->properties().append(rstd::move(replacement));
         } else
-            object->properties.replace(*index, rstd::move(replacement));
+            object->properties().replace(*index, rstd::move(replacement));
         return Ok(true);
     }
 
@@ -3301,27 +3337,37 @@ class Heap {
 
     class NamedPropertyLink {
         ObjectId base_{};
-        JsString name_;
+        PropertyKey key_;
         Option<OrdinaryDataSlot> slot_;
         rstd::uint64_t steps_{};
         rstd::uint64_t path_version_{};
         friend class Heap;
 
       public:
-        auto steps() const -> rstd::uint64_t { return steps_; }
+        explicit NamedPropertyLink(const PropertyKey &key) : key_(key) {}
+        inline auto key() const -> const PropertyKey & { return key_; }
     };
 
-    auto borrow_named_property(ObjectId id, const PropertyKey &key,
-                               const NamedPropertyLink &link) const -> const Value * {
-        if (link.base_ != id || link.slot_.is_none() || !key.is_string() ||
-            link.name_.storage_identity() != key.string().storage_identity() ||
+  private:
+    auto borrow_named_property(const ObjectId &id, const NamedPropertyLink &link) const
+        -> const Value * {
+        if (link.base_ != id || link.slot_.is_none() ||
             (link.path_version_ && link.path_version_ != storage_->prototype_path_version))
             return nullptr;
         const auto &slot = *link.slot_;
         auto found = storage_->resolve(slot.object_);
         if (found.is_err())
             return nullptr;
-        return found.unwrap()->properties.borrow_data_value(slot.position_, slot.layout_version_);
+        return found.unwrap()->properties().borrow_data_value(slot.position_, slot.layout_version_);
+    }
+
+  public:
+    // The callback may decline the load, but must not re-enter the heap.
+    template <class Write>
+    inline auto try_load_named_property(const ObjectId &id, const NamedPropertyLink &link,
+                                        Write write) const -> bool {
+        const auto *value = borrow_named_property(id, link);
+        return value && write(*value, link.steps_);
     }
 
     class NamedPropertyRead {
@@ -3334,8 +3380,8 @@ class Heap {
         friend class Heap;
 
       public:
-        NamedPropertyRead(ObjectId base, const PropertyKey &key, NamedPropertyLink &link)
-            : base_(base), object_(base), key_(key), link_(&link) {}
+        NamedPropertyRead(ObjectId base, NamedPropertyLink &link)
+            : base_(base), object_(base), key_(link.key()), link_(&link) {}
         auto object() const -> ObjectId { return object_; }
     };
 
@@ -3365,11 +3411,11 @@ class Heap {
                 return Ok(read(value.is_some() ? rstd::move(*value) : Value{}));
             }
         }
-        auto index = object.properties.find(key);
+        auto index = object.properties().find(key);
         if (index.is_some()) {
             if (query == PropertyQuery::Has)
                 return Ok(other(PropertyLookup::Presence(true)));
-            const auto &property = object.properties[*index];
+            const auto &property = object.properties()[*index];
             if (property.accessor)
                 return Ok(other(PropertyLookup::Getter(property.getter)));
             if (!object.arguments.is_empty())
@@ -3377,8 +3423,7 @@ class Heap {
             if (path && path->link_ && named && !data.is_TypedArray() && !data.is_Arguments()) {
                 auto &link = *path->link_;
                 link.base_ = path->base_;
-                link.name_ = key.string();
-                link.slot_ = Some(OrdinaryDataSlot(id, *index, object.properties.layout_version()));
+                link.slot_ = Some(OrdinaryDataSlot(id, *index, object.properties().layout_version()));
                 link.steps_ = path->steps_;
                 link.path_version_ = path->path_version_;
             }
@@ -3562,16 +3607,16 @@ class Heap {
             return Ok(rstd_try(module_namespace_export(id, key)).is_none());
         if (auto numeric = rstd_try(typed_array_numeric_index(id, key)); numeric.is_some())
             return Ok(rstd_try(typed_array_integer_index(id, *numeric)).is_none());
-        auto index = object->properties.find(key);
+        auto index = object->properties().find(key);
         if (index.is_none())
             return Ok(string_property(*object, key).is_none());
-        if (!object->properties[*index].configurable)
+        if (!object->properties()[*index].configurable)
             return Ok(false);
         auto mapping = argument_index(*object, key);
         if (mapping.is_some())
             (void)object->arguments.remove(*mapping);
         storage_.get()->invalidate_prototype_paths(*object);
-        object->properties.remove(*index);
+        object->properties().remove(*index);
         return Ok(true);
     }
 
@@ -3640,7 +3685,7 @@ class Heap {
         if (object->data.is_ModuleNamespace()) {
             for (const auto &entry : object->data.as_ModuleNamespace().exports)
                 keys.push(PropertyKey(entry.name));
-            object->properties.for_each([&](const Property &property) {
+            object->properties().for_each([&](const Property &property) {
                 if (!property.key.is_string())
                     keys.push(PropertyKey(property.key));
             });
@@ -3657,7 +3702,7 @@ class Heap {
                 keys.push(number::to_string(static_cast<double>(i.to_primitive())));
         }
         auto fixed = keys.len();
-        object->properties.for_each([&](const Property &property) {
+        object->properties().for_each([&](const Property &property) {
             auto index = array_index(property.key);
             if (index.is_none())
                 return;
@@ -3668,11 +3713,11 @@ class Heap {
                 rstd::swap(keys[i], keys[i - usize(1)]);
             }
         });
-        object->properties.for_each([&](const Property &property) {
+        object->properties().for_each([&](const Property &property) {
             if (property.key.is_string() && array_index(property.key).is_none())
                 keys.push(PropertyKey(property.key));
         });
-        object->properties.for_each([&](const Property &property) {
+        object->properties().for_each([&](const Property &property) {
             if (!property.key.is_string())
                 keys.push(PropertyKey(property.key));
         });

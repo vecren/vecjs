@@ -13,6 +13,23 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace vecjs::number {
+static auto decimal_integer(rstd::int64_t value) -> JsString {
+    if (value >= 0 && value < 10)
+        return JsString::from_code_unit(u16('0' + value));
+    // A safe integer needs at most 16 digits and a sign.
+    u16 digits[17];
+    unsigned first = 17;
+    auto magnitude = static_cast<rstd::uint64_t>(value < 0 ? -value : value);
+    do {
+        digits[--first] = u16('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    if (value < 0)
+        digits[--first] = u16('-');
+    auto text = slice<u16>::from_raw_parts(digits + first, usize(17 - first));
+    return JsString::from_units(Vec<u16>::from(text));
+}
+
 static auto scaled_binary64(double value) -> JsBigInt {
     auto bits = f64(value).to_bits().to_primitive();
     auto encoded_exponent = unsigned((bits >> 52) & 0x7ff);
@@ -289,11 +306,14 @@ auto radix_integer(ref<str> digits, unsigned radix) -> double {
 }
 
 auto to_string(double value) -> JsString {
+    if (value >= -9007199254740991.0 && value <= 9007199254740991.0) {
+        auto integer = static_cast<rstd::int64_t>(value);
+        if (static_cast<double>(integer) == value)
+            return decimal_integer(integer);
+    }
     auto number = f64(value);
     if (number.is_nan())
         return JsString::from_utf8("NaN"_str);
-    if (value == 0)
-        return JsString::from_utf8("0"_str);
     if (number.is_infinite())
         return JsString::from_utf8(value < 0 ? "-Infinity"_str : "Infinity"_str);
     auto decimal = rstd::num::flt2dec::shortest(f64(value), TieBreaking::ToEven);

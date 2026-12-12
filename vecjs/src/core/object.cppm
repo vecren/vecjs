@@ -44,6 +44,22 @@ class PropertyKey {
     auto value() const -> Value {
         return is_string() ? Value::String(string()) : Value::Symbol(symbol());
     }
+    enum class StringPropertyKind { Ordinary, Length, PossibleIndex };
+    auto string_property_kind() const -> StringPropertyKind {
+        if (!is_string() || string().empty())
+            return StringPropertyKind::Ordinary;
+        const auto &name = string();
+        const auto first = name.at(usize()).to_primitive();
+        if (first >= '0' && first <= '9')
+            return StringPropertyKind::PossibleIndex;
+        constexpr char16_t length[] = u"length";
+        if (name.length() != usize(sizeof(length) / sizeof(*length) - 1))
+            return StringPropertyKind::Ordinary;
+        for (usize i{}; i < name.length(); ++i)
+            if (name.at(i).to_primitive() != length[i.to_primitive()])
+                return StringPropertyKind::Ordinary;
+        return StringPropertyKind::Length;
+    }
     auto function_name() const -> JsString {
         if (is_string())
             return string();

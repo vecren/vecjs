@@ -27,13 +27,13 @@ class RealmRecord {
                 bindings_.emplace_back();
             fields_.reserve(code.named_property_count());
             while (fields_.len() < code.named_property_count())
-                fields_.emplace_back();
+                fields_.emplace_back(code.named_property(fields_.len()).key);
         }
         auto identity() const -> rstd::uint64_t { return identity_; }
-        auto binding(usize index) -> GlobalEnvironment::IndexedBinding & {
+        inline auto binding(usize index) -> GlobalEnvironment::IndexedBinding & {
             return bindings_[index];
         }
-        auto field(usize index) -> Heap::NamedPropertyLink & { return fields_[index]; }
+        inline auto field(usize index) -> Heap::NamedPropertyLink & { return fields_[index]; }
     };
 
   private:

@@ -119,6 +119,7 @@ struct Instruction {
 struct NamedProperty {
     PropertyKey key;
     Span access_span;
+    PropertyKey::StringPropertyKind string_kind{};
 };
 
 struct ExceptionHandler {
@@ -1137,6 +1138,8 @@ class Code {
                                      slots.as_slice(), handler_table, suspension, iterator_slots,
                                      parsed, named_properties.as_slice(), binding_names.len()));
         }
+        for (auto &property : named_properties)
+            property.string_kind = property.key.string_property_kind();
         if (optimize)
             mark_fusions(instructions, handler_table);
         return Ok(make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),

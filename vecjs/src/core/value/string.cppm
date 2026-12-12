@@ -34,6 +34,21 @@ class JsString {
 
     static auto from_units(Vec<u16> units) -> JsString { return JsString(rstd::move(units)); }
 
+    static auto from_code_unit(u16 unit) -> JsString {
+        auto make = [&] {
+            return from_units(Vec<u16>::from(slice<u16>::from_raw_parts(&unit, usize(1))));
+        };
+        auto index = unit.to_primitive();
+        if (index >= 128)
+            return make();
+        // Rc is thread-confined. Keep a reference so append always copies shared units.
+        static thread_local JsString ascii[128];
+        auto &entry = ascii[index];
+        if (!entry.units_)
+            entry = make();
+        return entry;
+    }
+
     static void append_code_point(Vec<u16> &units, rstd::uint32_t value) {
         rstd_assert(value <= 0x10ffff);
         if (value <= 0xffff) {
@@ -85,6 +100,8 @@ class JsString {
             return {};
         if (start == usize() && end == length())
             return *this;
+        if (end - start == usize(1))
+            return from_code_unit(at(start));
         return from_units(Vec<u16>::from(units().subslice(start, end - start)));
     }
     auto code_point_at(usize index) const -> rstd::uint32_t {
