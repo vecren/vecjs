@@ -254,9 +254,11 @@ class Runtime {
     unsigned active_entries_{};
     Vec<Root> kept_objects_;
     unsigned depth_{};
-    rstd::uint64_t steps_{};
-    // Zero forces positive charges through tick for agent polling or depth errors.
-    rstd::uint64_t fast_step_limit_{};
+    rstd::uint64_t remaining_steps_{options_.max_steps};
+    // Only one counter holds the balance. Zero on the fast path forces agent and depth checks.
+    rstd::uint64_t paused_steps_{};
+    rstd::uint64_t non_instruction_steps_{};
+    enum class StepKind { Operation, Instruction };
     struct BytecodeEntry {
         Script script;
         Option<FunctionId> function;
@@ -282,14 +284,20 @@ class Runtime {
         ~CounterGuard() { --count; }
     };
     void set_depth(unsigned depth) {
+        if ((depth >= options_.max_depth) != (depth_ >= options_.max_depth)) [[unlikely]] {
+            if (agent_.control.is_none())
+                rstd::swap(remaining_steps_, paused_steps_);
+        }
         depth_ = depth;
-        fast_step_limit_ =
-            agent_.control.is_none() && depth < options_.max_depth ? options_.max_steps : 0;
     }
     void initialize_limits(const RunOptions &options) {
+        bytecode_stats_ = bytecode_stats();
+        non_instruction_steps_ = 0;
         options_ = options;
-        steps_ = 0;
-        set_depth(0);
+        depth_ = 0;
+        const bool fast = agent_.control.is_none() && options.max_depth != 0;
+        remaining_steps_ = fast ? options.max_steps : 0;
+        paused_steps_ = fast ? 0 : options.max_steps;
     }
     struct DepthGuard {
         Runtime &runtime;
@@ -967,20 +975,18 @@ class Runtime {
         }
     }
     auto named_property_target(const Value &base, const bytecode::NamedProperty &property,
-                               ObjectId &object, rstd::uint64_t &steps) -> bool {
+                               ObjectId &prototype, rstd::uint64_t &steps) -> const ObjectId * {
         // The literal key is charged separately from the property access.
         steps = 1;
-        if (base.is_Object()) {
-            object = base.as_Object().id;
-            return true;
-        }
+        if (base.is_Object())
+            return &base.as_Object().id;
         if (base.is_Null() || base.is_Undefined())
-            return false;
+            return nullptr;
         ++steps;
         if (base.is_String() && property.string_kind != PropertyKey::StringPropertyKind::Ordinary)
-            return false;
-        object = realm().primitive_prototype(base.tag());
-        return true;
+            return nullptr;
+        prototype = realm().primitive_prototype(base.tag());
+        return &prototype;
     }
     auto read_named_property(Value &base, const bytecode::NamedProperty &property, Value *receiver,
                              Heap::NamedPropertyLink &link)
@@ -989,8 +995,9 @@ class Runtime {
         const auto span = property.access_span;
         auto store = property_destination(base, receiver);
         rstd::uint64_t steps;
-        ObjectId object;
-        if (!named_property_target(base, property, object, steps)) {
+        ObjectId prototype;
+        auto *object = named_property_target(base, property, prototype, steps);
+        if (!object) {
             rstd_try(tick_many(span, steps));
             if (!base.is_String()) {
                 auto result = rstd_try(get_value_property(base, key, base, span));
@@ -1003,7 +1010,8 @@ class Runtime {
                 return Ok(false);
             }
             steps = 0;
-            object = realm().primitive_prototype(base.tag());
+            prototype = realm().primitive_prototype(base.tag());
+            object = &prototype;
         }
         auto try_store = [this, steps, store](const Value &value, auto depth) {
             if (!try_charge_steps(steps + depth))
@@ -1011,10 +1019,10 @@ class Runtime {
             store(value);
             return true;
         };
-        if (heap_.try_load_named_property(object, link, try_store)) [[likely]]
+        if (heap_.try_load_named_property(*object, link, try_store)) [[likely]]
             return Ok(false);
         rstd_try(tick_many(span, steps));
-        Heap::NamedPropertyRead path(object, link);
+        Heap::NamedPropertyRead path(*object, link);
         return lookup_named_property(path, key, base, span, store);
     }
     auto read_reference(Reference &reference, Span span) -> Result<ValueResult, Diagnostic> {
@@ -2085,10 +2093,7 @@ class Runtime {
         }
     };
     inline auto try_charge_bytecode_call(RealmId realm, unsigned instructions = 0) -> bool {
-        if (!owns_realm(realm) || !try_charge_steps(rstd::uint64_t(instructions) + 1))
-            return false;
-        bytecode_stats_.instructions += instructions;
-        return true;
+        return owns_realm(realm) && try_charge_steps(1, instructions);
     }
     inline auto check_bytecode_call(RealmId realm, Span span) -> Result<rstd::empty, Diagnostic> {
         if (try_charge_bytecode_call(realm))
@@ -2997,9 +3002,10 @@ class Runtime {
             const Value &base, const bytecode::NamedProperty &property,
             const Heap::NamedPropertyLink &link, Value &destination, Value *receiver,
             rstd::uint64_t binding_steps) -> bool {
-            ObjectId object;
+            ObjectId prototype;
             rstd::uint64_t steps;
-            if (!runtime.named_property_target(base, property, object, steps))
+            const auto *object = runtime.named_property_target(base, property, prototype, steps);
+            if (!object)
                 return false;
             auto write = [&](const Value &value, auto depth) {
                 if (!try_charge_instructions(1, binding_steps + steps + depth))
@@ -3009,15 +3015,16 @@ class Runtime {
                 destination = value;
                 return true;
             };
-            return runtime.heap_.try_load_named_property(object, link, write);
+            return runtime.heap_.try_load_named_property(*object, link, write);
         }
         auto try_load_slot_method(const Value &base, const bytecode::Code &code, usize field,
                                   Value &callee, Value &receiver) -> bool {
             return try_load_linked_property(base, code.named_property(field),
                                             bytecode_links(code).field(field), callee, &receiver, 0);
         }
-        auto try_load_binding(const bytecode::Code &code, usize binding, Value &destination,
-                              Value *receiver, const usize *field) -> bytecode::BindingLoad {
+        [[gnu::always_inline]] auto try_load_binding(
+            const bytecode::Code &code, usize binding, Value &destination, Value *receiver,
+            const usize *field) -> bytecode::BindingLoad {
             using bytecode::BindingLoad;
             auto &sites = bytecode_links(code);
             const auto &site = sites.binding(binding);
@@ -3031,7 +3038,7 @@ class Runtime {
             if (!try_charge_fused_steps(linked.steps))
                 return BindingLoad::Miss;
             if (receiver && !field)
-                *receiver = Value{};
+                receiver->replace_Undefined();
             destination = *linked.value;
             return BindingLoad::Value;
         }
@@ -3165,9 +3172,7 @@ class Runtime {
             return Ok(Completion::normal());
         }
         auto tick(const Span &span) -> Result<rstd::empty, Diagnostic> {
-            rstd_try(runtime.tick(span));
-            ++runtime.bytecode_stats_.instructions;
-            return Ok(rstd::empty{});
+            return runtime.tick(span, StepKind::Instruction);
         }
         auto tick_fused_step(Span span) -> Result<rstd::empty, Diagnostic> {
             return runtime.tick(span);
@@ -3177,10 +3182,7 @@ class Runtime {
         }
         [[gnu::always_inline]] auto try_charge_instructions(rstd::uint64_t count,
                                                            rstd::uint64_t folded = 0) -> bool {
-            if (folded > ~rstd::uint64_t(0) - count || !runtime.try_charge_steps(count + folded))
-                return false;
-            runtime.bytecode_stats_.instructions += count;
-            return true;
+            return runtime.try_charge_steps(folded, count);
         }
         auto uninitialized_local(const JsString &name) -> Completion {
             return runtime.binding_error(binding_failure(BindingError::Uninitialized, name));
@@ -3611,20 +3613,28 @@ class Runtime {
                 Diagnostic{DiagnosticKind::HostError, span, "Agent execution was stopped"_str});
         return Ok(rstd::empty{});
     }
-    auto tick(Span span) -> Result<rstd::empty, Diagnostic> {
+    auto tick(Span span, StepKind kind = StepKind::Operation) -> Result<rstd::empty, Diagnostic> {
         rstd_try(check_agent(span));
-        if (steps_ >= options_.max_steps || depth_ >= options_.max_depth)
+        auto &balance = agent_.control.is_some() ? paused_steps_ : remaining_steps_;
+        if (balance == 0 || depth_ >= options_.max_depth)
             return Err(
                 Diagnostic{DiagnosticKind::ResourceLimit, span, "execution limit exceeded"_str});
-        ++steps_;
+        --balance;
+        if (kind == StepKind::Operation)
+            ++non_instruction_steps_;
         return Ok(rstd::empty{});
     }
-    [[gnu::always_inline]] auto try_charge_steps(rstd::uint64_t count) -> bool {
+    [[gnu::always_inline]] auto try_charge_steps(rstd::uint64_t operations,
+                                                 rstd::uint64_t instructions = 0) -> bool {
+        if (operations > ~rstd::uint64_t(0) - instructions)
+            return false;
+        const auto count = operations + instructions;
         if (count == 0)
             return agent_.control.is_none() && depth_ < options_.max_depth;
-        if (steps_ >= fast_step_limit_ || (count != 1 && count > fast_step_limit_ - steps_))
+        if (count > remaining_steps_)
             return false;
-        steps_ += count;
+        remaining_steps_ -= count;
+        non_instruction_steps_ += operations;
         return true;
     }
     auto tick_many(Span span, rstd::uint64_t count) -> Result<rstd::empty, Diagnostic> {
@@ -3632,15 +3642,14 @@ class Runtime {
             for (rstd::uint64_t i{}; i < count; ++i)
                 rstd_try(tick(span));
         } else if (count != 0) {
-            if (steps_ >= options_.max_steps || depth_ >= options_.max_depth)
-                return Err(
-                    Diagnostic{DiagnosticKind::ResourceLimit, span, "execution limit exceeded"_str});
-            if (count > options_.max_steps - steps_) {
-                steps_ = options_.max_steps;
+            if (count > remaining_steps_) {
+                non_instruction_steps_ += remaining_steps_;
+                remaining_steps_ = 0;
                 return Err(
                     Diagnostic{DiagnosticKind::ResourceLimit, span, "execution limit exceeded"_str});
             }
-            steps_ += count;
+            remaining_steps_ -= count;
+            non_instruction_steps_ += count;
         }
         return Ok(rstd::empty{});
     }
@@ -4396,7 +4405,13 @@ class Runtime {
     }
 
   public:
-    auto bytecode_stats() const -> BytecodeStats { return bytecode_stats_; }
+    auto bytecode_stats() const -> BytecodeStats {
+        auto stats = bytecode_stats_;
+        // Completed budgets are already included. Each instruction consumes exactly one step.
+        const auto used = options_.max_steps - remaining_steps_ - paused_steps_;
+        stats.instructions += used - non_instruction_steps_;
+        return stats;
+    }
     auto bytecode_disassembly() const -> String {
         String output;
         for (const auto &entry : recent_bytecode_) {
@@ -4421,7 +4436,7 @@ class Runtime {
               Some(realms_[usize()].as_ptr().as_raw_ptr()->identity())) {
         if (agent_.control.is_some())
             agent_.control->attach_job_queue(job_events_);
-        set_depth(0);
+        initialize_limits(RunOptions{});
         initialize_realm();
     }
 

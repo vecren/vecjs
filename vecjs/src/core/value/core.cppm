@@ -56,15 +56,23 @@ class Value {
         constexpr ~Payload() {}
     };
 
-    Tag tag_ = Tag::Undefined;
-    Payload payload_;
+    // The public tag and visitor index keep their original numbering.
+    static constexpr rstd::uint8_t owned_bit = 0x80;
+    static_assert(rstd_enum_variant_count <= owned_bit);
 
-    static constexpr auto owns_payload(Tag tag) noexcept -> bool {
-        return tag >= Tag::BigInt && tag < Tag::Object;
+    static constexpr auto encode(Tag tag) noexcept -> rstd::uint8_t {
+        const bool owned = tag == Tag::BigInt || tag == Tag::String || tag == Tag::Symbol;
+        return static_cast<rstd::uint8_t>(tag) | (owned ? owned_bit : 0);
+    }
+    static constexpr auto owns_payload(rstd::uint8_t tag) noexcept -> bool {
+        return (tag & owned_bit) != 0;
     }
 
+    rstd::uint8_t tag_ = encode(Tag::Undefined);
+    Payload payload_;
+
     [[gnu::noinline]] constexpr void destroy_owned_payload() noexcept {
-        switch (tag_) {
+        switch (tag()) {
         case Tag::BigInt:
             payload_.bigint.~BigInt_payload();
             break;
@@ -79,35 +87,10 @@ class Value {
         }
     }
 
-    template <class Other>
-    [[gnu::noinline]] constexpr void construct_owned_payload(Other &&other) {
-        switch (other.tag_) {
-        case Tag::BigInt:
-            rstd::construct_at(&payload_.bigint, rstd::forward<Other>(other).payload_.bigint);
-            break;
-        case Tag::String:
-            rstd::construct_at(&payload_.string, rstd::forward<Other>(other).payload_.string);
-            break;
-        case Tag::Symbol:
-            rstd::construct_at(&payload_.symbol, rstd::forward<Other>(other).payload_.symbol);
-            break;
-        default:
-            rstd::unreachable();
-        }
-    }
-
-    template <class Other> constexpr void construct_payload(Other &&other) {
-        if (owns_payload(other.tag_))
-            construct_owned_payload(rstd::forward<Other>(other));
-        else
-            rstd::construct_at(&payload_.immediate, other.payload_.immediate);
-        tag_ = other.tag_;
-    }
-
     template <class T> constexpr void replace_payload(T *target, Tag tag, T next) noexcept {
         release_owned_payload();
         rstd::construct_at(target, rstd::move(next));
-        tag_ = tag;
+        tag_ = encode(tag);
     }
 
     constexpr void assign_immediate(const Value &other) noexcept {
@@ -115,19 +98,34 @@ class Value {
         tag_ = other.tag_;
     }
 
-    [[gnu::noinline]] constexpr void move_with_ownership(Value &other) noexcept {
-        if (this != &other) {
-            if (owns_payload(tag_))
-                destroy_owned_payload();
-            construct_payload(rstd::move(other));
+    template <class Other>
+    [[gnu::noinline]] constexpr void assign_with_ownership(Other &&other) {
+        if (this == &other)
+            return;
+        switch (other.tag()) {
+        case Tag::BigInt:
+            replace_payload(&payload_.bigint, Tag::BigInt,
+                            rstd::forward<Other>(other).payload_.bigint);
+            break;
+        case Tag::String:
+            replace_payload(&payload_.string, Tag::String,
+                            rstd::forward<Other>(other).payload_.string);
+            break;
+        case Tag::Symbol:
+            replace_payload(&payload_.symbol, Tag::Symbol,
+                            rstd::forward<Other>(other).payload_.symbol);
+            break;
+        default:
+            release_owned_payload();
+            assign_immediate(other);
         }
     }
 
-    [[gnu::noinline]] constexpr void copy_with_ownership(const Value &other) {
-        if (this != &other) {
-            auto copy = Value(other);
-            move_with_ownership(copy);
-        }
+    template <class Other> constexpr void assign_payload(Other &&other) {
+        if (owns_payload(tag_ | other.tag_))
+            assign_with_ownership(rstd::forward<Other>(other));
+        else
+            assign_immediate(other);
     }
 
     // Use Choice to express the public visitor constraints.
@@ -168,8 +166,8 @@ class Value {
 
   public:
     constexpr Value() noexcept = default;
-    constexpr Value(const Value &other) { construct_payload(other); }
-    constexpr Value(Value &&other) noexcept { construct_payload(rstd::move(other)); }
+    constexpr Value(const Value &other) { assign_payload(other); }
+    constexpr Value(Value &&other) noexcept { assign_payload(rstd::move(other)); }
 
     constexpr ~Value() {
         if (owns_payload(tag_))
@@ -177,18 +175,12 @@ class Value {
     }
 
     constexpr auto operator=(const Value &other) -> Value & {
-        if (owns_payload(tag_) || owns_payload(other.tag_))
-            copy_with_ownership(other);
-        else
-            assign_immediate(other);
+        assign_payload(other);
         return *this;
     }
 
     constexpr auto operator=(Value &&other) noexcept -> Value & {
-        if (owns_payload(tag_) || owns_payload(other.tag_))
-            move_with_ownership(other);
-        else
-            assign_immediate(other);
+        assign_payload(rstd::move(other));
         return *this;
     }
 
@@ -196,26 +188,30 @@ class Value {
         if (owns_payload(tag_)) {
             destroy_owned_payload();
             rstd::construct_at(&payload_.immediate);
-            tag_ = Tag::Undefined;
+            tag_ = encode(Tag::Undefined);
         }
     }
 
-    [[nodiscard]] constexpr auto tag() const noexcept -> Tag { return tag_; }
+    [[nodiscard]] constexpr auto tag() const noexcept -> Tag {
+        return static_cast<Tag>(tag_ & ~owned_bit);
+    }
     [[nodiscard]] constexpr auto index() const noexcept -> rstd::size_t {
-        return static_cast<rstd::size_t>(tag_);
+        return static_cast<rstd::size_t>(tag());
     }
 
 #define VECJS_EMPTY_VALUE(Name)                                                                  \
     [[nodiscard]] static constexpr auto Name() noexcept -> Value {                               \
         Value result;                                                                            \
-        result.tag_ = Tag::Name;                                                                 \
+        result.tag_ = encode(Tag::Name);                                                         \
         return result;                                                                           \
     }                                                                                            \
     constexpr void replace_##Name() noexcept {                                                   \
         release_owned_payload();                                                                 \
-        tag_ = Tag::Name;                                                                        \
+        tag_ = encode(Tag::Name);                                                                \
     }                                                                                            \
-    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool { return tag_ == Tag::Name; } \
+    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool {                            \
+        return tag_ == encode(Tag::Name);                                                        \
+    }                                                                                            \
     struct Name##_variant {                                                                      \
         using payload_type = void;                                                               \
         static constexpr char name[] = #Name;                                                    \
@@ -232,7 +228,7 @@ class Value {
         noexcept(rstd::mtp::noex_init_v<Name##_payload, Args...>) -> Value {                       \
         Value result;                                                                            \
         rstd::construct_at(&result.payload_.Member, rstd::forward<Args>(args)...);                 \
-        result.tag_ = Tag::Name;                                                                 \
+        result.tag_ = encode(Tag::Name);                                                         \
         return result;                                                                           \
     }                                                                                            \
     template <class... Args>                                                                     \
@@ -242,7 +238,9 @@ class Value {
         replace_payload(&payload_.Member, Tag::Name,                                             \
                         Name##_payload(rstd::forward<Args>(args)...));                           \
     }                                                                                            \
-    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool { return tag_ == Tag::Name; } \
+    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool {                            \
+        return tag_ == encode(Tag::Name);                                                        \
+    }                                                                                            \
     [[nodiscard]] constexpr auto as_##Name() & noexcept -> Name##_payload & {                    \
         rstd_assert(is_##Name());                                                                \
         return payload_.Member;                                                                  \

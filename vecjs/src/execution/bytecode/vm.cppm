@@ -235,15 +235,18 @@ class Frame {
     template <class Context> void restore_scope(Context &context) {
         context.set_lexical(scopes_.is_empty() ? *outer_scope_ : scopes_[scopes_.len() - usize(1)]);
     }
-    template <class Context> void jump(Context &context, usize target) {
-        const bool backward = target < pc_;
-        if (!scopes_.is_empty()) {
-            auto depth = usize(code_->scope_depth_at(target));
-            if (depth < scopes_.len()) {
-                scopes_.truncate(depth);
-                restore_scope(context);
-            }
+    template <class Context>
+    [[gnu::noinline]] void unwind_jump_scopes(Context &context, usize target) {
+        const auto depth = usize(code_->scope_depth_at(target));
+        if (depth < scopes_.len()) {
+            scopes_.truncate(depth);
+            restore_scope(context);
         }
+    }
+    template <class Context> inline void jump(Context &context, usize target) {
+        const bool backward = target < pc_;
+        if (!scopes_.is_empty()) [[unlikely]]
+            unwind_jump_scopes(context, target);
         pc_ = target;
         if constexpr (requires { context.collect_if_needed(); })
             if (backward)

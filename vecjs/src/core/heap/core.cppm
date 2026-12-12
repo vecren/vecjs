@@ -243,9 +243,21 @@ class ObjectProperties {
     Option<Box<Index>> index_;
     usize deleted_{};
     rstd::uint64_t layout_version_{1};
+    static constexpr rstd::uint64_t first_shared_layout = rstd::uint64_t(1) << 63;
+    friend struct Object;
+
+    // A shared table's version identifies both the table and its current layout.
+    void assign_shared_version() {
+        static rstd::uint64_t next = first_shared_layout;
+        layout_version_ = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+        if (layout_version_ < first_shared_layout)
+            rstd::panic("shared property layout version exhausted");
+    }
 
     void change_layout() {
-        if (++layout_version_ == 0)
+        if (layout_version_ >= first_shared_layout)
+            assign_shared_version();
+        else if (++layout_version_ == first_shared_layout)
             rstd::panic("property layout version exhausted");
     }
 
@@ -383,6 +395,7 @@ struct Object {
         // The object can move on heap growth. Only the table is stable, never an entry.
         if (property_storage.is_Local()) {
             auto table = make_rc<ObjectProperties>(rstd::move(property_storage.as_Local().table));
+            table.get()->assign_shared_version();
             property_storage = PropertyStorage::Shared(rstd::move(table));
         }
         return property_storage.as_Shared().table;
@@ -1696,15 +1709,13 @@ class Heap {
 
       public:
         inline auto borrow(const DataRead &read) const -> const Value * {
-            if (!table_ || read.slot_.object_ != id_)
-                return nullptr;
-            return read.borrow(*table_);
+            const auto *table = table_.get();
+            return table ? read.borrow(*table) : nullptr;
         }
         inline auto id() const -> ObjectId { return id_; }
         inline auto borrow(const OrdinaryDataSlot &slot) const -> const Value * {
-            if (!table_ || slot.object_ != id_)
-                return nullptr;
-            return table_->borrow_data_value(slot.position_, slot.layout_version_);
+            const auto *table = table_.get();
+            return table ? table->borrow_data_value(slot.position_, slot.layout_version_) : nullptr;
         }
     };
 
