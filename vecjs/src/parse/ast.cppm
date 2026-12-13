@@ -11,6 +11,7 @@ import rstd;
 using rstd::rc::make_rc;
 using rstd::rc::Rc;
 using namespace rstd::prelude;
+using namespace rstd::literals;
 
 export namespace vecjs {
 
@@ -371,8 +372,16 @@ struct ParsedFunction {
     Script script;
     FunctionId function;
 };
+enum class SourceSyntax { JavaScript, JSX, TypeScript, TSX };
 struct ParseOptions {
     unsigned max_depth{256};
+    SourceSyntax syntax{SourceSyntax::JavaScript};
+    ref<str> jsx_runtime{""_str};
+
+    auto jsx() const -> bool { return syntax == SourceSyntax::JSX || syntax == SourceSyntax::TSX; }
+    auto typescript() const -> bool {
+        return syntax == SourceSyntax::TypeScript || syntax == SourceSyntax::TSX;
+    }
 };
 struct EvalParseContext {
     bool strict{};

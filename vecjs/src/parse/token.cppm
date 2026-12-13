@@ -86,6 +86,6 @@ struct Token {
     TokenData data;
 };
 
-enum class LexicalGoal { Div, RegExp, RegExpOrTemplateTail, TemplateTail };
+enum class LexicalGoal { Div, RegExp, RegExpOrTemplateTail, TemplateTail, JSXTag, JSXChild, Type };
 
 } // namespace vecjs

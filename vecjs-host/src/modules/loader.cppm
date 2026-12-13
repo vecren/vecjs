@@ -50,6 +50,7 @@ class FileModuleLoader {
     };
     Vec<Builtin> builtins_;
     JsString root_;
+    String jsx_runtime_;
     Option<Script> script_root_;
     JsString script_path_;
     usize expanded_{};
@@ -128,7 +129,8 @@ class FileModuleLoader {
         if (json)
             added = graph_.add_json(source.text());
         else {
-            auto parsed = parse_module(rstd::move(source));
+            auto options = file_parse_options(source.name(), jsx_runtime_.as_str());
+            auto parsed = parse_module(rstd::move(source), options);
             if (parsed.is_err())
                 return Err(ModuleLoadFailure{parsed.unwrap_err()});
             added = graph_.add(parsed.unwrap());
@@ -221,7 +223,8 @@ class FileModuleLoader {
     }
 
   public:
-    explicit FileModuleLoader(JsString root) : root_(rstd::move(root)) {}
+    explicit FileModuleLoader(JsString root, ref<str> jsx_runtime = ""_str)
+        : root_(rstd::move(root)), jsx_runtime_(String::make(jsx_runtime)) {}
     FileModuleLoader(const FileModuleLoader &) = delete;
     FileModuleLoader(FileModuleLoader &&) = delete;
     auto graph() const -> const ModuleGraph & { return graph_; }

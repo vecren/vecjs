@@ -20,6 +20,7 @@ using rstd::argparse::string_parser;
 using rstd::ffi::OsString;
 using rstd::path::Path;
 using vecjs::host::display;
+using vecjs::host::file_parse_options;
 using vecjs::host::FileModuleLoader;
 using vecjs::host::ImportHostState;
 using vecjs::host::load_dynamic_import;
@@ -125,7 +126,9 @@ int main(int argc, char **argv) {
         input = Some(loaded.unwrap());
     }
     auto source = input.unwrap();
-    auto parsed = module ? parse_module(source.clone()) : parse_script(source.clone());
+    auto syntax = file_parse_options(source.name());
+    auto parsed =
+        module ? parse_module(source.clone(), syntax) : parse_script(source.clone(), syntax);
     if (parsed.is_err())
         return report(source, parsed.unwrap_err());
     if (check)

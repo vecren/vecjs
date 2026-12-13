@@ -394,6 +394,103 @@ class Lexer {
         return Ok(TokenData::RegExp(JsString::from_units(rstd::move(pattern)),
                                     JsString::from_units(rstd::move(flags))));
     }
+    auto jsx_entity() -> unsigned {
+        // Leave unrecognized references as literal text, starting with the consumed '&'.
+        auto start = cursor_.checkpoint();
+        if (match('#')) {
+            unsigned radix = match('x') || match('X') ? 16 : 10;
+            unsigned point = 0;
+            auto first = cursor_.position();
+            while (auto digit = peek_digit(radix)) {
+                point = point * radix + digit->to_primitive();
+                take();
+                if (point > 0x10ffff)
+                    break;
+            }
+            if (first != cursor_.position() && point <= 0x10ffff && match(';'))
+                return point;
+        } else {
+            struct Named {
+                ref<str> name;
+                unsigned point;
+            };
+            static constexpr Named names[] = {{"amp;"_str, '&'},   {"lt;"_str, '<'},
+                                              {"gt;"_str, '>'},    {"quot;"_str, '"'},
+                                              {"apos;"_str, '\''}, {"nbsp;"_str, 0xa0}};
+            for (auto &entry : names) {
+                unsigned index = 0;
+                for (auto byte : entry.name.as_bytes()) {
+                    if (peek(index) != byte.to_primitive())
+                        break;
+                    ++index;
+                }
+                if (usize(index) == entry.name.len()) {
+                    (void)cursor_.advance(usize(index));
+                    return entry.point;
+                }
+            }
+        }
+        cursor_.rewind(start);
+        return '&';
+    }
+    auto jsx_text(unsigned quote = 0) -> Result<TokenData, Diagnostic> {
+        auto begin = cursor_.position();
+        Vec<u16> value;
+        bool indent = false;
+        usize spaces{};
+        if (quote)
+            take();
+        while (!cursor_.is_eof()) {
+            auto ch = peek();
+            if (quote) {
+                if (ch == quote)
+                    break;
+            } else {
+                if (ch == '<' || ch == '{')
+                    break;
+                if (ch == '}' || ch == '>')
+                    return Err(error(cursor_.position(), "unescaped JSX text delimiter"_str));
+                if (ch == '\r' || ch == '\n') {
+                    take();
+                    indent = true;
+                    spaces = value.is_empty() ? usize() : usize(1);
+                    continue;
+                }
+                if (ch == ' ' || ch == '\t') {
+                    take();
+                    if (!indent)
+                        ++spaces;
+                    continue;
+                }
+                indent = false;
+                while (spaces != usize()) {
+                    value.push(u16(' '));
+                    --spaces;
+                }
+            }
+            take();
+            append(value, ch == '&' ? jsx_entity() : ch);
+        }
+        if (quote && !match(quote))
+            return Err(error(begin, "unterminated JSX attribute string"_str));
+        if (!indent)
+            for (usize i{}; i < spaces; ++i)
+                value.push(u16(' '));
+        return Ok(TokenData::String(JsString::from_units(rstd::move(value)), false));
+    }
+    auto jsx_tag() -> Result<TokenData, Diagnostic> {
+        if (match('>'))
+            return Ok(TokenData::Punctuator(Punctuator::Greater));
+        if (peek() == '"' || peek() == '\'')
+            return jsx_text(peek());
+        if (!unicode::identifier_start(cp()))
+            return punctuator();
+        auto begin = cursor_.position();
+        take_cp();
+        while (unicode::identifier_continue(cp()) || peek() == '-')
+            take_cp();
+        return Ok(TokenData::Identifier(source_.slice({begin, cursor_.position()}), false));
+    }
     auto punctuator() -> Result<TokenData, Diagnostic>;
 
   public:
@@ -401,6 +498,9 @@ class Lexer {
         : source_(source), cursor_(Input<u16>(source.text().units())) {}
 
     Lexer(Source &&) = delete;
+
+    auto checkpoint() const -> Cursor<u16>::checkpoint_type { return cursor_.checkpoint(); }
+    void rewind(Cursor<u16>::checkpoint_type point) { cursor_.rewind(point); }
 
     auto continue_template(const Token &closing) -> Result<Token, Diagnostic> {
         if (!closing.data.is_Punctuator() ||
@@ -414,7 +514,8 @@ class Lexer {
     }
 
     auto next(LexicalGoal goal = LexicalGoal::Div) -> Result<Token, Diagnostic> {
-        auto trivia_result = trivia();
+        auto trivia_result =
+            goal == LexicalGoal::JSXChild ? Result<bool, Diagnostic>(Ok(false)) : trivia();
         if (trivia_result.is_err())
             return Err(trivia_result.unwrap_err());
         bool newline = trivia_result.unwrap();
@@ -422,6 +523,17 @@ class Lexer {
         auto scan = [&]() -> Result<TokenData, Diagnostic> {
             if (cursor_.is_eof())
                 return Ok(TokenData::End());
+            if (goal == LexicalGoal::JSXChild) {
+                if (match('<'))
+                    return Ok(TokenData::Punctuator(Punctuator::Less));
+                if (match('{'))
+                    return Ok(TokenData::Punctuator(Punctuator::LeftBrace));
+                return jsx_text();
+            }
+            if (goal == LexicalGoal::JSXTag)
+                return jsx_tag();
+            if (goal == LexicalGoal::Type && match('>'))
+                return Ok(TokenData::Punctuator(Punctuator::Greater));
             if (unicode::identifier_start(cp()) || peek() == '\\')
                 return identifier(false);
             if (peek() == '#')

@@ -8,6 +8,14 @@ using namespace vecjs;
 using rstd::path::Path;
 
 export namespace vecjs::host {
+inline auto file_parse_options(ref<str> name, ref<str> jsx_runtime = ""_str) -> ParseOptions {
+    const auto syntax = name.ends_with(".jsx"_str)   ? SourceSyntax::JSX
+                        : name.ends_with(".tsx"_str) ? SourceSyntax::TSX
+                        : name.ends_with(".ts"_str)  ? SourceSyntax::TypeScript
+                                                     : SourceSyntax::JavaScript;
+    return {.syntax = syntax, .jsx_runtime = jsx_runtime};
+}
+
 template <typename W>
     requires Impled<W, rstd::io::Write>
 inline void print(W &stream, ref<str> text) {

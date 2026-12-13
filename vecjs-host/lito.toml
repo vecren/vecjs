@@ -18,3 +18,12 @@ options = ["-Wall", "-Wextra", "-Werror=return-type"]
 vecjs = { workspace = true, pub = true }
 ncrequest = { version = "0.2.0", condition = "feature.http", pub = true }
 licrypto = { version = "0.2.0", condition = "feature.http" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.5" }
+rstd-nostd = { workspace = true, usage = "link" }
+
+[[test]]
+name = "jsx"
+sources = ["tests/jsx.cpp", "tests/tsx.cpp"]
+link-stdlib = false
