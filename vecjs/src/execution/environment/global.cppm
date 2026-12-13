@@ -326,6 +326,15 @@ class GlobalEnvironment {
         steps += 5;
         return heap_.try_update_number(Heap::GlobalBinding{object_, binding.global_.slot()}, apply);
     }
+    template <class Update>
+    auto try_update_and_read_in_scope(const BindingScope &start, const IndexedBinding &binding,
+                                      Update update) -> bool {
+        const auto &link = binding.environment_;
+        if (!link.matches(start) || link.binding.is_none())
+            return false;
+        return heap_.try_update_number(
+            *link.binding, [&](double &number) { return update(number, link.steps + link.steps); });
+    }
     template <class Charge>
     auto try_store_in_scope(const BindingScope &start, const IndexedBinding &binding,
                             const Value &value, Charge charge) -> bool {
@@ -341,6 +350,19 @@ class GlobalEnvironment {
             .write_direct_binding(Heap::GlobalBinding{object_, binding.global_.slot()}, value,
                                   [&] { return charge(link.steps + 3); })
             .unwrap();
+    }
+    template <class Context>
+    auto try_prepare_and_load_in_scope(Context &context, const BindingScope &start,
+                                       const IndexedBinding &binding, Value &destination)
+        -> Option<BindingTarget> {
+        const auto source = borrow_in_scope(start, binding);
+        if (!source.value || !context.try_charge_instructions(1, source.steps))
+            return None();
+        destination = *source.value;
+        const auto &slot = binding.environment_.binding;
+        if (slot.is_some())
+            return Some(BindingTarget::Declarative(*slot));
+        return Some(BindingTarget::Global(binding.global_.slot()));
     }
     template <class Context>
     auto try_prepare_in_scope(Context &context, const BindingScope &start,

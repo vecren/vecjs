@@ -92,6 +92,21 @@ class DeclarativeRecord {
         return binding.initialized && binding.import_target.is_none() ? &binding : nullptr;
     }
     friend class Heap;
+    template <class Name>
+    void initialize_parameters(usize count, slice<Value> arguments, Name name_at) {
+        bindings_.reserve(count);
+        for (usize i{}; i < count; ++i)
+            add_parameter(name_at(i), i < arguments.len() ? arguments[i] : Value{});
+    }
+    void add_parameter(const JsString &name, Value value) {
+        // A duplicate parameter takes the value at its last position, even if omitted.
+        auto existing = index(name);
+        if (existing.is_some()) {
+            bindings_[*existing].value = rstd::move(value);
+            return;
+        }
+        bindings_.push(Binding{name, rstd::move(value), true, true, false, false, None()});
+    }
     auto borrow_mutable(DeclarativeBindingPosition position) -> Value * {
         const auto *binding = direct_binding(position);
         return binding && binding->mutable_ ? &bindings_[position.index_].value : nullptr;

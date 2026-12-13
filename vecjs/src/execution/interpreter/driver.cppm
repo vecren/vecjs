@@ -56,17 +56,23 @@ class InterpreterExecution {
         frames_.emplace_back(ClassExecution(rstd::move(request)), depth);
     }
     void discard_top() { frames_.truncate(frames_.len() - usize(1)); }
+    auto push_bytecode_request(bytecode::Execution &state, unsigned depth) -> bool {
+        if (state.has_binding())
+            push_binding(state.take_binding(), depth);
+        else if (state.has_class())
+            push_class(state.take_class(), depth);
+        else
+            return false;
+        return true;
+    }
+
     template <class Context> auto advance(Context &context) -> Result<rstd::empty, Diagnostic> {
         auto &frame = frames_[frames_.len() - usize(1)];
         if (frame.state.is_Bytecode()) {
             auto &state = frame.state.as_Bytecode().value;
             if constexpr (requires { context.advance_bytecode(state); }) {
                 auto result = rstd_try(context.advance_bytecode(state));
-                if (state.has_binding()) {
-                    push_binding(state.take_binding(), frame.outer_depth);
-                } else if (state.has_class()) {
-                    push_class(state.take_class(), frame.outer_depth);
-                } else if (!state.suspended()) {
+                if (!push_bytecode_request(state, frame.outer_depth) && !state.suspended()) {
                     completion_ = rstd::move(result);
                     rstd_assert(frames_.len() == usize(1));
                     discard_top();
@@ -167,6 +173,7 @@ class InterpreterExecution {
   public:
     explicit InterpreterExecution(bytecode::Execution state) : statements_(true) {
         frames_.emplace_back(rstd::move(state));
+        push_bytecode_request(frames_[usize()].state.as_Bytecode().value, 0);
     }
     explicit InterpreterExecution(ClassExecution state) : statements_(true) {
         frames_.emplace_back(rstd::move(state));
