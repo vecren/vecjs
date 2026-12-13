@@ -22,14 +22,15 @@ struct SharedArrayBufferSnapshot {
 class SharedArrayBufferData {
     struct WaitRecord {
         usize offset;
-        AtomicWaitStatus status{AtomicWaitStatus::Waiting};
+        // Access is serialized by the shared buffer's State mutex.
+        mutable AtomicWaitStatus status{AtomicWaitStatus::Waiting};
         Instant start{Instant::now()};
         Option<Duration> timeout;
         Condvar notification;
         Option<AtomicWaitTarget> target;
 
-        WaitRecord(usize position, Option<Duration> duration)
-            : offset(position), timeout(duration) {}
+        WaitRecord(usize position, Option<Duration> duration, Option<AtomicWaitTarget> receiver)
+            : offset(position), timeout(duration), target(rstd::move(receiver)) {}
         auto expired() const -> bool { return timeout.is_some() && start.elapsed() >= *timeout; }
         auto event() const -> AgentEvent { return AgentEvent::WaitResolved(target->token, status); }
         void publish() const {
@@ -211,8 +212,7 @@ class SharedArrayBufferData {
         auto state = storage_->lock_mut().unwrap();
         if (!state->contains(offset, width))
             return None<WaitHandle>();
-        auto record = Waiter::make(offset, timeout);
-        record->target = rstd::move(target);
+        auto record = Waiter::make(offset, timeout, rstd::move(target));
         auto value = state->bytes.read_bits(offset, width, little_endian).unwrap();
         auto mask = width == 8 ? ~rstd::uint64_t(0) : rstd::uint64_t(0xffffffff);
         if (value != (expected & mask)) {
