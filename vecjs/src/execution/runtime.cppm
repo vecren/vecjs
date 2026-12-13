@@ -534,7 +534,7 @@ class Runtime {
         }
     }
     auto type_error(ref<str> message) -> Completion {
-        return binding_error({BindingFailureKind::TypeError, JsString{}, message});
+        return intrinsic_error(realm().type_error_prototype(), message);
     }
     auto range_error(ref<str> message) -> Completion {
         return intrinsic_error(realm().range_error_prototype(), message);
