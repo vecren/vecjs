@@ -80,19 +80,65 @@ inline auto primitive_constructor_value(NativeFunction function, const Value *fi
     return result;
 }
 
+// Only non-reentrant operations can consume a borrowed argument and receiver.
+template <class Enter>
+[[gnu::always_inline]] auto try_unary_into(Value &result, NativeFunction function,
+                                           const Value &receiver, const Value &input, bool append,
+                                           Enter &&enter, bool *malformed) -> bool {
+    if (append && function != NativeFunction::StringSubstring)
+        return false;
+    switch (function) {
+    case NativeFunction::Number:
+    case NativeFunction::String:
+    case NativeFunction::Boolean:
+        if (!accepts_primitive_constructor(function, &input, false))
+            return false;
+        return enter(0, [&] { write_primitive_constructor(result, function, &input); });
+    case NativeFunction::StringSubstring:
+        if (!receiver.is_String() || !input.is_Number())
+            return false;
+        return enter(0, [&] {
+            const auto &value = receiver.as_String().value;
+            string::with_substring(
+                value, input.as_Number().value, number::infinity(), [&](usize start, usize finish) {
+                    if (append)
+                        result.as_String().value.append_substring(value, start, finish);
+                    else
+                        result.replace_String(value.substring(start, finish));
+                });
+        });
+    case NativeFunction::StringFromCharCode:
+        if (!input.is_Number())
+            return false;
+        return enter(1, [&] {
+            result.replace_String(string_factory::from_char_code(input.as_Number().value));
+        });
+    case NativeFunction::EncodeURI:
+    case NativeFunction::EncodeURIComponent:
+    case NativeFunction::DecodeURI:
+    case NativeFunction::DecodeURIComponent:
+        if (!malformed || !input.is_String())
+            return false;
+        return enter(
+            0, [&] { *malformed = !uri::convert_into(result, function, input.as_String().value); });
+    default:
+        return false;
+    }
+}
+
 // Matched signatures cannot invoke user code. The caller enters before executing the kernel.
 template <class Enter, class Fallback, class Finish>
+[[gnu::always_inline]]
 auto invoke_primitive_into(Value &result, NativeFunction function, const Value &receiver,
                            slice<Value> args, Span span, Enter &&enter, Fallback &&fallback,
-                           Finish finish)
-    -> Result<decltype(finish()), Diagnostic> {
+                           Finish finish) -> Result<decltype(finish()), Diagnostic> {
     const auto *first = args.is_empty() ? nullptr : &args[usize()];
     switch (function) {
     case NativeFunction::Boolean:
     case NativeFunction::Number:
     case NativeFunction::String:
         if (accepts_primitive_constructor(function, first, false))
-            return enter([&](auto &) {
+            return enter([&] [[gnu::always_inline]] (auto &) {
                 write_primitive_constructor(result, function, first);
                 return Ok(finish());
             });
@@ -111,14 +157,11 @@ auto invoke_primitive_into(Value &result, NativeFunction function, const Value &
         const auto *last = args.len() < usize(2) ? nullptr : &args[usize(1)];
         if (receiver.is_String() && (!first || first->is_Number() || first->is_Undefined()) &&
             (!last || last->is_Number() || last->is_Undefined())) {
-            return enter([&](auto &) {
+            return enter([&] [[gnu::always_inline]] (auto &) {
                 const auto &input = receiver.as_String().value;
-                const auto start = first && first->is_Number()
-                                       ? number::to_integer(first->as_Number().value)
-                                       : 0;
-                const auto end = last && last->is_Number()
-                                     ? number::to_integer(last->as_Number().value)
-                                     : static_cast<double>(input.length().to_primitive());
+                const auto start = first && first->is_Number() ? first->as_Number().value : 0;
+                const auto end =
+                    last && last->is_Number() ? last->as_Number().value : number::infinity();
                 result.replace_String(string::substring(input, start, end));
                 return Ok(finish());
             });
@@ -131,10 +174,8 @@ auto invoke_primitive_into(Value &result, NativeFunction function, const Value &
     case NativeFunction::DecodeURIComponent:
         if (first && first->is_String())
             return enter([&](auto &context) -> Result<decltype(finish()), Diagnostic> {
-                auto converted = uri::convert(function, first->as_String().value);
-                if (converted.is_err())
-                    return Ok(context.uri_error("URI malformed"_str));
-                result.replace_String(rstd::move(converted).unwrap());
+                if (!uri::convert_into(result, function, first->as_String().value))
+                    return Ok(uri::malformed(context));
                 return Ok(finish());
             });
         break;

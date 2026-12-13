@@ -316,6 +316,11 @@ class BindingExecution {
     }
 
   public:
+    // A simple parameter visits Enter, ReferenceAfter, Read, ValueReady and Apply.
+    // Evaluating its identifier performs one expression step and one local lookup.
+    static constexpr unsigned simple_parameter_steps = 5 + 1 + 1;
+    static constexpr unsigned simple_parameter_depth = 2;
+
     explicit BindingExecution(BindingRequest request)
         : script_(rstd::move(request.script)), context_(rstd::move(request.context)),
           initialize_(request.initialize) {

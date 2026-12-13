@@ -33,6 +33,9 @@ class Parser {
     usize yields_{};
     usize awaits_{};
     usize await_identifiers_{};
+    usize arguments_references_{};
+    JsString arguments_name_{JsString::from_utf8("arguments"_str)};
+    JsString eval_name_{JsString::from_utf8("eval"_str)};
     bool allow_in_{true};
     bool type_angles_{};
     Option<Span> legacy_;
@@ -112,7 +115,7 @@ class Parser {
     }
     auto word(ref<str> name) const -> bool {
         return current_.data.is_Identifier() &&
-               current_.data.as_Identifier().value == JsString::from_utf8(name);
+               current_.data.as_Identifier().value.equals_ascii(name);
     }
     auto peek_token(LexicalGoal goal = LexicalGoal::Div) -> Result<const Token *, Diagnostic> {
         if (lookahead_.is_none())
@@ -134,7 +137,7 @@ class Parser {
             "with"_str,
         };
         for (auto name : reserved)
-            if (word == JsString::from_utf8(name))
+            if (word.equals_ascii(name))
                 return true;
         return false;
     }
@@ -143,7 +146,7 @@ class Parser {
             "implements"_str, "interface"_str, "let"_str,    "package"_str, "private"_str,
             "protected"_str,  "public"_str,    "static"_str, "yield"_str};
         for (auto name : strict_reserved)
-            if (word == JsString::from_utf8(name))
+            if (word.equals_ascii(name))
                 return true;
         return false;
     }
@@ -177,8 +180,8 @@ class Parser {
         if (!data.is_Identifier())
             return Err(Diagnostic{DiagnosticKind::SyntaxError, script_.expression(id).span,
                                   "invalid assignment target"_str});
-        if (strict_ && (data.as_Identifier().name == JsString::from_utf8("eval"_str) ||
-                        data.as_Identifier().name == JsString::from_utf8("arguments"_str)))
+        if (strict_ && (data.as_Identifier().name == eval_name_ ||
+                        data.as_Identifier().name == arguments_name_))
             return Err(Diagnostic{DiagnosticKind::SyntaxError, script_.expression(id).span,
                                   "invalid strict assignment target"_str});
         return Ok(rstd::empty{});
@@ -303,9 +306,8 @@ class Parser {
                 (yield_reserved_ && name.name == JsString::from_utf8("yield"_str)) ||
                 (await_reserved_ && name.name == JsString::from_utf8("await"_str)) ||
                 (lexical && name.name == JsString::from_utf8("let"_str)) ||
-                (strict_ &&
-                 (strict_reserved_word(name.name) || name.name == JsString::from_utf8("eval"_str) ||
-                  name.name == JsString::from_utf8("arguments"_str))))
+                (strict_ && (strict_reserved_word(name.name) || name.name == eval_name_ ||
+                             name.name == arguments_name_)))
                 return Err(Diagnostic{DiagnosticKind::SyntaxError, name.span,
                                       "invalid binding identifier"_str});
         return Ok(rstd::empty{});
@@ -521,6 +523,11 @@ class Parser {
         return Ok(true);
     }
     auto add(usize begin, ExpressionData data) -> ExpressionId {
+        if (data.is_Identifier()) {
+            const auto &name = data.as_Identifier().name;
+            if (name == arguments_name_ || name == eval_name_)
+                ++arguments_references_;
+        }
         auto id = ExpressionId{script_.data_.get()->expressions.len()};
         script_.data_.get()->expressions.push(Expression{{begin, previous_end_}, rstd::move(data)});
         return id;
@@ -591,6 +598,8 @@ class Parser {
                        Vec<Parameter> parameters, bool simple,
                        Option<FunctionBounds> bounds = None()) -> Result<FunctionId, Diagnostic> {
         auto function_scope = scope_;
+        // Nested arrows and direct eval can observe an enclosing arguments binding.
+        const auto references = arguments_references_;
         Vec<StatementId> body;
         bool own_strict = false;
         if (is_arrow(kind) && !is(Punctuator::LeftBrace)) {
@@ -618,8 +627,7 @@ class Parser {
             return Err(Diagnostic{DiagnosticKind::SyntaxError, span,
                                   "strict directive with non-simple parameters"_str});
         auto invalid_name = [&](const JsString &value) {
-            return strict_reserved_word(value) || value == JsString::from_utf8("eval"_str) ||
-                   value == JsString::from_utf8("arguments"_str);
+            return strict_reserved_word(value) || value == eval_name_ || value == arguments_name_;
         };
         if (strict_ && name.is_some() && invalid_name(*name))
             return Err(
@@ -648,9 +656,18 @@ class Parser {
             }
         }
         auto id = FunctionId{script_.data_->functions.len()};
-        script_.data_.get()->functions.push(FunctionInfo{
-            span, rstd::move(name), rstd::move(parameters), function_scope, rstd::move(body),
-            strict_, simple, kind, has_parameter_expressions, rstd::move(parameter_names)});
+        FunctionInfo info{span,
+                          rstd::move(name),
+                          rstd::move(parameters),
+                          function_scope,
+                          rstd::move(body),
+                          strict_,
+                          simple,
+                          kind,
+                          has_parameter_expressions,
+                          rstd::move(parameter_names)};
+        info.may_use_arguments = !simple || arguments_references_ != references;
+        script_.data_.get()->functions.push(rstd::move(info));
         return Ok(rstd::move(id));
     }
     auto rest_parameter() -> Result<Parameter, Diagnostic> {
@@ -1160,7 +1177,7 @@ class Parser {
         } else {
             if (name.identifier.is_none() || reserved_word(*name.identifier) ||
                 (strict_ && strict_reserved_word(*name.identifier)) ||
-                (!arguments_allowed_ && *name.identifier == JsString::from_utf8("arguments"_str)) ||
+                (!arguments_allowed_ && *name.identifier == arguments_name_) ||
                 (await_reserved_ && *name.identifier == JsString::from_utf8("await"_str)) ||
                 (yield_reserved_ && *name.identifier == JsString::from_utf8("yield"_str)))
                 return Err(error("invalid shorthand property"_str));
@@ -2216,8 +2233,7 @@ class Parser {
                         auto source = imported;
                         if (reserved_word(imported) || strict_reserved_word(imported) ||
                             imported == JsString::from_utf8("await"_str) ||
-                            imported == JsString::from_utf8("eval"_str) ||
-                            imported == JsString::from_utf8("arguments"_str))
+                            imported == eval_name_ || imported == arguments_name_)
                             return Err(error("invalid local import name"_str));
                         declare(imported, imported_span, DeclarationKind::Import);
                         entries.push(ImportEntry{usize(), ImportNameKind::Named, rstd::move(source),

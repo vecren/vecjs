@@ -34,8 +34,16 @@ using liunicode::uppercase;
 using liunicode::combining_class;
 using liunicode::decomposition;
 using liunicode::composition;
-auto identifier_start(unsigned cp) -> bool { return cp == '$' || cp == '_' || liunicode::id_start(cp); }
-auto identifier_continue(unsigned cp) -> bool { return cp == '$' || cp == '_' || cp == 0x200c || cp == 0x200d || liunicode::id_continue(cp); }
+auto identifier_start(unsigned cp) -> bool {
+    if (cp < 128)
+        return cp == '$' || cp == '_' || rstd::ascii::is_alpha(u8(cp));
+    return liunicode::id_start(cp);
+}
+auto identifier_continue(unsigned cp) -> bool {
+    if (cp < 128)
+        return identifier_start(cp) || rstd::ascii::is_digit(u8(cp));
+    return cp == 0x200c || cp == 0x200d || liunicode::id_continue(cp);
+}
 struct RegExpProperty {
     liunicode::Property value{};
     bool strings{};

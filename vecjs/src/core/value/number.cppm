@@ -245,6 +245,17 @@ auto exponentiate(double base, double exponent) -> double {
         return nan();
     if ((base == 1 || base == -1) && power.is_infinite())
         return nan();
+    if (exponent == 1)
+        return base;
+    // A normal power of two with an integral exponent needs no significand rounding.
+    const auto bits = value.to_bits().to_primitive();
+    if ((bits & 0x800fffffffffffffull) == 0 && bits && bits < 0x7ff0000000000000ull &&
+        exponent >= -1023 && exponent <= 1023) {
+        const int n = static_cast<int>(exponent);
+        const int encoded = (static_cast<int>(bits >> 52) - 1023) * n + 1023;
+        if (n == exponent && encoded > 0 && encoded < 2047)
+            return f64::from_bits(u64(rstd::uint64_t(encoded) << 52)).to_primitive();
+    }
     return value.powf(power).to_primitive();
 }
 

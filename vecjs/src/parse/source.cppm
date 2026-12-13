@@ -58,10 +58,7 @@ class Source {
 
     auto slice(Span span) const -> JsString {
         rstd_assert(span.begin <= span.end && span.end <= text_.length());
-        Vec<u16> units;
-        for (auto i = span.begin; i < span.end; ++i)
-            units.push(text_.at(i));
-        return JsString::from_units(rstd::move(units));
+        return text_.substring(span.begin, span.end);
     }
 };
 

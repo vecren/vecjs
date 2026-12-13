@@ -61,6 +61,12 @@ class RealmRecord {
     Root date_prototype_;
     Root string_prototype_;
     Root symbol_prototype_;
+    // The corresponding roots keep these intrinsic objects alive for the realm's lifetime.
+    ObjectId boolean_prototype_id_{id(boolean_prototype_)};
+    ObjectId number_prototype_id_{id(number_prototype_)};
+    ObjectId bigint_prototype_id_{id(bigint_prototype_)};
+    ObjectId string_prototype_id_{id(string_prototype_)};
+    ObjectId symbol_prototype_id_{id(symbol_prototype_)};
     Root iterator_prototype_;
     Root generator_function_prototype_;
     Root async_function_prototype_;
@@ -135,15 +141,15 @@ class RealmRecord {
     auto primitive_prototype(Value::Tag tag) const -> ObjectId {
         switch (tag) {
         case Value::Tag::Boolean:
-            return id(boolean_prototype_);
+            return boolean_prototype_id_;
         case Value::Tag::Number:
-            return id(number_prototype_);
+            return number_prototype_id_;
         case Value::Tag::BigInt:
-            return id(bigint_prototype_);
+            return bigint_prototype_id_;
         case Value::Tag::String:
-            return id(string_prototype_);
+            return string_prototype_id_;
         case Value::Tag::Symbol:
-            return id(symbol_prototype_);
+            return symbol_prototype_id_;
         default:
             rstd::unreachable();
         }

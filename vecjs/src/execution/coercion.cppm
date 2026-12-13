@@ -145,6 +145,8 @@ auto to_string(Context &context, Value input, Span span) -> Result<Completion, D
 }
 template <class Context>
 auto to_property_key(Context &context, Value input, Span span) -> Result<Completion, Diagnostic> {
+    if (PropertyKey::accepts(input))
+        return Ok(Completion::normal(rstd::move(input)));
     auto value = rstd_try(to_primitive(context, rstd::move(input), Hint::String, span));
     if (value.abrupt() || value.value()->is_Symbol())
         return Ok(rstd::move(value));

@@ -20,10 +20,29 @@ class RootedExecutionContext {
     ObjectId ordinary_function_{};
     friend class Runtime;
 
+    RootedExecutionContext(EnvironmentRoot lexical, Option<EnvironmentRoot> variable,
+                           const PrivateEnvironment &private_environment, bool strict,
+                           GeneratorKind kind, const Option<ScriptOrModule> &script,
+                           Option<RealmId> realm)
+        : lexical_(rstd::move(lexical)), variable_(rstd::move(variable)),
+          private_(private_environment), strict_(strict), generator_kind_(kind),
+          active_script_(script.is_some() ? Some(ScriptOrModule(*script)) : None<ScriptOrModule>()),
+          realm_(realm) {}
+
+    auto duplicate() const -> RootedExecutionContext {
+        auto variable =
+            variable_.is_some() ? Some(EnvironmentRoot(*variable_)) : None<EnvironmentRoot>();
+        return RootedExecutionContext(EnvironmentRoot(lexical_), rstd::move(variable), private_,
+                                      strict_, generator_kind_, active_script_, realm_);
+    }
+
     // The heap resolves the complete object id before this check. Callable metadata is immutable.
+    inline auto matches_function(const ObjectId &id) const -> bool {
+        return ordinary_function_ == id;
+    }
     inline auto matches_function(const ObjectId &id, const FunctionCode &code,
                                  RealmId realm, bool strict) -> bool {
-        if (ordinary_function_ == id)
+        if (matches_function(id))
             return true;
         if (!matches_ordinary_call(code.environment, realm, strict, code.private_environment,
                                    code.script_or_module))
@@ -49,14 +68,9 @@ class RootedExecutionContext {
         Option<EnvironmentRoot> variable;
         if (context.variable.is_some())
             variable = Some(rstd_try(heap.root(*context.variable)));
-        RootedExecutionContext result(rstd::move(lexical), context.realm);
-        result.variable_ = rstd::move(variable);
-        result.private_ = context.private_environment;
-        result.strict_ = context.strict;
-        result.generator_kind_ = context.generator_kind;
-        if (context.active_script.is_some())
-            result.active_script_ = Some(ScriptOrModule(*context.active_script));
-        return Ok(rstd::move(result));
+        return Ok(RootedExecutionContext(
+            rstd::move(lexical), rstd::move(variable), context.private_environment, context.strict,
+            context.generator_kind, context.active_script, context.realm));
     }
     auto snapshot() const -> ExecutionContext {
         return {lexical_.value(),

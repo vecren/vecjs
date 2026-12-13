@@ -129,30 +129,38 @@ class Lexer {
         auto begin = cursor_.position();
         if (private_name)
             take();
+        const auto start = cursor_.position();
         Vec<u16> value;
         bool escaped = false, first = true;
         for (;;) {
             unsigned point = cp();
             if (point == '\\') {
+                if (!escaped)
+                    value.extend_from_slice(
+                        source_.text().units().subslice(start, cursor_.position() - start));
                 take();
                 auto parsed = unicode_escape();
                 if (parsed.is_err())
                     return Err(parsed.unwrap_err());
                 point = parsed.unwrap();
+                if (!(first ? unicode::identifier_start(point)
+                            : unicode::identifier_continue(point)))
+                    return Err(error(begin, "invalid identifier escape"_str));
                 escaped = true;
             } else if (!(first ? unicode::identifier_start(point)
                                : unicode::identifier_continue(point))) {
                 break;
-            } else
-                take_cp();
-            if (!(first ? unicode::identifier_start(point) : unicode::identifier_continue(point)))
-                return Err(error(begin, "invalid identifier escape"_str));
-            append(value, point);
+            } else {
+                (void)cursor_.advance(usize(point > 0xffff ? 2 : 1));
+            }
+            if (escaped)
+                append(value, point);
             first = false;
         }
         if (first)
             return Err(error(begin, "expected identifier"_str));
-        auto text = JsString::from_units(rstd::move(value));
+        auto text = escaped ? JsString::from_units(rstd::move(value))
+                            : source_.slice({start, cursor_.position()});
         if (private_name)
             return Ok(TokenData::PrivateIdentifier(rstd::move(text)));
         return Ok(TokenData::Identifier(rstd::move(text), escaped));
@@ -629,17 +637,32 @@ auto vecjs::Lexer::punctuator() -> Result<TokenData, Diagnostic> {
         {":"_str, Punctuator::Colon},
         {"="_str, Punctuator::Assign},
     };
-    for (const auto &entry : entries) {
-        bool matches = true;
-        if (entry.kind == Punctuator::OptionalChain && peek_digit(10, 2).is_some())
-            continue;
-        for (usize i{}; i < entry.text.size(); ++i)
-            if (peek(static_cast<unsigned>(i.to_primitive())) != entry.text[i].to_primitive())
-                matches = false;
-        if (matches) {
-            (void)cursor_.advance(entry.text.size());
-            return Ok(TokenData::Punctuator(entry.kind));
+    static constexpr auto by_initial = [] {
+        constexpr auto count = sizeof(entries) / sizeof(entries[0]);
+        struct Index {
+            unsigned first[128]{};
+            unsigned next[count]{};
+        } index;
+        // Build one-based chains in reverse to keep longer spellings first.
+        for (auto i = count; i; --i) {
+            const auto initial = entries[i - 1].text[usize()].to_primitive();
+            index.next[i - 1] = index.first[initial];
+            index.first[initial] = static_cast<unsigned>(i);
         }
+        return index;
+    }();
+    const auto initial = peek();
+    for (auto i = initial < 128 ? by_initial.first[initial] : 0; i; i = by_initial.next[i - 1]) {
+        const auto &entry = entries[i - 1];
+        const auto length = entry.text.size();
+        usize n(1);
+        while (n < length &&
+               peek(static_cast<unsigned>(n.to_primitive())) == entry.text[n].to_primitive())
+            ++n;
+        if (n != length || (entry.kind == Punctuator::OptionalChain && peek_digit(10, 2).is_some()))
+            continue;
+        (void)cursor_.advance(length);
+        return Ok(TokenData::Punctuator(entry.kind));
     }
     auto begin = cursor_.position();
     take();

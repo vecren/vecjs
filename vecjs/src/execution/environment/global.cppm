@@ -326,6 +326,22 @@ class GlobalEnvironment {
         steps += 5;
         return heap_.try_update_number(Heap::GlobalBinding{object_, binding.global_.slot()}, apply);
     }
+    template <class Charge>
+    auto try_store_in_scope(const BindingScope &start, const IndexedBinding &binding,
+                            const Value &value, Charge charge) -> bool {
+        const auto &link = binding.environment_;
+        if (!link.matches(start))
+            return false;
+        if (link.binding.is_some())
+            return heap_
+                .write_direct_binding(*link.binding, value, [&] { return charge(link.steps); })
+                .unwrap();
+        // Global resolution and SetMutableBinding cost 1 + 2.
+        return heap_
+            .write_direct_binding(Heap::GlobalBinding{object_, binding.global_.slot()}, value,
+                                  [&] { return charge(link.steps + 3); })
+            .unwrap();
+    }
     template <class Context>
     auto try_prepare_in_scope(Context &context, const BindingScope &start,
                               const IndexedBinding &binding) -> Option<BindingTarget> {

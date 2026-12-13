@@ -22,6 +22,17 @@ class InterpreterExecution {
     struct Frame {
         State state;
         unsigned outer_depth{};
+
+        explicit Frame(bytecode::Execution &&execution)
+            : state(State::Bytecode(rstd::move(execution))) {}
+        explicit Frame(StatementExecution &&execution)
+            : state(State::Statement(rstd::move(execution))) {}
+        explicit Frame(ExpressionExecution &&execution, unsigned depth = 0)
+            : state(State::Expression(rstd::move(execution))), outer_depth(depth) {}
+        explicit Frame(BindingExecution &&execution, unsigned depth = 0)
+            : state(State::Binding(rstd::move(execution))), outer_depth(depth) {}
+        explicit Frame(ClassExecution &&execution, unsigned depth = 0)
+            : state(State::Class(rstd::move(execution))), outer_depth(depth) {}
     };
     Vec<Frame> frames_;
     Completion completion_{Completion::normal()};
@@ -33,18 +44,18 @@ class InterpreterExecution {
     bool running_{};
 
     void push_expression(ExpressionRequest request, unsigned depth) {
-        frames_.push(Frame{
-            State::Expression(ExpressionExecution(rstd::move(request.script), request.expression,
-                                                  rstd::move(request.context), request.mode,
-                                                  rstd::move(request.name), request.function)),
-            depth});
+        frames_.emplace_back(ExpressionExecution(rstd::move(request.script), request.expression,
+                                                 rstd::move(request.context), request.mode,
+                                                 rstd::move(request.name), request.function),
+                             depth);
     }
     void push_binding(BindingRequest request, unsigned depth) {
-        frames_.push(Frame{State::Binding(BindingExecution(rstd::move(request))), depth});
+        frames_.emplace_back(BindingExecution(rstd::move(request)), depth);
     }
     void push_class(ClassRequest request, unsigned depth) {
-        frames_.push(Frame{State::Class(ClassExecution(rstd::move(request))), depth});
+        frames_.emplace_back(ClassExecution(rstd::move(request)), depth);
     }
+    void discard_top() { frames_.truncate(frames_.len() - usize(1)); }
     template <class Context> auto advance(Context &context) -> Result<rstd::empty, Diagnostic> {
         auto &frame = frames_[frames_.len() - usize(1)];
         if (frame.state.is_Bytecode()) {
@@ -58,7 +69,7 @@ class InterpreterExecution {
                 } else if (!state.suspended()) {
                     completion_ = rstd::move(result);
                     rstd_assert(frames_.len() == usize(1));
-                    (void)frames_.pop().unwrap();
+                    discard_top();
                 }
             } else
                 return Err(Diagnostic{
@@ -68,7 +79,7 @@ class InterpreterExecution {
             if (rstd_try(state.step(context, frame.outer_depth))) {
                 completion_ = rstd::move(state).take_completion();
                 rstd_assert(frames_.len() == usize(1));
-                (void)frames_.pop().unwrap();
+                discard_top();
             } else if (state.has_expression()) {
                 auto depth = frame.outer_depth + state.logical_depth();
                 push_expression(state.take_expression(), depth);
@@ -90,7 +101,7 @@ class InterpreterExecution {
                     return Ok(rstd::empty{});
                 }
                 auto result = rstd::move(state).take_result();
-                (void)frames_.pop().unwrap();
+                discard_top();
                 if (frames_.is_empty())
                     operand_ = rstd::move(result);
                 else {
@@ -113,7 +124,7 @@ class InterpreterExecution {
             auto &state = frame.state.as_Binding().value;
             if (rstd_try(state.step(context, frame.outer_depth))) {
                 auto result = rstd::move(state).take_completion();
-                (void)frames_.pop().unwrap();
+                discard_top();
                 if (frames_.is_empty())
                     completion_ = rstd::move(result);
                 else {
@@ -133,7 +144,7 @@ class InterpreterExecution {
             auto &state = frame.state.as_Class().value;
             if (rstd_try(state.step(context, frame.outer_depth))) {
                 auto result = rstd::move(state).take_completion();
-                (void)frames_.pop().unwrap();
+                discard_top();
                 if (frames_.is_empty())
                     completion_ = rstd::move(result);
                 else {
@@ -155,19 +166,19 @@ class InterpreterExecution {
 
   public:
     explicit InterpreterExecution(bytecode::Execution state) : statements_(true) {
-        frames_.push(Frame{State::Bytecode(rstd::move(state))});
+        frames_.emplace_back(rstd::move(state));
     }
     explicit InterpreterExecution(ClassExecution state) : statements_(true) {
-        frames_.push(Frame{State::Class(rstd::move(state))});
+        frames_.emplace_back(rstd::move(state));
     }
     explicit InterpreterExecution(StatementExecution state) : statements_(true) {
-        frames_.push(Frame{State::Statement(rstd::move(state))});
+        frames_.emplace_back(rstd::move(state));
     }
     explicit InterpreterExecution(BindingExecution state) : statements_(true) {
-        frames_.push(Frame{State::Binding(rstd::move(state))});
+        frames_.emplace_back(rstd::move(state));
     }
     explicit InterpreterExecution(ExpressionExecution state) {
-        frames_.push(Frame{State::Expression(rstd::move(state))});
+        frames_.emplace_back(rstd::move(state));
     }
     InterpreterExecution(InterpreterExecution &&other)
         : frames_(rstd::move(other.frames_)), completion_(rstd::move(other.completion_)),

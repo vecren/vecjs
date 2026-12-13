@@ -89,16 +89,29 @@ class BinaryExpression {
     double result_{};
 
   public:
+    static inline auto pure(NumericBuiltin::Binary kernel) -> bool {
+        return kernel == number::exponentiate || kernel == atan2 || kernel == imul;
+    }
     inline auto evaluate(NumericBuiltin::Binary kernel, double left, double right) -> double {
-        if (kernel != number::exponentiate && kernel != atan2 && kernel != imul)
+        if (!pure(kernel))
             return kernel(left, right);
-        const auto x = f64(left).to_bits(), y = f64(right).to_bits();
-        if (kernel_ != kernel || x != x_ || y != y_) {
-            result_ = kernel(left, right);
-            kernel_ = kernel;
-            x_ = x;
-            y_ = y;
-        }
+        if (kernel_ == kernel)
+            return repeat(left, right);
+        kernel_ = kernel;
+        return compute(left, right);
+    }
+    inline auto repeat(double left, double right) -> double {
+        rstd_assert(kernel_);
+        if (f64(left).to_bits() == x_ && f64(right).to_bits() == y_)
+            return result_;
+        return compute(left, right);
+    }
+
+  private:
+    inline auto compute(double left, double right) -> double {
+        x_ = f64(left).to_bits();
+        y_ = f64(right).to_bits();
+        result_ = kernel_(left, right);
         return result_;
     }
 };

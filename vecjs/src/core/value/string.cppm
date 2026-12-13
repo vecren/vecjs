@@ -23,6 +23,19 @@ class JsString {
         unsigned length;
         u16 data[capacity];
 
+        [[gnu::always_inline]] static void copy(u16 *to, slice<u16> source) {
+            const auto size = source.len();
+            if (size == usize(1)) {
+                *to = *source.as_raw_ptr();
+            } else if (size == usize(2)) {
+                to[0] = source.as_raw_ptr()[0];
+                to[1] = source.as_raw_ptr()[1];
+            } else if (!source.is_empty()) {
+                rstd::slice_::copy_from_slice(rstd::mut_ref<u16[]>::from_raw_parts(to, size),
+                                              source);
+            }
+        }
+
       public:
         ShortUnits() : length(0) {}
 
@@ -33,16 +46,26 @@ class JsString {
             rstd_assert(length < capacity);
             data[length++] = unit;
         }
-        void extend_from_slice(slice<u16> source) {
+        [[gnu::always_inline]] void assign(slice<u16> prefix, slice<u16> suffix) {
+            const auto total = prefix.len() + suffix.len();
+            rstd_assert(total <= usize(capacity));
+            copy(data, prefix);
+            copy(data + prefix.len().to_primitive(), suffix);
+            length = static_cast<unsigned>(total.to_primitive());
+        }
+        [[gnu::always_inline]] void extend_from_slice(slice<u16> source) {
             rstd_assert(source.len() <= usize(capacity - length));
-            for (rstd::size_t i = 0; i < source.len().to_primitive(); ++i)
-                data[length + i] = source.as_raw_ptr()[i];
+            copy(data + length, source);
             length += static_cast<unsigned>(source.len().to_primitive());
         }
     };
     class Storage {
         RSTD_ENUM_DEFAULT(Storage, (Short), (Short, (ShortUnits units;)),
                           (Buffer, (Vec<u16> units;)))
+
+        Storage(slice<u16> prefix, slice<u16> suffix) : Storage() {
+            as_Short().units.assign(prefix, suffix);
+        }
     };
     template <class T> struct ShortAllocator {
         static constexpr unsigned capacity = 8;
@@ -102,10 +125,7 @@ class JsString {
             return from_buffer(join_buffer(prefix, suffix));
         JsString result;
         result.units_ = rstd::rc::allocate_make_rc<Storage, rstd::rc::StoragePolicy::Embed>(
-            ShortAllocator<Storage>{});
-        auto &units = result.units_.get()->as_Short().units;
-        units.extend_from_slice(prefix);
-        units.extend_from_slice(suffix);
+            ShortAllocator<Storage>{}, prefix, suffix);
         return result;
     }
 
@@ -122,15 +142,20 @@ class JsString {
     }
 
     static auto from_code_unit(u16 unit) -> JsString {
-        auto make = [&] { return from_slice(slice<u16>::from_raw_parts(&unit, usize(1))); };
-        auto index = unit.to_primitive();
-        if (index >= 128)
-            return make();
-        // Rc is thread-confined. Keep a reference so append always copies shared units.
-        static thread_local JsString ascii[128];
-        auto &entry = ascii[index];
-        if (!entry.units_)
-            entry = make();
+        static constexpr unsigned capacity = 128;
+        static thread_local JsString cache[capacity];
+        auto &entry = cache[unit.to_primitive() % capacity];
+        if (auto *storage = entry.units_.get()) {
+            auto &current = storage->as_Short().units.data[0];
+            if (current == unit)
+                return entry;
+            // Reuse only when no previously returned string shares the code unit.
+            if (entry.units_.is_unique()) {
+                current = unit;
+                return entry;
+            }
+        }
+        entry = from_slice(slice<u16>::from_raw_parts(&unit, usize(1)));
         return entry;
     }
 
@@ -159,7 +184,26 @@ class JsString {
         }
     }
 
+    auto equals_ascii(ref<str> text) const -> bool {
+        const auto input = units();
+        if (input.len() != text.len())
+            return false;
+        usize i{};
+        for (auto byte : text.bytes()) {
+            if (byte.to_primitive() >= 0x80 || input[i++].to_primitive() != byte.to_primitive())
+                return false;
+        }
+        return true;
+    }
+
     static auto from_utf8(ref<str> text) -> JsString {
+        // A UTF-8 byte count bounds the number of decoded UTF-16 code units.
+        if (text.len() <= usize(ShortUnits::capacity)) {
+            ShortUnits units;
+            for (auto cp : text.chars())
+                append_code_point(units, cp.to_primitive());
+            return from_slice(units.view());
+        }
         Vec<u16> units;
         for (auto cp : text.chars())
             append_code_point(units, cp.to_primitive());
@@ -337,26 +381,36 @@ class JsString {
         return concat_units(prefix, suffix);
     }
 
-    void append(const JsString &other) {
-        auto suffix = other.units();
+    [[gnu::always_inline]] void append(const JsString &other) {
+        append_slice(other, other.units());
+    }
+    [[gnu::always_inline]] void append_substring(const JsString &other, usize start, usize end) {
+        const auto input = other.units();
+        rstd_assert(start <= end && end <= input.len());
+        append_slice(other, input.subslice(start, end - start));
+    }
+
+  private:
+    void append_slice(const JsString &other, slice<u16> suffix) {
         if (suffix.is_empty())
             return;
-        auto prefix = units();
-        if (prefix.is_empty()) {
-            *this = other;
+        auto *storage = units_.get();
+        if (!storage) {
+            *this = suffix.len() == other.length() ? other : from_slice(suffix);
         } else if (this == &other || !units_.is_unique()) {
-            *this = concat_units(prefix, suffix);
-        } else {
-            auto &storage = *units_.get();
-            if (storage.is_Buffer())
-                storage.as_Buffer().units.extend_from_slice(suffix);
-            else if (prefix.len() + suffix.len() <= usize(ShortUnits::capacity))
-                storage.as_Short().units.extend_from_slice(suffix);
+            *this = concat_units(units(), suffix);
+        } else if (storage->is_Short()) {
+            auto &prefix = storage->as_Short().units;
+            if (suffix.len() <= usize(ShortUnits::capacity - prefix.length))
+                prefix.extend_from_slice(suffix);
             else
-                storage = Storage::Buffer(join_buffer(prefix, suffix));
+                *storage = Storage::Buffer(join_buffer(prefix.view(), suffix));
+        } else {
+            storage->as_Buffer().units.extend_from_slice(suffix);
         }
     }
 
+  public:
     // Host display replaces isolated surrogates; language values retain them.
     auto to_utf8_lossy() const -> String {
         String output;

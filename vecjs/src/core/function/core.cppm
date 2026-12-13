@@ -27,7 +27,7 @@ class ScriptBytecode {
     };
     struct Body {
         bool prepared{};
-        bool ordinary{};
+        bool prepared_entry{};
         bool strict{};
         bool lexical_this{};
         Option<Rc<bytecode::Code>> code;
@@ -35,15 +35,22 @@ class ScriptBytecode {
         void prepare(Option<Rc<bytecode::Code>> compiled, const FunctionInfo *function) {
             code = rstd::move(compiled);
             prepared = true;
-            if (!function || code.is_none() || (**code).needs_function_environment() ||
-                (**code).suspension_mode() != bytecode::SuspensionMode::None)
+            if (!function || code.is_none() ||
+                ((**code).needs_function_environment() && !function->simple_parameters))
                 return;
             const auto kind = function->kind;
             strict = function->strict;
             lexical_this = is_arrow(kind);
-            ordinary = kind == FunctionKind::Ordinary || kind == FunctionKind::Method ||
-                       kind == FunctionKind::Arrow || kind == FunctionKind::Getter ||
-                       kind == FunctionKind::Setter;
+            const auto mode = (**code).suspension_mode();
+            if (mode == bytecode::SuspensionMode::None) {
+                prepared_entry = kind == FunctionKind::Ordinary || kind == FunctionKind::Method ||
+                                 kind == FunctionKind::Arrow || kind == FunctionKind::Getter ||
+                                 kind == FunctionKind::Setter;
+            } else if (mode == bytecode::SuspensionMode::Yield) {
+                prepared_entry =
+                    (**code).needs_function_environment() &&
+                    (kind == FunctionKind::Generator || kind == FunctionKind::GeneratorMethod);
+            }
         }
 
         auto retain_code() const -> Option<Rc<bytecode::Code>> {
@@ -70,14 +77,19 @@ class ScriptBytecode {
         return optimize ? modes->optimized : modes->plain;
     }
 
+    static inline auto accepts_receiver(bool strict, bool lexical_this, const Value &receiver)
+        -> bool {
+        return strict || lexical_this || receiver.is_Object() || receiver.is_Null() ||
+               receiver.is_Undefined();
+    }
     inline auto retained_call(const Script &script, FunctionId function, bool optimize,
                               const Value &receiver) const -> PreparedCall {
         if (!script_.same_identity(script) || function.index >= functions_.len())
             return {};
         const auto &modes = functions_[function.index];
         const auto &body = optimize ? modes.optimized : modes.plain;
-        if (!body.ordinary || (!body.strict && !body.lexical_this && !receiver.is_Object() &&
-                               !receiver.is_Null() && !receiver.is_Undefined()))
+        if (!body.prepared_entry || (!optimize && (**body.code).needs_function_environment()) ||
+            !accepts_receiver(body.strict, body.lexical_this, receiver))
             return {};
         return {Rc<bytecode::Code>(*body.code), body.strict, body.lexical_this};
     }

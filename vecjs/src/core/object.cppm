@@ -34,8 +34,11 @@ class PropertyKey {
     PropertyKey() = default;
     PropertyKey(JsString value) : key_(PropertyKeyData::String(rstd::move(value))) {}
     PropertyKey(JsSymbol value) : key_(PropertyKeyData::Symbol(rstd::move(value))) {}
+    static auto accepts(const Value &value) -> bool {
+        return value.is_String() || value.is_Symbol();
+    }
     static auto from_value(const Value &value) -> PropertyKey {
-        rstd_assert(value.is_String() || value.is_Symbol());
+        rstd_assert(accepts(value));
         return value.is_String() ? PropertyKey(value.as_String().value)
                                  : PropertyKey(value.as_Symbol().value);
     }

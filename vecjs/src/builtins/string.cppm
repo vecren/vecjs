@@ -16,12 +16,15 @@ inline auto handles(NativeFunction function) -> bool {
 inline auto code_unit(double value) -> u16 {
     return u16(static_cast<rstd::uint16_t>(number::to_uint32(value)));
 }
+inline auto from_char_code(double value) -> JsString {
+    return JsString::from_code_unit(code_unit(value));
+}
 template <class Context, class Finish>
 auto with_char_codes(Context &context, slice<Value> args, Span span, Finish finish)
     -> Result<decltype(finish(JsString{})), Diagnostic> {
     if (args.len() == usize(1)) {
         rstd_try(context.tick(span));
-        return Ok(finish(JsString::from_code_unit(code_unit(args[usize()].as_Number().value))));
+        return Ok(finish(from_char_code(args[usize()].as_Number().value)));
     }
     auto text = rstd_try(JsString::from_bounded_units<Diagnostic>(
         args.len(), [&](auto &units) -> Result<rstd::empty, Diagnostic> {
@@ -139,15 +142,24 @@ auto require_global_regexp(Context &context, Value search, Span span)
     return normal(Value{});
 }
 inline auto clamp_index(double value, double length) -> usize {
-    return usize(static_cast<rstd::size_t>(value < 0 ? 0 : value > length ? length : value));
+    // Truncate only after clipping to the unsigned range. NaN maps to zero.
+    if (!(value > 0))
+        return usize();
+    return usize(static_cast<rstd::size_t>(value > length ? length : value));
 }
-inline auto substring(const JsString &value, double position, double end) -> JsString {
+template <class Emit>
+inline auto with_substring(const JsString &value, double position, double end, Emit emit) {
     const auto count = static_cast<double>(value.length().to_primitive());
     auto start = clamp_index(position, count);
     auto finish = clamp_index(end, count);
     if (finish < start)
         rstd::swap(start, finish);
-    return value.substring(start, finish);
+    return emit(start, finish);
+}
+inline auto substring(const JsString &value, double position, double end) -> JsString {
+    return with_substring(value, position, end, [&](usize start, usize finish) {
+        return value.substring(start, finish);
+    });
 }
 template <class Context>
 auto regexp_method(Context &context, Value receiver, Value pattern, WellKnownSymbol symbol,

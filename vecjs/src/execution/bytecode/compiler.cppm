@@ -333,13 +333,16 @@ class BodyCompiler {
     }
     auto member_operation(ExpressionId key, Span span, Op op) -> bool {
         const auto &literal = unwrap_parentheses(key);
-        if ((op == Op::LoadProperty || op == Op::LoadPropertyForCall) &&
+        if ((op == Op::LoadProperty || op == Op::LoadPropertyForCall ||
+             op == Op::ResolveProperty) &&
             literal.data.is_Literal() && literal.data.as_Literal().value.is_String()) {
             const auto index = named_properties_.len();
             named_properties_.push(
                 NamedProperty{literal.data.as_Literal().value.as_String().value, span});
-            emit(op == Op::LoadProperty ? Op::LoadNamedProperty : Op::LoadNamedPropertyForCall,
-                 literal.span, index);
+            const auto named = op == Op::ResolveProperty ? Op::ResolveNamedProperty
+                               : op == Op::LoadProperty  ? Op::LoadNamedProperty
+                                                         : Op::LoadNamedPropertyForCall;
+            emit(named, literal.span, index);
             return true;
         }
         if (!expression(key))

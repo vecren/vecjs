@@ -271,6 +271,7 @@ struct FunctionInfo {
     Vec<BoundName> parameter_names;
     Option<ExpressionId> initializer{};
     Vec<TailCallSite> tail_calls{};
+    bool may_use_arguments{true};
 };
 
 class ClassElementName {

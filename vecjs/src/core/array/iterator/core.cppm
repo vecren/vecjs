@@ -12,14 +12,8 @@ using namespace rstd::literals;
 
 export namespace vecjs::iteration {
 inline auto result(Heap &heap, ObjectId prototype, Value value, bool done) -> Completion {
-    auto retained = heap.root(value).unwrap();
-    auto object = heap.make_object(Some(prototype)).unwrap();
-    auto id = object.value().as_Object().id;
-    (void)heap.define_data_property(id, {JsString::from_utf8("value"_str), rstd::move(value)})
-        .unwrap();
-    (void)heap.define_data_property(id, {JsString::from_utf8("done"_str), Value::Boolean(done)})
-        .unwrap();
-    return Completion::normal(object.value());
+    return Completion::normal(
+        heap.make_iterator_result(prototype, rstd::move(value), done).unwrap());
 }
 struct Record {
     Root iterator;

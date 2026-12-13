@@ -71,19 +71,30 @@ inline auto encode(const JsString &input, bool component) -> Result<JsString, Er
 }
 } // namespace vecjs::uri
 namespace vecjs::uri {
+struct HexDigits {
+    rstd::uint8_t values[128]{};
+
+    constexpr HexDigits() {
+        for (unsigned i = 0; i < 128; ++i) {
+            const auto digit = digit_value(u8(static_cast<rstd::uint8_t>(i)), u8(16));
+            values[i] = digit.is_some() ? (*digit).to_primitive() : 0xff;
+        }
+    }
+};
 inline auto read_octet(slice<u16> input, usize &i) -> Result<unsigned, Error> {
+    static constexpr HexDigits digits{};
     if (i >= input.len() || input.len() - i < usize(3) || input[i] != u16('%'))
         return Err(Error::Malformed);
-    auto high = rstd::try_from<u8>(input[i + usize(1)]).ok().and_then([](u8 byte) {
-        return digit_value(byte, u8(16));
-    });
-    auto low = rstd::try_from<u8>(input[i + usize(2)]).ok().and_then([](u8 byte) {
-        return digit_value(byte, u8(16));
-    });
-    if (high.is_none() || low.is_none())
+    const auto first = input[i + usize(1)].to_primitive();
+    const auto second = input[i + usize(2)].to_primitive();
+    if ((first | second) >= 128)
+        return Err(Error::Malformed);
+    const auto high = digits.values[first];
+    const auto low = digits.values[second];
+    if ((high | low) >= 16)
         return Err(Error::Malformed);
     i += usize(3);
-    return Ok(static_cast<unsigned>((high->to_primitive() << 4) | low->to_primitive()));
+    return Ok(static_cast<unsigned>((high << 4) | low));
 }
 inline auto decode_into(slice<u16> input, bool component, auto &out) -> Result<rstd::empty, Error> {
     for (usize i{}; i < input.len();) {

@@ -128,7 +128,7 @@ struct IteratorHelperData {
 };
 enum class GeneratorStatus { SuspendedStart, SuspendedYield, Executing, Completed };
 struct GeneratorData {
-    Option<InterpreterExecution> execution;
+    Option<Box<InterpreterExecution>> execution;
     GeneratorStatus status{GeneratorStatus::SuspendedStart};
 };
 struct AsyncGeneratorRequest {
@@ -216,9 +216,8 @@ class PropertyLookup {
 class ObjectData {
     RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RegExp, (Rc<regexp::Program> value;)),
               (Ordinary), (Arguments), (Array, (usize dense_prefix;)), (Error),
-              (Boolean, (bool value;)),
-              (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
-              (ArrayBuffer, (ArrayBufferData value;)),
+              (Boolean, (bool value;)), (Number, (double value;)), (BigInt, (JsBigInt value;)),
+              (Date, (double value;)), (ArrayBuffer, (ArrayBufferData value;)),
               (SharedArrayBuffer, (SharedArrayBufferData value;)),
               (DataView, (DataViewSnapshot value;)), (TypedArray, (TypedArraySnapshot value;)),
               (String, (JsString value;)), (Symbol, (JsSymbol value;)),
@@ -230,18 +229,37 @@ class ObjectData {
               (FinalizationRegistry, (FinalizationData value;)),
               (AsyncFromSyncIterator, (IteratorRecordData record;)),
               (IteratorWrapper, (IteratorRecordData record;)), (Generator, (GeneratorData value;)),
-              (AsyncGenerator, (AsyncGeneratorData value;)),
-              (AsyncExecution, (AsyncExecutionData value;)), (Promise, (PromiseData value;)),
-              (IteratorHelper, (IteratorHelperData value;)),
+              (AsyncGenerator, (Box<AsyncGeneratorData> value;)),
+              (AsyncExecution, (Box<AsyncExecutionData> value;)), (Promise, (PromiseData value;)),
+              (IteratorHelper, (Box<IteratorHelperData> value;)),
               (ModuleNamespace, (Vec<ModuleNamespaceExport> exports; bool configured;)))
 };
 class ObjectProperties {
     using Index = HashMap<PropertyKey, usize>;
+    static constexpr usize linear_limit{3};
     static constexpr usize index_threshold{16};
+    class Lookup {
+        RSTD_ENUM(Lookup, (Small, (rstd::uint64_t heads; rstd::uint64_t next;)),
+                  (Indexed, (Box<Index> table; usize deleted;)))
+    };
+    static_assert(sizeof(usize) < 8 ||
+                  sizeof(Lookup) <= sizeof(Option<Box<Index>>) + sizeof(usize));
 
-    Vec<Option<Property>> entries_;
-    Option<Box<Index>> index_;
-    usize deleted_{};
+    struct Entry {
+        Property property;
+        bool deleted{};
+        explicit Entry(Property &&value) : property(rstd::move(value)) {}
+        explicit Entry(DataProperty &&value) : property(rstd::move(value)) {}
+
+        void erase() {
+            property = Property(DataProperty{});
+            deleted = true;
+        }
+    };
+    static_assert(sizeof(Entry) <= sizeof(Option<Property>));
+
+    Vec<Entry> entries_;
+    Lookup lookup_{Lookup::Small(rstd::uint64_t{}, rstd::uint64_t{})};
     rstd::uint64_t layout_version_{1};
     static constexpr rstd::uint64_t first_shared_layout = rstd::uint64_t(1) << 63;
     friend struct Object;
@@ -261,61 +279,104 @@ class ObjectProperties {
             rstd::panic("property layout version exhausted");
     }
 
-    void compact() {
-        auto live = entries_.len() - deleted_;
-        Vec<Option<Property>> entries;
-        entries.reserve(live);
-        index_ = None();
-        if (live >= index_threshold)
-            index_ = Some(Box<Index>::make(Index::with_capacity(live)));
-        for (auto &entry : entries_) {
-            if (entry.is_none())
-                continue;
-            if (index_.is_some())
-                (void)(**index_).insert(entry->key, entries.len());
-            entries.push(rstd::move(entry));
+    // One-based slot numbers fit in four bits until the full index takes over.
+    static auto link_at(rstd::uint64_t links, unsigned index) -> unsigned {
+        return (links >> (index * 4)) & 15u;
+    }
+    static void set_link(rstd::uint64_t &links, unsigned index, unsigned value) {
+        const auto shift = index * 4;
+        links = (links & ~(rstd::uint64_t(15) << shift)) | (rstd::uint64_t(value) << shift);
+    }
+    static auto bucket(const PropertyKey &key) -> unsigned {
+        if (!key.is_string())
+            return key.symbol().identity_hash() & 15u;
+        const auto units = key.string().units();
+        const auto length = units.len().to_primitive();
+        unsigned hash = static_cast<unsigned>(length) * 31u;
+        if (length) {
+            hash ^= unsigned(units.as_raw_ptr()[0].to_primitive()) << 16;
+            hash ^= units.as_raw_ptr()[length - 1].to_primitive();
         }
+        return (hash * 0x9e3779b9u) >> 28;
+    }
+    void link_small(usize position) {
+        auto &small = lookup_.as_Small();
+        const auto name = bucket(entries_[position].property.key);
+        const auto slot = static_cast<unsigned>(position.to_primitive());
+        set_link(small.next, slot, link_at(small.heads, name));
+        set_link(small.heads, name, slot + 1);
+    }
+    void reindex() {
+        lookup_ = Lookup::Small(rstd::uint64_t{}, rstd::uint64_t{});
+        if (entries_.len() >= index_threshold) {
+            auto index = Index::with_capacity(entries_.len());
+            for (usize i{}; i < entries_.len(); ++i)
+                (void)index.insert(entries_[i].property.key, i);
+            lookup_ = Lookup::Indexed(Box<Index>::make(rstd::move(index)), usize());
+        } else if (entries_.len() > linear_limit) {
+            for (usize i{}; i < entries_.len(); ++i)
+                link_small(i);
+        }
+    }
+    void compact() {
+        Vec<Entry> entries;
+        entries.reserve(entries_.len() - lookup_.as_Indexed().deleted);
+        for (auto &entry : entries_)
+            if (!entry.deleted)
+                entries.push(rstd::move(entry));
         entries_ = rstd::move(entries);
-        deleted_ = usize();
+        reindex();
     }
 
   public:
     inline auto layout_version() const -> rstd::uint64_t { return layout_version_; }
 
     auto find(const PropertyKey &key) const -> Option<usize> {
-        if (index_.is_some()) {
-            auto found = (**index_).get(key);
+        if (entries_.len() <= linear_limit) {
+            for (usize i{}; i < entries_.len(); ++i)
+                if (entries_[i].property.key == key)
+                    return Some(usize(i));
+            return None();
+        }
+        if (lookup_.is_Indexed()) {
+            auto found = (*lookup_.as_Indexed().table).get(key);
             return found.is_some() ? Some(usize(**found)) : None<usize>();
         }
-        for (usize i{}; i < entries_.len(); ++i)
-            if (entries_[i]->key == key)
-                return Some(usize(i));
+        const auto &small = lookup_.as_Small();
+        auto slot = link_at(small.heads, bucket(key));
+        while (slot) {
+            if (entries_[usize(slot - 1)].property.key == key)
+                return Some(usize(slot - 1));
+            slot = link_at(small.next, slot - 1);
+        }
         return None();
     }
-    auto operator[](usize position) const -> const Property & { return *entries_[position]; }
+    auto operator[](usize position) const -> const Property & {
+        return entries_[position].property;
+    }
     auto has_key_at(usize position, const PropertyKey &key) const -> bool {
-        return position < entries_.len() && entries_[position].is_some() &&
-               entries_[position]->key == key;
+        return position < entries_.len() && !entries_[position].deleted &&
+               entries_[position].property.key == key;
     }
     inline auto borrow_data_value(usize position) const -> const Value * {
-        const auto &property = *entries_[position];
+        const auto &property = entries_[position].property;
         return property.accessor ? nullptr : &property.value;
     }
     inline auto borrow_writable_value(usize position) -> Value * {
-        auto &property = *entries_[position];
+        auto &property = entries_[position].property;
         return !property.accessor && property.writable ? &property.value : nullptr;
     }
     template <class Visit> void for_each(Visit &&visit) const {
         for (const auto &entry : entries_)
-            if (entry.is_some())
-                visit(*entry);
+            if (!entry.deleted)
+                visit(entry.property);
     }
     template <class Symbol, class Value> void visit_symbol_ownership(Symbol &symbol, Value &value) const {
         for_each([&](const Property &property) {
             if (!property.key.is_string()) {
                 symbol(property.key.symbol());
                 // The index owns a second copy of each key.
-                if (index_.is_some())
+                if (lookup_.is_Indexed())
                     symbol(property.key.symbol());
             }
             value(property.value);
@@ -324,22 +385,27 @@ class ObjectProperties {
         });
     }
 
-    void append(Property property) {
+    template <class P> void append(P &&property) {
         change_layout();
         auto position = entries_.len();
-        entries_.push(Some(rstd::move(property)));
-        if (index_.is_some()) {
-            (void)(**index_).insert(entries_[position]->key, position);
-        } else if (entries_.len() == index_threshold) {
-            auto index = Index::with_capacity(entries_.len());
-            for (usize i{}; i < entries_.len(); ++i)
-                (void)index.insert(entries_[i]->key, i);
-            index_ = Some(Box<Index>::make(rstd::move(index)));
-        }
+        entries_.emplace_back(rstd::forward<P>(property));
+        if (lookup_.is_Indexed())
+            (void)(*lookup_.as_Indexed().table).insert(entries_[position].property.key, position);
+        else if (entries_.len() == index_threshold || position == linear_limit)
+            reindex();
+        else if (position > linear_limit)
+            link_small(position);
     }
-    void replace(usize position, Property property) {
-        rstd_assert(entries_[position]->key == property.key);
-        *entries_[position] = rstd::move(property);
+    template <class Invalidate>
+    void replace(usize position, Property &&property, Invalidate invalidate) {
+        auto &current = entries_[position].property;
+        rstd_assert(current.key == property.key);
+        // Direct reads depend on the descriptor kind as well as the entry address.
+        if (current.accessor != property.accessor) {
+            invalidate();
+            change_layout();
+        }
+        current = rstd::move(property);
     }
     auto write_data_value(usize position, const Value &value) -> bool {
         auto *destination = borrow_writable_value(position);
@@ -350,15 +416,27 @@ class ObjectProperties {
     }
     void remove(usize position) {
         change_layout();
-        if (index_.is_none()) {
-            (void)entries_.remove(position);
+        if (lookup_.is_Small()) {
+            if (position + usize(1) == entries_.len()) {
+                if (position > linear_limit) {
+                    auto &small = lookup_.as_Small();
+                    const auto name = bucket(entries_[position].property.key);
+                    set_link(small.heads, name, link_at(small.next, position.to_primitive()));
+                }
+                entries_.truncate(position);
+            } else {
+                (void)entries_.remove(position);
+                if (entries_.len() > linear_limit)
+                    reindex();
+            }
             return;
         }
-        (void)(**index_).remove(entries_[position]->key);
+        auto &index = lookup_.as_Indexed();
+        (void)(*index.table).remove(entries_[position].property.key);
         // Keep indexed positions stable until compaction.
-        entries_[position] = None();
-        ++deleted_;
-        if (deleted_ >= index_threshold && deleted_ >= entries_.len() - deleted_)
+        entries_[position].erase();
+        ++index.deleted;
+        if (index.deleted >= index_threshold && index.deleted >= entries_.len() - index.deleted)
             compact();
     }
 };
@@ -372,14 +450,20 @@ struct Object {
     Option<ObjectId> prototype;
     PropertyStorage property_storage;
     bool extensible{true};
-    Option<Callable> callable;
+    Option<Box<Callable>> callable;
     Vec<ArgumentMapping> arguments;
     ObjectData data{ObjectData::Ordinary()};
     bool immutable_prototype{};
-    mutable bool linked_prototype{};
+    mutable rstd::uint8_t linked_paths{};
     Option<ClassInstanceElements> instance_elements;
     Vec<PrivateElement> private_elements;
 
+    struct Initializer {
+        Option<ObjectId> prototype;
+    };
+    Object(Initializer init) : prototype(rstd::move(init.prototype)) {}
+
+    auto function() const -> const Callable * { return callable.is_some() ? &**callable : nullptr; }
     inline auto properties() const -> const ObjectProperties & {
         return property_storage.is_Local() ? property_storage.as_Local().table
                                            : *property_storage.as_Shared().table;
@@ -387,6 +471,20 @@ struct Object {
     inline auto properties() -> ObjectProperties & {
         return property_storage.is_Local() ? property_storage.as_Local().table
                                            : *property_storage.as_Shared().table.get();
+    }
+    auto payload_bytes() const -> usize {
+        usize bytes{};
+        if (data.is_Generator() && data.as_Generator().value.status != GeneratorStatus::Completed)
+            bytes += usize(sizeof(InterpreterExecution));
+        if (data.is_AsyncGenerator())
+            bytes += usize(sizeof(AsyncGeneratorData));
+        if (data.is_AsyncExecution())
+            bytes += usize(sizeof(AsyncExecutionData));
+        if (data.is_IteratorHelper())
+            bytes += usize(sizeof(IteratorHelperData));
+        if (callable.is_some())
+            bytes += usize(sizeof(Callable));
+        return bytes;
     }
     auto share_properties() -> Rc<ObjectProperties> {
         // The object can move on heap growth. Only the table is stable, never an entry.
@@ -415,16 +513,19 @@ struct Object {
             data.as_FinalizationRegistry().value.visit_owned_symbols(visit);
         if (data.is_Promise())
             data.as_Promise().value.trace(value);
-        if (data.is_Generator() && data.as_Generator().value.execution.is_some())
-            data.as_Generator().value.execution->visit_owned_symbols(visit);
+        if (data.is_Generator()) {
+            const auto &execution = data.as_Generator().value.execution;
+            if (execution.is_some())
+                (**execution).visit_owned_symbols(visit);
+        }
         if (data.is_AsyncExecution()) {
-            const auto &state = data.as_AsyncExecution().value;
+            const auto &state = *data.as_AsyncExecution().value;
             state.capability.trace(value);
             if (state.execution.is_some())
                 state.execution->visit_owned_symbols(visit);
         }
         if (data.is_AsyncGenerator()) {
-            const auto &state = data.as_AsyncGenerator().value;
+            const auto &state = *data.as_AsyncGenerator().value;
             for (const auto &request : state.queue)
                 request.trace(value);
             if (state.execution.is_some())
@@ -436,8 +537,8 @@ struct Object {
             data.as_IteratorWrapper().record.trace(value);
         if (data.is_AsyncFromSyncIterator())
             data.as_AsyncFromSyncIterator().record.trace(value);
-        if (data.is_IteratorHelper() && data.as_IteratorHelper().value.snapshot.is_some()) {
-            const auto &state = *data.as_IteratorHelper().value.snapshot;
+        if (data.is_IteratorHelper() && (*data.as_IteratorHelper().value).snapshot.is_some()) {
+            const auto &state = *(*data.as_IteratorHelper().value).snapshot;
             state.outer.trace(value);
             value(state.callback);
             if (state.inner.is_some())
@@ -447,13 +548,13 @@ struct Object {
             element.trace(value);
         if (instance_elements.is_some())
             instance_elements->visit_symbol_ownership(visit, shared);
-        if (callable.is_some()) {
-            if (callable->is_Host())
-                callable->as_Host().code.visit_symbol_ownership(visit, shared);
-            if (callable->is_Bound())
-                callable->as_Bound().code.visit_symbol_ownership(visit, shared);
-            if (callable->is_Native())
-                callable->as_Native().closure.visit_symbol_ownership(visit, shared);
+        if (const auto *fn = function()) {
+            if (fn->is_Host())
+                fn->as_Host().code.visit_symbol_ownership(visit, shared);
+            if (fn->is_Bound())
+                fn->as_Bound().code.visit_symbol_ownership(visit, shared);
+            if (fn->is_Native())
+                fn->as_Native().closure.visit_symbol_ownership(visit, shared);
         }
         properties().visit_symbol_ownership(visit, value);
     }
@@ -480,20 +581,24 @@ struct Object {
             data.as_FinalizationRegistry().value.trace(mark_value);
         if (data.is_Promise())
             data.as_Promise().value.trace(mark_value);
-        if (callable.is_some() && callable->is_Host())
-            callable->as_Host().code.trace(mark_value);
-        if (callable.is_some() && callable->is_Native())
-            callable->as_Native().closure.trace(mark_value);
+        if (const auto *fn = function(); fn && fn->is_Host())
+            fn->as_Host().code.trace(mark_value);
+        if (const auto *fn = function(); fn && fn->is_Native())
+            fn->as_Native().closure.trace(mark_value);
         if (data.is_AsyncExecution())
-            data.as_AsyncExecution().value.capability.trace(mark_value);
+            (*data.as_AsyncExecution().value).capability.trace(mark_value);
         if (data.is_AsyncGenerator())
-            for (const auto &request : data.as_AsyncGenerator().value.queue)
+            for (const auto &request : (*data.as_AsyncGenerator().value).queue)
                 request.trace(mark_value);
-        if (data.is_Generator() || data.is_AsyncExecution() || data.is_AsyncGenerator()) {
-            const auto &execution = data.is_Generator() ? data.as_Generator().value.execution
-                                    : data.is_AsyncGenerator()
-                                        ? data.as_AsyncGenerator().value.execution
-                                        : data.as_AsyncExecution().value.execution;
+        if (data.is_Generator()) {
+            const auto &execution = data.as_Generator().value.execution;
+            if (execution.is_some())
+                (**execution).trace(mark_value, mark_environment);
+        }
+        if (data.is_AsyncExecution() || data.is_AsyncGenerator()) {
+            const auto &execution = data.is_AsyncGenerator()
+                                        ? (*data.as_AsyncGenerator().value).execution
+                                        : (*data.as_AsyncExecution().value).execution;
             if (execution.is_some())
                 execution->trace(mark_value, mark_environment);
         }
@@ -513,7 +618,7 @@ struct Object {
         if (data.is_IteratorWrapper())
             mark_iterator(data.as_IteratorWrapper().record);
         if (data.is_IteratorHelper()) {
-            const auto &state = data.as_IteratorHelper().value.snapshot;
+            const auto &state = (*data.as_IteratorHelper().value).snapshot;
             if (state.is_some()) {
                 mark_iterator(state->outer);
                 mark_value(state->callback);
@@ -521,8 +626,8 @@ struct Object {
                     mark_iterator(*state->inner);
             }
         }
-        if (callable.is_some() && callable->is_ECMAScript()) {
-            const auto &code = callable->as_ECMAScript().code;
+        if (const auto *fn = function(); fn && fn->is_ECMAScript()) {
+            const auto &code = fn->as_ECMAScript().code;
             mark_environment(code.environment);
             if (code.home_object.is_some())
                 mark_value(Value::Object(*code.home_object));
@@ -531,8 +636,8 @@ struct Object {
             instance_elements->trace(mark_value);
         for (const auto &element : private_elements)
             element.trace(mark_value);
-        if (callable.is_some() && callable->is_Bound()) {
-            const auto &bound = callable->as_Bound().code;
+        if (const auto *fn = function(); fn && fn->is_Bound()) {
+            const auto &bound = fn->as_Bound().code;
             mark_value(bound.target());
             mark_value(bound.receiver());
             for (const auto &argument : bound.arguments())
@@ -578,9 +683,10 @@ auto root_data(Rc<PromiseGroup> value) -> RootData {
 
 auto needs_tracing(const Value &value) -> bool { return value.is_Object() || value.is_Symbol(); }
 
+class MarkQueue;
 struct ActiveRootSource {
     const void *state;
-    void (*trace)(const void *, Vec<RootData> &);
+    void (*trace)(const void *, MarkQueue &);
     const ActiveRootSource *previous;
 };
 
@@ -608,8 +714,10 @@ struct HeapStorage {
     usize root_scope_depth{};
     const ActiveRootSource *active_roots{};
     rstd::uint64_t binding_layout_version{1};
-    rstd::uint64_t prototype_path_version{1};
+    static constexpr unsigned path_count = 8;
+    rstd::uint64_t path_versions[path_count]{};
     mutable NativeLink native_links[native_link_count];
+    rstd::uint64_t function_link_version{1};
 
     static inline auto native_index(const ObjectId &id) -> rstd::size_t {
         const auto slot = id.slot.to_primitive();
@@ -645,12 +753,30 @@ struct HeapStorage {
             bytes < bytes_until_collection ? bytes_until_collection - bytes : usize();
     }
 
-    void invalidate_prototype_paths(Object &object) {
-        if (!object.linked_prototype)
+    // Each object on a path watches the same version, selected by the receiver.
+    // Collisions can evict an unrelated link but never let it outlive its holder.
+    static auto path_index(const ObjectId &base) -> unsigned {
+        return base.slot.to_primitive() % path_count;
+    }
+    auto property_path_version(const ObjectId &base) const -> rstd::uint64_t {
+        return path_versions[path_index(base)];
+    }
+    auto watch_property_path(const ObjectId &base, const Object &object) const -> rstd::uint64_t {
+        const auto index = path_index(base);
+        object.linked_paths |= 1u << index;
+        return path_versions[index];
+    }
+    void invalidate_property_paths(Object &object) {
+        auto paths = object.linked_paths;
+        if (!paths)
             return;
-        object.linked_prototype = false;
-        if (++prototype_path_version == 0)
-            rstd::panic("prototype path version exhausted");
+        object.linked_paths = 0;
+        do {
+            const auto index = u32(paths).trailing_zeros().to_primitive();
+            if (++path_versions[index] == 0)
+                rstd::panic("property path version exhausted");
+            paths &= paths - 1;
+        } while (paths);
     }
 
     void invalidate_binding_links() {
@@ -723,6 +849,66 @@ struct HeapStorage {
         if (value.is_Object())
             rstd_try(resolve(value.as_Object().id));
         return Ok(rstd::empty{});
+    }
+};
+
+class MarkQueue {
+    HeapStorage &storage_;
+    SymbolMarking *symbols_;
+    Vec<usize> objects_;
+    Vec<usize> environments_;
+
+  public:
+    MarkQueue(HeapStorage &storage, SymbolMarking &symbols)
+        : storage_(storage), symbols_(symbols.has_candidates() ? &symbols : nullptr) {}
+
+    void mark(const Value &value) {
+        if (symbols_ && value.is_Symbol())
+            symbols_->mark(value.as_Symbol().value.identity_hash());
+        if (!value.is_Object())
+            return;
+        auto index = storage_.object_index(value.as_Object().id).unwrap();
+        auto &slot = storage_.objects[index];
+        if (!slot.marked) {
+            slot.marked = true;
+            objects_.push(usize(index));
+        }
+    }
+    void mark(EnvironmentId id) {
+        auto index = storage_.environment_index(id).unwrap();
+        auto &slot = storage_.environments[index];
+        if (!slot.marked) {
+            slot.marked = true;
+            environments_.push(usize(index));
+        }
+    }
+    void mark(const RootData &root) {
+        if (root.is_Environment())
+            mark(root.as_Environment().id);
+        else if (root.is_Value())
+            mark(root.as_Value().value);
+        else {
+            auto visit = [&](const Value &edge) { mark(edge); };
+            root.as_PromiseGroup().value->trace(visit);
+        }
+    }
+    auto is_empty() const -> bool { return objects_.is_empty() && environments_.is_empty(); }
+
+    // Entries are validated on enqueue. The heap cannot reclaim slots before tracing finishes.
+    void drain() {
+        auto visit = [&](const Value &value) { mark(value); };
+        auto environment = [&](EnvironmentId id) { mark(id); };
+        while (!is_empty()) {
+            while (!objects_.is_empty())
+                storage_.objects[objects_.pop().unwrap()].object->trace(visit, environment);
+            while (!environments_.is_empty()) {
+                const auto &scope =
+                    *storage_.environments[environments_.pop().unwrap()].environment;
+                if (auto outer = scope.outer(); outer.is_some())
+                    mark(*outer);
+                scope.trace(visit, environment);
+            }
+        }
     }
 };
 
@@ -828,12 +1014,9 @@ class ActiveRoots {
     template <class State>
     ActiveRoots(Rc<HeapStorage> storage, const State &state)
         : storage_(rstd::move(storage)) {
-        auto trace = [](const void *pointer, Vec<RootData> &work) {
-            auto value = [&](const Value &edge) {
-                if (needs_tracing(edge))
-                    work.push(root_data(edge));
-            };
-            auto environment = [&](EnvironmentId id) { work.push(root_data(id)); };
+        auto trace = [](const void *pointer, MarkQueue &work) {
+            auto value = [&](const Value &edge) { work.mark(edge); };
+            auto environment = [&](EnvironmentId id) { work.mark(id); };
             static_cast<const State *>(pointer)->trace(value, environment);
         };
         auto &head = storage_.get()->active_roots;
@@ -861,6 +1044,8 @@ struct EnvironmentBindingLookup {
 
 class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
+    JsString iterator_value_{JsString::from_utf8("value"_str)};
+    JsString iterator_done_{JsString::from_utf8("done"_str)};
 
     static auto string_length_value(const JsString &value) -> Value {
         return Value::Number(static_cast<double>(value.length().to_primitive()));
@@ -974,7 +1159,12 @@ class Heap {
         return Ok(PromiseGroupRoot(storage_, rstd::move(group)));
     }
 
-    auto make_object(Option<ObjectId> prototype = None()) -> Result<Root, HeapError> {
+  private:
+    template <class T> auto allocate_payload(T &&value) -> Box<T> {
+        storage_.get()->account_allocation(usize(sizeof(T)));
+        return Box<T>::make(rstd::move(value));
+    }
+    auto allocate_object(Option<ObjectId> prototype) -> Result<ObjectId, HeapError> {
         auto &storage = *storage_.get();
         if (prototype.is_some())
             rstd_try(storage.resolve(*prototype));
@@ -984,12 +1174,26 @@ class Heap {
                 storage.objects[index].generation != ~rstd::uint64_t(0))
                 break;
         if (index == storage.objects.len())
-            storage.objects.push(ObjectSlot{});
+            storage.objects.emplace_back();
         auto &slot = storage.objects[index];
-        slot.object = Some(Object{rstd::move(prototype), {}, true});
+        slot.object.insert(Object::Initializer{rstd::move(prototype)});
         storage.next_object = index + usize(1);
         storage.account_allocation(usize(sizeof(ObjectSlot)));
-        return root(Value::Object(ObjectId{storage.id, index, slot.generation}));
+        return Ok(ObjectId{storage.id, index, slot.generation});
+    }
+
+  public:
+    auto make_object(Option<ObjectId> prototype = None()) -> Result<Root, HeapError> {
+        auto id = rstd_try(allocate_object(rstd::move(prototype)));
+        return Ok(Root(storage_, Value::Object(id)));
+    }
+
+    // The caller keeps the slot stable and publishes it to the tracer before any collection.
+    auto make_object_into(Value &slot, Option<ObjectId> prototype = None())
+        -> Result<rstd::empty, HeapError> {
+        auto id = rstd_try(allocate_object(rstd::move(prototype)));
+        slot.replace_Object(id);
+        return Ok(rstd::empty{});
     }
 
     auto make_callable(Callable callable, Option<ObjectId> prototype = None())
@@ -1042,7 +1246,7 @@ class Heap {
         }
         auto root = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->callable =
-            Some(rstd::move(callable));
+            Some(allocate_payload(rstd::move(callable)));
         return Ok(rstd::move(root));
     }
     auto proxy(ObjectId id) const -> Result<Option<ProxySnapshot>, HeapError> {
@@ -1124,9 +1328,24 @@ class Heap {
     }
     auto callable(ObjectId id) const -> Result<Option<Callable>, HeapError> {
         const auto *object = rstd_try(storage_.get()->resolve(id));
-        if (object->callable.is_none())
-            return Ok(None<Callable>());
-        return Ok(Some(Callable(*object->callable)));
+        const auto *function = object->function();
+        return Ok(function ? Some(Callable(*function)) : None<Callable>());
+    }
+
+    class FunctionLink {
+        ObjectId id_;
+        rstd::uint64_t version_;
+        friend class Heap;
+        FunctionLink(ObjectId id, rstd::uint64_t version) : id_(id), version_(version) {}
+
+      public:
+        inline auto id() const -> const ObjectId & { return id_; }
+    };
+
+    // Callable metadata is fixed at allocation. Only collection can release an object slot.
+    inline auto matches_function(const Value &callee, const FunctionLink &link) const -> bool {
+        return callee.is_Object() && callee.as_Object().id == link.id_ &&
+               link.id_.heap == storage_->id && link.version_ == storage_->function_link_version;
     }
 
   private:
@@ -1144,11 +1363,18 @@ class Heap {
             return visitor.other(proxy.callable ? CallTarget::Proxy(proxy)
                                                 : CallTarget::NotCallable());
         }
-        if (object->callable.is_none())
+        const auto *function = object->function();
+        if (!function)
             return visitor.other(CallTarget::NotCallable());
-        const auto &callable = *object->callable;
-        if (callable.is_ECMAScript())
-            return visitor.function(callable.as_ECMAScript().code);
+        const auto &callable = *function;
+        if (callable.is_ECMAScript()) {
+            const auto &code = callable.as_ECMAScript().code;
+            const FunctionLink target(id, storage_->function_link_version);
+            if constexpr (requires { visitor.resolved_function(code, target); })
+                return visitor.resolved_function(code, target);
+            else
+                return visitor.function(code);
+        }
         if (callable.is_Native() && callable.as_Native().function != NativeFunction::Closure) {
             const auto &native = callable.as_Native();
             storage_->remember_native({id, native.function, native.realm, native.numeric});
@@ -1163,6 +1389,12 @@ class Heap {
 
   public:
     template <class Visitor>
+    [[gnu::always_inline]] auto try_linked_native(const Value &callee, Visitor &&visitor) const
+        -> bool {
+        const auto *link = linked_native(callee.is_Object() ? &callee.as_Object().id : nullptr);
+        return link && visitor(link->function, link->realm, link->numeric);
+    }
+    template <class Visitor>
     inline auto try_linked_numeric(const Value &callee, Visitor &&visitor) const -> bool {
         const auto *link = linked_native(callee.is_Object() ? &callee.as_Object().id : nullptr);
         return link && link->numeric.is_some() && visitor(*link->numeric, link->realm);
@@ -1172,7 +1404,15 @@ class Heap {
         const auto *id = callee.is_Object() ? &callee.as_Object().id : nullptr;
         if (const auto *link = linked_native(id))
             return visitor.native(link->function, link->realm, link->numeric);
-        return resolve_call_target(id, visitor);
+        auto resolve = [&] { return resolve_call_target(id, visitor); };
+        if constexpr (requires {
+                          visitor.matches_function(*id);
+                          visitor.linked_function(resolve);
+                      }) {
+            if (id && visitor.matches_function(*id) && storage_->object_index(*id).is_ok())
+                return visitor.linked_function(resolve);
+        }
+        return resolve();
     }
     template <class Native, class Function, class Other, class Invalid>
     auto select_call_target(const Value &callee, Native &&on_native, Function &&on_function,
@@ -1214,14 +1454,14 @@ class Heap {
                 id = proxy.target.as_Object().id;
                 continue;
             }
-            if (object->callable.is_none())
+            const auto *function = object->function();
+            if (!function)
                 return Err(HeapError::NotCallable);
-            const auto &function = *object->callable;
-            if (function.is_Bound()) {
-                id = function.as_Bound().code.target().as_Object().id;
+            if (function->is_Bound()) {
+                id = function->as_Bound().code.target().as_Object().id;
                 continue;
             }
-            auto realm = function.creation_realm();
+            auto realm = function->creation_realm();
             return Ok(realm.is_some() ? *realm : current);
         }
     }
@@ -1229,8 +1469,9 @@ class Heap {
                                       Vec<PrivateElement> methods = {})
         -> Result<rstd::empty, HeapError> {
         auto object = rstd_try(storage_.get()->resolve(id));
-        if (object->callable.is_none() || !object->callable->is_ECMAScript() ||
-            !object->callable->as_ECMAScript().code.constructible)
+        const auto *function = object->function();
+        if (!function || !function->is_ECMAScript() ||
+            !function->as_ECMAScript().code.constructible)
             return Err(HeapError::NotCallable);
         if (object->instance_elements.is_some())
             return Err(HeapError::FieldsAlreadyInitialized);
@@ -1587,17 +1828,35 @@ class Heap {
     auto has_binding(EnvironmentId id, const JsString &name) const -> Result<bool, HeapError> {
         return Ok(rstd_try(declarative_environment(id))->has(name));
     }
-    auto resolve_binding(EnvironmentId id, const JsString &name) const
-        -> Result<Option<EnvironmentId>, HeapError> {
-        for (;;) {
-            auto *record = rstd_try(storage_.get()->resolve(id));
-            if (rstd_try(declarative_environment(id))->has(name))
-                return Ok(Some(EnvironmentId(id)));
+    struct DeclarativeRead {
+        Option<EnvironmentId> environment;
+        const Value *value{};
+        rstd::uint64_t steps{};
+    };
+    // No re-entry or mutation is allowed while the value is borrowed.
+    auto borrow_declarative_binding(EnvironmentId id, const JsString &name,
+                                    rstd::uint64_t limit) const
+        -> Result<DeclarativeRead, HeapError> {
+        DeclarativeRead read;
+        while (read.steps < limit) {
+            auto *record = rstd_try(declarative_environment(id));
+            ++read.steps;
+            if (auto position = record->find_binding(name); position.is_some()) {
+                read.environment = Some(EnvironmentId(id));
+                read.value = record->borrow_direct(*position);
+                break;
+            }
             auto outer = record->outer();
             if (outer.is_none())
-                return Ok(None<EnvironmentId>());
+                break;
             id = *outer;
         }
+        return Ok(rstd::move(read));
+    }
+    auto resolve_binding(EnvironmentId id, const JsString &name) const
+        -> Result<Option<EnvironmentId>, HeapError> {
+        auto read = rstd_try(borrow_declarative_binding(id, name, ~rstd::uint64_t(0)));
+        return Ok(rstd::move(read.environment));
     }
     auto create_binding(EnvironmentId id, JsString name, bool mutable_, bool strict = false,
                         bool deletable = false) -> Result<rstd::empty, EnvironmentError> {
@@ -1680,7 +1939,7 @@ class Heap {
     // A Vec move preserves the buffer. Erasing or relocating entries changes the layout.
     static inline auto data_property(const ObjectProperties &table, const OrdinaryDataSlot &slot)
         -> const Property * {
-        if (slot.layout_version_ != table.layout_version() || slot.property_->accessor)
+        if (slot.layout_version_ != table.layout_version())
             return nullptr;
         return slot.property_;
     }
@@ -1773,8 +2032,11 @@ class Heap {
     auto root_global_object(ObjectId id) -> Result<GlobalObject, HeapError> {
         auto &object = *rstd_try(storage_.get()->resolve(id));
         Rc<ObjectProperties> table;
-        if (object.data.is_Ordinary())
+        if (object.data.is_Ordinary()) {
+            if (object.property_storage.is_Local())
+                storage_.get()->invalidate_property_paths(object);
             table = object.share_properties();
+        }
         return Ok(GlobalObject(Root(storage_, Value::Object(id)), id, rstd::move(table)));
     }
 
@@ -1959,7 +2221,49 @@ class Heap {
         return Ok(object->properties().write_data_value(*index, value));
     }
 
+    // Zero means no write. A successful write consumes one lookup per visited object.
+    auto try_set_ordinary_data_value(ObjectId id, const PropertyKey &key, const Value &value,
+                                     rstd::uint64_t max_lookups)
+        -> Result<rstd::uint64_t, HeapError> {
+        if (!max_lookups)
+            return Ok(rstd::uint64_t{});
+        auto *object = rstd_try(storage_.get()->resolve(id));
+        auto *current = object;
+        rstd::uint64_t lookups = 1;
+        for (;;) {
+            if (!current->data.is_Ordinary())
+                return Ok(rstd::uint64_t{});
+            auto &properties = current->properties();
+            if (auto index = properties.find(key); index.is_some()) {
+                auto *destination = properties.borrow_writable_value(*index);
+                if (!destination)
+                    return Ok(rstd::uint64_t{});
+                if (current != object)
+                    break;
+                rstd_try(storage_.get()->validate(value));
+                *destination = value;
+                return Ok(lookups);
+            }
+            if (current->prototype.is_none())
+                break;
+            if (lookups == max_lookups)
+                return Ok(rstd::uint64_t{});
+            current = rstd_try(storage_.get()->resolve(*current->prototype));
+            ++lookups;
+        }
+        if (!object->extensible)
+            return Ok(rstd::uint64_t{});
+        rstd_try(storage_.get()->validate(value));
+        append_ordinary_property(*object, DataProperty{key, value});
+        return Ok(lookups);
+    }
+
   private:
+    template <class P> void append_ordinary_property(Object &object, P &&property) {
+        storage_.get()->invalidate_property_paths(object);
+        object.properties().append(rstd::forward<P>(property));
+    }
+
     auto ordinary_define(ObjectId id, const PropertyKey &key, const PropertyDescriptor &descriptor)
         -> Result<bool, HeapError> {
         auto *object = rstd_try(storage_.get()->resolve(id));
@@ -2021,11 +2325,12 @@ class Heap {
             if (replacement.accessor || !replacement.writable)
                 (void)object->arguments.remove(*mapping);
         }
-        if (index.is_none()) {
-            storage_.get()->invalidate_prototype_paths(*object);
-            object->properties().append(rstd::move(replacement));
-        } else
-            object->properties().replace(*index, rstd::move(replacement));
+        if (index.is_none())
+            append_ordinary_property(*object, rstd::move(replacement));
+        else
+            object->properties().replace(*index, rstd::move(replacement), [&] {
+                storage_.get()->invalidate_property_paths(*object);
+            });
         return Ok(true);
     }
 
@@ -2224,7 +2529,8 @@ class Heap {
         auto root = rstd_try(make_object(Some(prototype)));
         state.started = false;
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
-            ObjectData::IteratorHelper(IteratorHelperData{Some(rstd::move(state))});
+            ObjectData::IteratorHelper(
+                allocate_payload(IteratorHelperData{Some(rstd::move(state))}));
         return Ok(rstd::move(root));
     }
     auto resume_iterator_helper(ObjectId id, bool returning = false)
@@ -2232,7 +2538,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_IteratorHelper())
             return Err(HeapError::NotIterator);
-        auto &helper = data.as_IteratorHelper().value;
+        auto &helper = *data.as_IteratorHelper().value;
         if (helper.status == IteratorHelperStatus::Executing)
             return Err(HeapError::IteratorExecuting);
         if (helper.status == IteratorHelperStatus::Completed)
@@ -2254,7 +2560,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_IteratorHelper())
             return Err(HeapError::NotIterator);
-        auto &helper = data.as_IteratorHelper().value;
+        auto &helper = *data.as_IteratorHelper().value;
         if (helper.status != IteratorHelperStatus::Executing)
             return Err(HeapError::IteratorNotExecuting);
         helper.status =
@@ -2353,20 +2659,21 @@ class Heap {
         rstd_try(storage_.get()->validate(capability.reject));
         auto root = rstd_try(make_object());
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
-            ObjectData::AsyncExecution(AsyncExecutionData{rstd::move(capability), None()});
+            ObjectData::AsyncExecution(
+                allocate_payload(AsyncExecutionData{rstd::move(capability), None()}));
         return Ok(rstd::move(root));
     }
     auto async_capability(ObjectId id) const -> Result<PromiseCapability, HeapError> {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncExecution())
             return Err(HeapError::NotAsyncExecution);
-        return Ok(PromiseCapability(data.as_AsyncExecution().value.capability));
+        return Ok(PromiseCapability((*data.as_AsyncExecution().value).capability));
     }
     auto resume_async(ObjectId id) -> Result<Option<InterpreterExecution>, HeapError> {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncExecution())
             return Err(HeapError::NotAsyncExecution);
-        auto &state = data.as_AsyncExecution().value;
+        auto &state = *data.as_AsyncExecution().value;
         if (state.executing)
             return Err(HeapError::InvalidAsyncState);
         if (state.execution.is_none())
@@ -2384,7 +2691,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncExecution())
             return Err(HeapError::NotAsyncExecution);
-        auto &state = data.as_AsyncExecution().value;
+        auto &state = *data.as_AsyncExecution().value;
         if (!state.executing)
             return Err(HeapError::InvalidAsyncState);
         state.execution = rstd::move(execution);
@@ -2412,14 +2719,15 @@ class Heap {
             return Err(HeapError::InvalidAsyncState);
         auto root = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
-            ObjectData::AsyncGenerator(AsyncGeneratorData{Some(rstd::move(execution)), {}});
+            ObjectData::AsyncGenerator(
+                allocate_payload(AsyncGeneratorData{Some(rstd::move(execution)), {}}));
         return Ok(rstd::move(root));
     }
     auto async_generator_status(ObjectId id) const -> Result<AsyncGeneratorStatus, HeapError> {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        return Ok(data.as_AsyncGenerator().value.status);
+        return Ok((*data.as_AsyncGenerator().value).status);
     }
     auto enqueue_async_generator(ObjectId id, Completion completion, PromiseCapability capability)
         -> Result<rstd::empty, HeapError> {
@@ -2434,15 +2742,15 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        data.as_AsyncGenerator().value.queue.push(
-            AsyncGeneratorRequest{rstd::move(completion), rstd::move(capability)});
+        (*data.as_AsyncGenerator().value)
+            .queue.push(AsyncGeneratorRequest{rstd::move(completion), rstd::move(capability)});
         return Ok(rstd::empty{});
     }
     auto async_generator_front(ObjectId id) const -> Result<Option<Completion>, HeapError> {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        const auto &queue = data.as_AsyncGenerator().value.queue;
+        const auto &queue = (*data.as_AsyncGenerator().value).queue;
         if (queue.is_empty())
             return Ok(None<Completion>());
         const auto &completion = queue[usize()].completion;
@@ -2456,7 +2764,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        auto &state = data.as_AsyncGenerator().value;
+        auto &state = *data.as_AsyncGenerator().value;
         if (state.queue.is_empty() || (state.status != AsyncGeneratorStatus::Executing &&
                                        state.status != AsyncGeneratorStatus::Draining))
             return Err(HeapError::InvalidAsyncState);
@@ -2466,7 +2774,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        auto &state = data.as_AsyncGenerator().value;
+        auto &state = *data.as_AsyncGenerator().value;
         if (state.execution.is_none() || state.queue.is_empty() ||
             state.status == AsyncGeneratorStatus::Draining ||
             state.status == AsyncGeneratorStatus::Completed)
@@ -2486,7 +2794,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        auto &state = data.as_AsyncGenerator().value;
+        auto &state = *data.as_AsyncGenerator().value;
         if (state.status != AsyncGeneratorStatus::Executing || state.execution.is_some())
             return Err(HeapError::InvalidAsyncState);
         state.execution = Some(rstd::move(execution));
@@ -2497,7 +2805,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        auto &state = data.as_AsyncGenerator().value;
+        auto &state = *data.as_AsyncGenerator().value;
         state.execution = None();
         state.status = AsyncGeneratorStatus::Draining;
         return Ok(rstd::empty{});
@@ -2507,7 +2815,7 @@ class Heap {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_AsyncGenerator())
             return Err(HeapError::NotAsyncGenerator);
-        auto &state = data.as_AsyncGenerator().value;
+        auto &state = *data.as_AsyncGenerator().value;
         if (!abort && !state.queue.is_empty())
             return Err(HeapError::InvalidAsyncState);
         state.execution = None();
@@ -2515,17 +2823,27 @@ class Heap {
         state.status = AsyncGeneratorStatus::Completed;
         return Ok(rstd::empty{});
     }
+    auto make_iterator_result(ObjectId prototype, Value value, bool done)
+        -> Result<Value, HeapError> {
+        rstd_try(storage_->validate(value));
+        auto id = rstd_try(allocate_object(Some(prototype)));
+        // Neither adding a fresh own data property nor allocating an object can run JS or GC.
+        auto *object = rstd_try(storage_.get()->resolve(id));
+        append_ordinary_property(*object, DataProperty{iterator_value_, rstd::move(value)});
+        append_ordinary_property(*object, DataProperty{iterator_done_, Value::Boolean(done)});
+        return Ok(Value::Object(id));
+    }
     auto make_generator(InterpreterExecution state, ObjectId prototype) -> Result<Root, HeapError> {
         rstd_try(validate_execution(state));
         if (state.suspended())
             return Err(HeapError::InvalidGeneratorState);
         auto root = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
-            ObjectData::Generator(GeneratorData{Some(rstd::move(state))});
+            ObjectData::Generator(GeneratorData{Some(allocate_payload(rstd::move(state)))});
         return Ok(rstd::move(root));
     }
-    auto resume_generator(ObjectId id, bool abrupt)
-        -> Result<Option<InterpreterExecution>, HeapError> {
+    auto take_generator(ObjectId id, bool abrupt)
+        -> Result<Option<Box<InterpreterExecution>>, HeapError> {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_Generator())
             return Err(HeapError::NotGenerator);
@@ -2533,20 +2851,21 @@ class Heap {
         if (generator.status == GeneratorStatus::Executing)
             return Err(HeapError::GeneratorExecuting);
         if (generator.status == GeneratorStatus::Completed)
-            return Ok(None<InterpreterExecution>());
+            return Ok(None<Box<InterpreterExecution>>());
         if (abrupt && generator.status == GeneratorStatus::SuspendedStart) {
             generator.status = GeneratorStatus::Completed;
             generator.execution = None();
-            return Ok(None<InterpreterExecution>());
+            return Ok(None<Box<InterpreterExecution>>());
         }
         generator.status = GeneratorStatus::Executing;
         return Ok(generator.execution.take());
     }
-    auto finish_generator(ObjectId id, Option<InterpreterExecution> state = None())
+    auto park_generator(ObjectId id, Option<Box<InterpreterExecution>> state = None())
         -> Result<rstd::empty, HeapError> {
         if (state.is_some()) {
-            rstd_try(validate_execution(*state));
-            if (!state->suspended() || state->suspension().kind != SuspensionKind::Yield)
+            const auto &execution = **state;
+            rstd_try(validate_execution(execution));
+            if (!execution.suspended() || execution.suspension().kind != SuspensionKind::Yield)
                 return Err(HeapError::InvalidGeneratorState);
         }
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
@@ -2559,6 +2878,19 @@ class Heap {
             state.is_some() ? GeneratorStatus::SuspendedYield : GeneratorStatus::Completed;
         generator.execution = rstd::move(state);
         return Ok(rstd::empty{});
+    }
+    auto resume_generator(ObjectId id, bool abrupt)
+        -> Result<Option<InterpreterExecution>, HeapError> {
+        auto state = rstd_try(take_generator(id, abrupt));
+        if (state.is_none())
+            return Ok(None<InterpreterExecution>());
+        return Ok(Some(rstd::move(**state)));
+    }
+    auto finish_generator(ObjectId id, Option<InterpreterExecution> state = None())
+        -> Result<rstd::empty, HeapError> {
+        if (state.is_none())
+            return park_generator(id);
+        return park_generator(id, Some(allocate_payload(rstd::move(*state))));
     }
     auto make_finalization_registry(Value callback, RealmId realm,
                                     Option<ObjectId> prototype = None())
@@ -3481,6 +3813,13 @@ class Heap {
         rstd::unreachable();
     }
     auto define_data_property(ObjectId id, DataProperty property) -> Result<bool, HeapError> {
+        auto *object = rstd_try(storage_.get()->resolve(id));
+        if (object->data.is_Ordinary() && object->extensible &&
+            object->properties().find(property.key).is_none()) {
+            rstd_try(storage_.get()->validate(property.value));
+            append_ordinary_property(*object, rstd::move(property));
+            return Ok(true);
+        }
         return define_own_property(id, property.key,
                                    {Some(rstd::move(property.value)), Some(property.writable),
                                     None(), None(), Some(property.enumerable),
@@ -3497,7 +3836,7 @@ class Heap {
     class NamedPropertyLink {
         ObjectId base_{};
         PropertyKey key_;
-        DataRead data_;
+        const Property *property_{};
         rstd::uint64_t steps_{};
         rstd::uint64_t path_version_{};
         friend class Heap;
@@ -3507,25 +3846,42 @@ class Heap {
         inline auto key() const -> const PropertyKey & { return key_; }
     };
 
-  private:
+    struct BorrowedProperty {
+        const Value *value;
+        rstd::uint64_t steps;
+    };
+    // The value may be borrowed across read-only lookups, until mutation or GC.
     auto borrow_named_property(const ObjectId &id, const NamedPropertyLink &link) const
-        -> const Value * {
-        if (link.base_ != id ||
-            (link.path_version_ && link.path_version_ != storage_->prototype_path_version))
-            return nullptr;
-        auto found = storage_->resolve(link.data_.slot_.object_);
-        if (found.is_err())
-            return nullptr;
-        return link.data_.borrow(found.unwrap()->properties());
+        -> BorrowedProperty {
+        if (id.heap != storage_->id || link.base_ != id ||
+            link.path_version_ != storage_->property_path_version(id))
+            return {};
+        return {&link.property_->value, link.steps_};
     }
 
-  public:
+    inline auto borrow_named_or_own_data(const ObjectId &id, const NamedPropertyLink &link) const
+        -> BorrowedProperty {
+        const auto linked = borrow_named_property(id, link);
+        if (linked.value || !link.key_.is_string())
+            return linked;
+        auto found = storage_->resolve(id);
+        if (found.is_err())
+            return {};
+        const auto *object = found.unwrap();
+        if (!object->data.is_Ordinary())
+            return {};
+        const auto &properties = object->properties();
+        auto index = properties.find(link.key_);
+        const auto *value = index.is_some() ? properties.borrow_data_value(*index) : nullptr;
+        return value ? BorrowedProperty{value, 1} : BorrowedProperty{};
+    }
+
     // The callback may decline the load, but must not re-enter the heap.
     template <class Write>
     inline auto try_load_named_property(const ObjectId &id, const NamedPropertyLink &link,
                                         Write write) const -> bool {
-        const auto *value = borrow_named_property(id, link);
-        return value && write(*value, link.steps_);
+        const auto property = borrow_named_property(id, link);
+        return property.value && write(*property.value, property.steps);
     }
 
     class NamedPropertyRead {
@@ -3579,12 +3935,13 @@ class Heap {
             if (!object.arguments.is_empty())
                 return Ok(read(property_value(object, property)));
             if (path && path->link_ && named && !data.is_TypedArray() && !data.is_Arguments()) {
+                // The holder invalidates this path on relocation, kind change or reclamation.
+                auto version = storage_->watch_property_path(path->base_, object);
                 auto &link = *path->link_;
                 link.base_ = path->base_;
-                link.data_ = DataRead(OrdinaryDataSlot(id, &property,
-                                                       object.properties().layout_version()));
+                link.property_ = &property;
                 link.steps_ = path->steps_;
-                link.path_version_ = path->path_version_;
+                link.path_version_ = path->steps_ == 1 ? version : path->path_version_;
             }
             return Ok(read(property.value));
         }
@@ -3599,10 +3956,9 @@ class Heap {
             if (!ordinary_named)
                 path->link_ = nullptr;
             if (path->link_) {
-                // Only skipped objects need to invalidate links on shadowing or reparenting.
-                object.linked_prototype = true;
+                auto version = storage_->watch_property_path(path->base_, object);
                 if (path->steps_ == 1)
-                    path->path_version_ = storage_->prototype_path_version;
+                    path->path_version_ = version;
                 ++path->steps_;
             }
             path->object_ = *object.prototype;
@@ -3774,7 +4130,7 @@ class Heap {
         auto mapping = argument_index(*object, key);
         if (mapping.is_some())
             (void)object->arguments.remove(*mapping);
-        storage_.get()->invalidate_prototype_paths(*object);
+        storage_.get()->invalidate_property_paths(*object);
         if (object->data.is_Array()) {
             // Compaction preserves the order of all slots before the deletion.
             auto &dense = object->data.as_Array().dense_prefix;
@@ -3811,7 +4167,7 @@ class Heap {
                 break;
             ancestor = parent->prototype;
         }
-        storage_.get()->invalidate_prototype_paths(*object);
+        storage_.get()->invalidate_property_paths(*object);
         object->prototype = prototype;
         return Ok(true);
     }
@@ -3916,14 +4272,18 @@ class Heap {
 
     void collect() {
         auto &storage = *storage_.get();
-        for (auto &link : storage.native_links)
-            link.id = {};
         SymbolMarking symbols;
         auto candidate = [&](const JsSymbol::Weak &symbol) { symbols.candidate(symbol); };
-        for (const auto &slot : storage_.get()->objects) {
+        Vec<usize> weak;
+        for (usize i{}; i < storage.objects.len(); ++i) {
+            const auto &slot = storage.objects[i];
             if (slot.object.is_none())
                 continue;
             const auto &data = slot.object->data;
+            if (!data.is_WeakRef() && !data.is_WeakMap() && !data.is_WeakSet() &&
+                !data.is_FinalizationRegistry())
+                continue;
+            weak.push(usize(i));
             if (data.is_FinalizationRegistry())
                 data.as_FinalizationRegistry().value.visit_weak_symbols(candidate);
             if (data.is_WeakRef() && data.as_WeakRef().target.is_some())
@@ -3947,21 +4307,13 @@ class Heap {
                     slot.environment->visit_owned_symbols(owned);
             symbols.mark_external();
         }
-        Vec<RootData> work;
-        auto mark_value = [&](const Value &value) {
-            if (has_weak_symbols && value.is_Symbol())
-                symbols.mark(value.as_Symbol().value.identity_hash());
-            if (value.is_Object() &&
-                !storage_.get()
-                     ->objects[storage_.get()->object_index(value.as_Object().id).unwrap()]
-                     .marked)
-                work.push(root_data(value));
-        };
-        for (const auto &root : storage_.get()->roots)
+        MarkQueue work(storage, symbols);
+        auto mark_value = [&](const Value &value) { work.mark(value); };
+        for (const auto &root : storage.roots)
             if (root.is_some())
-                work.push(RootData(*root));
-        for (const auto &root : storage_.get()->scoped_roots)
-            work.push(RootData(root));
+                work.mark(*root);
+        for (const auto &root : storage.scoped_roots)
+            work.mark(root);
         for (auto *source = storage.active_roots; source; source = source->previous)
             source->trace(source->state, work);
         auto alive = [&](collection::WeakIdentity identity) {
@@ -3973,44 +4325,17 @@ class Heap {
         };
         for (;;) {
             auto revision = symbols.revision();
-            while (!work.is_empty()) {
-                auto root = work.pop().unwrap();
-                if (root.is_PromiseGroup()) {
-                    root.as_PromiseGroup().value->trace(mark_value);
-                } else if (root.is_Environment()) {
-                    auto id = root.as_Environment().id;
-                    auto index = storage_.get()->environment_index(id).unwrap();
-                    auto &slot = storage_.get()->environments[index];
-                    if (slot.marked)
-                        continue;
-                    slot.marked = true;
-                    auto outer = slot.environment->outer();
-                    if (outer.is_some())
-                        work.push(root_data(*outer));
-                    auto mark_environment = [&](EnvironmentId environment) {
-                        work.push(root_data(environment));
-                    };
-                    slot.environment->trace(mark_value, mark_environment);
-                } else if (root.as_Value().value.is_Object()) {
-                    auto id = root.as_Value().value.as_Object().id;
-                    auto index = storage_.get()->object_index(id).unwrap();
-                    auto &slot = storage_.get()->objects[index];
-                    if (slot.marked)
-                        continue;
-                    slot.marked = true;
-                    auto mark_environment = [&](EnvironmentId environment) {
-                        work.push(root_data(environment));
-                    };
-                    slot.object->trace(mark_value, mark_environment);
-                }
-            }
-            for (const auto &slot : storage_.get()->objects)
+            work.drain();
+            for (auto index : weak) {
+                const auto &slot = storage.objects[index];
                 if (slot.marked && slot.object->data.is_WeakMap())
                     slot.object->data.as_WeakMap().value.trace_values(alive, mark_value);
+            }
             if (work.is_empty() && symbols.revision() == revision)
                 break;
         }
-        for (auto &slot : storage_.get()->objects) {
+        for (auto index : weak) {
+            auto &slot = storage.objects[index];
             if (!slot.marked)
                 continue;
             if (slot.object->data.is_FinalizationRegistry())
@@ -4025,18 +4350,23 @@ class Heap {
             if (slot.object->data.is_WeakSet())
                 slot.object->data.as_WeakSet().value.sweep(alive);
         }
+        // A trace callback can still obtain call links during marking.
+        if (++storage.function_link_version == 0)
+            rstd::panic("function link version exhausted");
+        for (auto &link : storage.native_links)
+            link.id = {};
         usize live_object_bytes{};
         storage.next_object = storage.objects.len();
         for (usize i{}; i < storage.objects.len(); ++i) {
             auto &slot = storage.objects[i];
             if (slot.object.is_some() && !slot.marked) {
-                storage.invalidate_prototype_paths(*slot.object);
+                storage.invalidate_property_paths(*slot.object);
                 slot.object = None();
                 if (slot.generation != ~rstd::uint64_t(0))
                     ++slot.generation;
             }
             if (slot.object.is_some())
-                live_object_bytes += usize(sizeof(ObjectSlot));
+                live_object_bytes += usize(sizeof(ObjectSlot)) + slot.object->payload_bytes();
             else if (i < storage.next_object && slot.generation != ~rstd::uint64_t(0))
                 storage.next_object = i;
             slot.marked = false;
