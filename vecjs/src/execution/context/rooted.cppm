@@ -17,6 +17,21 @@ class RootedExecutionContext {
     GeneratorKind generator_kind_{GeneratorKind::None};
     Option<ScriptOrModule> active_script_;
     Option<RealmId> realm_;
+    ObjectId ordinary_function_{};
+    friend class Runtime;
+
+    // The heap resolves the complete object id before this check. Callable metadata is immutable.
+    inline auto matches_function(const ObjectId &id, const FunctionCode &code,
+                                 RealmId realm, bool strict) -> bool {
+        if (ordinary_function_ == id)
+            return true;
+        if (!matches_ordinary_call(code.environment, realm, strict, code.private_environment,
+                                   code.script_or_module))
+            return false;
+        ordinary_function_ = id;
+        return true;
+    }
+    void invalidate_function() { ordinary_function_.heap = 0; }
 
   public:
     explicit RootedExecutionContext(EnvironmentRoot lexical, Option<RealmId> realm = None())
@@ -66,6 +81,7 @@ class RootedExecutionContext {
     auto set_realm(RealmId realm) -> Result<rstd::empty, HeapError> {
         if (realm.heap != lexical_.value().heap)
             return Err(HeapError::ForeignRealm);
+        invalidate_function();
         realm_ = Some(realm);
         return Ok(rstd::empty{});
     }
@@ -76,26 +92,39 @@ class RootedExecutionContext {
     auto generator_kind() const -> GeneratorKind { return generator_kind_; }
     auto active_script() const -> const Option<ScriptOrModule> & { return active_script_; }
     auto take_active_script() -> Option<ScriptOrModule> {
+        invalidate_function();
         return rstd::exchange(active_script_, None<ScriptOrModule>());
     }
     auto set_lexical(EnvironmentRoot lexical) -> Result<rstd::empty, HeapError> {
         if (lexical.value().heap != lexical_.value().heap)
             return Err(HeapError::ForeignEnvironment);
+        invalidate_function();
         lexical_ = rstd::move(lexical);
         return Ok(rstd::empty{});
     }
     auto set_variable(Option<EnvironmentRoot> variable) -> Result<rstd::empty, HeapError> {
         if (variable.is_some() && variable->value().heap != lexical_.value().heap)
             return Err(HeapError::ForeignEnvironment);
+        invalidate_function();
         variable_ = rstd::move(variable);
         return Ok(rstd::empty{});
     }
-    void set_private_environment(PrivateEnvironment value) { private_ = rstd::move(value); }
-    void set_strict(bool value) { strict_ = value; }
-    void set_generator_kind(GeneratorKind value) { generator_kind_ = value; }
+    void set_private_environment(PrivateEnvironment value) {
+        invalidate_function();
+        private_ = rstd::move(value);
+    }
+    void set_strict(bool value) {
+        invalidate_function();
+        strict_ = value;
+    }
+    void set_generator_kind(GeneratorKind value) {
+        invalidate_function();
+        generator_kind_ = value;
+    }
     auto set_active_script(Option<ScriptOrModule> value) -> Result<rstd::empty, HeapError> {
         if (value.is_some() && value->realm_id().heap != lexical_.value().heap)
             return Err(HeapError::ForeignRealm);
+        invalidate_function();
         active_script_ = rstd::move(value);
         return Ok(rstd::empty{});
     }

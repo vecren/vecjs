@@ -40,19 +40,25 @@ class GlobalEnvironment {
     static constexpr rstd::size_t property_cache_size = 128;
     Option<OrdinaryDataSlot> property_cache_[property_cache_size];
 
+    friend class Runtime;
+    using BindingScope = Heap::BindingScope;
+    auto binding_scope(EnvironmentId start) const -> BindingScope {
+        return heap_.binding_scope(start, object_);
+    }
+
     struct EnvironmentScan {
         rstd::uint64_t steps{};
         bool linkable{true};
         Option<DeclarativeBindingSlot> binding;
     };
     struct EnvironmentLink {
-        EnvironmentId start{};
+        rstd::uint64_t start{};
         rstd::uint64_t layout_version{};
         rstd::uint64_t steps{};
         Option<DeclarativeBindingSlot> binding;
 
-        inline auto matches(const EnvironmentId &environment, rstd::uint64_t version) const -> bool {
-            return layout_version == version && start == environment;
+        inline auto matches(const BindingScope &environment) const -> bool {
+            return environment.matches(start, layout_version);
         }
     };
     struct BindingLink {
@@ -215,8 +221,9 @@ class GlobalEnvironment {
                            bool strict, Span span, Linked linked, Resolved resolved, Global global,
                            EnvironmentLink *local = nullptr)
         -> decltype(global()) {
+        const auto scope = binding_scope(start);
         auto version = heap_.binding_layout_version();
-        if (local && local->matches(start, version)) {
+        if (local && local->matches(scope)) {
             rstd_try(charge_lookup(context, span, local->steps));
             return local->binding.is_some() ? linked(*local->binding) : global();
         }
@@ -224,7 +231,7 @@ class GlobalEnvironment {
         auto index = ((reinterpret_cast<rstd::size_t>(identity) >> 4) ^ start.slot.to_primitive()) %
                      binding_link_count;
         auto &link = binding_links_[index];
-        if (link.environment.matches(start, version) &&
+        if (link.environment.matches(scope) &&
             link.name.storage_identity() == identity) {
             if (local)
                 *local = link.environment;
@@ -237,7 +244,8 @@ class GlobalEnvironment {
             auto resolution =
                 rstd_try(resolve_environment(context, start, name, strict, span, &scan));
             if (scan.linkable) {
-                link = BindingLink{name, EnvironmentLink{start, version, scan.steps, scan.binding}};
+                link = BindingLink{
+                    name, EnvironmentLink{scope.identity(), version, scan.steps, scan.binding}};
                 if (local)
                     *local = link.environment;
             }
@@ -300,8 +308,15 @@ class GlobalEnvironment {
     template <class Update>
     auto try_update_number(const EnvironmentId &start, const IndexedBinding &binding,
                            Update update) -> bool {
+        return try_update_in_scope(binding_scope(start), binding, update);
+    }
+
+  private:
+    template <class Update>
+    auto try_update_in_scope(const BindingScope &start, const IndexedBinding &binding,
+                             Update &update) -> bool {
         const auto &link = binding.environment_;
-        if (!link.matches(start, heap_.binding_layout_version()))
+        if (!link.matches(start))
             return false;
         auto steps = link.steps;
         auto apply = [&](double &number) { return update(number, steps); };
@@ -312,21 +327,27 @@ class GlobalEnvironment {
         return heap_.try_update_number(Heap::GlobalBinding{object_, binding.global_.slot()}, apply);
     }
     template <class Context>
-    auto try_prepare_binding(Context &context, const EnvironmentId &start,
-                             const IndexedBinding &binding) -> Option<BindingTarget> {
+    auto try_prepare_in_scope(Context &context, const BindingScope &start,
+                              const IndexedBinding &binding) -> Option<BindingTarget> {
         const auto &link = binding.environment_;
-        if (!link.matches(start, heap_.binding_layout_version()))
+        if (!link.matches(start))
             return None();
         if (link.binding.is_some()) {
             if (context.try_charge_fused_steps(link.steps))
                 return Some(BindingTarget::Declarative(*link.binding));
-        } else if (object_.borrow(binding.global_) &&
+        } else if (start.borrow(binding.global_) &&
                    context.try_charge_fused_steps(link.steps + 1)) {
             return Some(BindingTarget::Global(binding.global_.slot()));
         }
         return None();
     }
 
+  public:
+    template <class Context>
+    auto try_prepare_binding(Context &context, const EnvironmentId &start,
+                             const IndexedBinding &binding) -> Option<BindingTarget> {
+        return try_prepare_in_scope(context, binding_scope(start), binding);
+    }
     template <class Context>
     auto load_prepared(Context &context, const BindingTarget &target, const JsString &name,
                        bool strict, Span span) -> Result<ValueResult, Diagnostic> {
@@ -509,14 +530,21 @@ class GlobalEnvironment {
     // The linked value can be borrowed until the next reentrant operation.
     inline auto borrow_binding(const EnvironmentId &start, const IndexedBinding &binding) const
         -> BorrowedBinding {
+        return borrow_in_scope(binding_scope(start), binding);
+    }
+
+  private:
+    inline auto borrow_in_scope(const BindingScope &start, const IndexedBinding &binding) const
+        -> BorrowedBinding {
         const auto &link = binding.environment_;
-        if (!link.matches(start, heap_.binding_layout_version()))
+        if (!link.matches(start))
             return {};
         if (link.binding.is_some())
             return {heap_.borrow_direct_binding(*link.binding), link.steps};
-        return {object_.borrow(binding.global_), link.steps + 3};
+        return {start.borrow(binding.global_), link.steps + 3};
     }
 
+  public:
     template <class Context>
     auto load_binding(Context &context, EnvironmentId start, IndexedBinding &binding,
                       const JsString &name, bool strict, bool allow_unresolvable, Value &destination,

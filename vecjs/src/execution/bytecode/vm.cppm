@@ -838,6 +838,16 @@ class Frame {
         // Slot operands are verified and the local arrays do not resize during execution.
         auto *const initialized = initialized_.is_empty() ? nullptr : initialized_.data();
         auto *const locals = values_.data();
+        // These windows are the inputs and outputs of verified operations. A fused
+        // method load uses the two outputs of its adjacent property-for-call.
+        auto input = [this, locals](usize depth) -> Value & {
+            debug_assert(depth > usize() && depth <= stack_top_ - code_->slots().len());
+            return locals[(stack_top_ - depth).to_primitive()];
+        };
+        auto output = [this, locals](usize offset = usize()) -> Value & {
+            debug_assert(stack_top_ < value_limit_ && offset < value_limit_ - stack_top_);
+            return locals[(stack_top_ + offset).to_primitive()];
+        };
         // Code verifies constant indices before fusion and keeps the pool immutable.
         const auto *constants = code_->constants().as_raw_ptr();
         auto read_slot = [this, initialized, locals](usize index) -> const Value * {
@@ -850,7 +860,8 @@ class Frame {
             const auto *value = read_slot(index);
             if (!value)
                 return false;
-            push(*value);
+            output() = *value;
+            ++stack_top_;
             return true;
         };
         auto apply_number_constants = [&](Value &left, const Operation *first) {
@@ -869,9 +880,9 @@ class Frame {
             }
             pc_ += usize(count);
         };
-        auto read_input = [constants, read_slot](const Operation &input) -> const Value * {
-            return input.op == Op::Constant ? &constants[input.operand.to_primitive()]
-                                            : read_slot(input.operand);
+        auto read_input = [constants, read_slot](const Operation &source) -> const Value * {
+            return source.op == Op::Constant ? &constants[source.operand.to_primitive()]
+                                             : read_slot(source.operand);
         };
         auto try_direct_call = [this, &context, read_input](const Operation *field, Value &callee,
                                                           Value &receiver) {
@@ -908,26 +919,31 @@ class Frame {
             return true;
         };
         while (pc_ < instructions.len()) {
-            auto *cursor = &instructions[pc_];
-            // Pure loads advance in order without re-entering the indirect switch.
-            for (;;) {
-                ++pc_;
-                if (!context.try_charge_instructions(1)) [[unlikely]]
-                    rstd_try(context.tick(cursor->span));
-                if (cursor->op == Op::Constant) {
-                    push(constants[cursor->operand.to_primitive()]);
-                } else if (cursor->op == Op::LoadSlot) {
-                    if (!push_slot(cursor->operand)) [[unlikely]]
-                        return Ok(context.uninitialized_local(slots[cursor->operand].name));
-                } else
-                    break;
-                rstd_assert(pc_ < instructions.len());
-                ++cursor;
-            }
+            const auto *cursor = &instructions[pc_++];
             const auto &instruction = *cursor;
+            if (!context.try_charge_instructions(1)) [[unlikely]]
+                rstd_try(context.tick(instruction.span));
             const auto argument = instruction.operand;
             const auto &span = instruction.span;
             switch (instruction.op) {
+            case Op::Constant:
+                output() = constants[argument.to_primitive()];
+                ++stack_top_;
+                break;
+            case Op::LoadSlot:
+                if (!push_slot(argument)) [[unlikely]]
+                    return Ok(context.uninitialized_local(slots[argument].name));
+                // Each verified load has a successor. Leave a TDZ or budget failure at its own PC.
+                if (cursor[1].op == Op::LoadSlot && cursor[2].op == Op::Constant) {
+                    const auto *value = read_slot(cursor[1].operand);
+                    if (value && context.try_charge_instructions(2)) {
+                        output() = *value;
+                        output(usize(1)) = constants[cursor[2].operand.to_primitive()];
+                        stack_top_ += usize(2);
+                        pc_ += usize(2);
+                    }
+                }
+                break;
             case Op::AddSlotConstantDrop: {
                 if ((!initialized || initialized[argument.to_primitive()]) &&
                     slots[argument].kind != SlotKind::Const) {
@@ -1047,7 +1063,7 @@ class Frame {
             }
             case Op::StoreReferenceDrop:
             case Op::StoreReference: {
-                const auto &value = operand(usize(1));
+                const auto &value = input(usize(1));
                 if (!try_store_reference(context, value)) {
                     auto result =
                         rstd_try(context.store_reference(full_reference(context), value, span));
@@ -1069,8 +1085,9 @@ class Frame {
                 const auto *base = read_slot(argument);
                 if (!base) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
-                auto &destination = value_slot(stack_top_++);
+                auto &destination = output();
                 destination = *base;
+                ++stack_top_;
                 apply_number_constants(destination, cursor + 1);
                 break;
             }
@@ -1078,8 +1095,8 @@ class Frame {
                 const auto *base = read_slot(argument);
                 if (!base) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
-                auto &callee = value_slot(stack_top_);
-                auto &receiver = value_slot(stack_top_ + usize(1));
+                auto &callee = output();
+                auto &receiver = output(usize(1));
                 if (context.try_load_slot_method(*base, *code_, cursor[1].operand, callee,
                                                  receiver)) {
                     ++pc_;
@@ -1099,8 +1116,8 @@ class Frame {
                                       instruction.op == Op::LoadBindingMethod;
                 const bool for_call = instruction.op == Op::LoadBindingForCall ||
                                       instruction.op == Op::LoadBindingMethod;
-                auto &destination = value_slot(stack_top_);
-                auto *receiver = for_call ? &value_slot(stack_top_ + usize(1)) : nullptr;
+                auto &destination = output();
+                auto *receiver = for_call ? &output(usize(1)) : nullptr;
                 auto loaded = context.try_load_binding(*code_, argument, destination, receiver,
                                                        property ? &cursor[1].operand : nullptr);
                 if (loaded == BindingLoad::Miss) [[unlikely]] {
@@ -1162,8 +1179,8 @@ class Frame {
                 const auto consumed = argument + usize(2);
                 const auto start = stack_top_ - consumed;
                 const auto arguments = call_arguments(instruction);
-                auto &callee = value_slot(start);
-                const auto &receiver = value_slot(start + usize(1));
+                auto &callee = input(consumed);
+                const auto &receiver = input(consumed - usize(1));
                 if (instruction.op == Op::TailCall)
                     return context.tail_call(callee, receiver, arguments, span);
                 // Keep the entire window live until the callee slot holds the outcome.
@@ -1188,7 +1205,7 @@ class Frame {
                 break;
             }
             case Op::BinaryConstant: {
-                auto &left = value_slot(stack_top_ - usize(1));
+                auto &left = input(usize(1));
                 const auto &right = constants[argument.to_primitive()];
                 const auto operation = static_cast<Punctuator>(cursor[1].operand.to_primitive());
                 if (apply_constant(operation, left, right, 1, 0))
@@ -1212,8 +1229,8 @@ class Frame {
                 break;
             }
             case Op::CompareJumpIfFalse: {
-                const auto &left = operand(usize(2));
-                const auto &right = operand(usize(1));
+                const auto &left = input(usize(2));
+                const auto &right = input(usize(1));
                 if (left.is_Number() && right.is_Number() && context.try_charge_fused_steps(1)) {
                     const auto &branch = instructions[pc_++];
                     const auto operation = static_cast<Punctuator>(argument.to_primitive());
@@ -1233,8 +1250,8 @@ class Frame {
                 if (instruction.op == Op::Compound)
                     operation = operators::assignment_operation(operation);
                 const auto right = stack_top_ - usize(1);
-                auto &left = value_slot(right - usize(1));
-                const auto &rhs = value_slot(right);
+                auto &left = input(usize(2));
+                const auto &rhs = input(usize(1));
                 if (left.is_Number() && rhs.is_Number()) {
                     operators::apply_number_binary(operation, left, rhs.as_Number().value);
                     stack_top_ = right;

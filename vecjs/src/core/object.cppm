@@ -9,13 +9,14 @@ import rstd;
 using namespace rstd::prelude;
 
 export namespace vecjs {
+struct Property;
 class OrdinaryDataSlot {
     ObjectId object_;
-    usize position_;
+    const Property *property_;
     rstd::uint64_t layout_version_;
 
-    OrdinaryDataSlot(ObjectId object, usize position, rstd::uint64_t layout_version)
-        : object_(object), position_(position), layout_version_(layout_version) {}
+    OrdinaryDataSlot(ObjectId object, const Property *property, rstd::uint64_t layout_version)
+        : object_(object), property_(property), layout_version_(layout_version) {}
     friend class Heap;
 
   public:

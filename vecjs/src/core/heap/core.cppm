@@ -301,9 +301,6 @@ class ObjectProperties {
         const auto &property = *entries_[position];
         return property.accessor ? nullptr : &property.value;
     }
-    inline auto borrow_data_value(usize position, rstd::uint64_t version) const -> const Value * {
-        return version == layout_version_ ? borrow_data_value(position) : nullptr;
-    }
     inline auto borrow_writable_value(usize position) -> Value * {
         auto &property = *entries_[position];
         return !property.accessor && property.writable ? &property.value : nullptr;
@@ -564,6 +561,7 @@ struct EnvironmentSlot {
     Option<EnvironmentRecord> environment;
     bool marked{};
     bool linked{};
+    rstd::uint64_t binding_identity{};
 };
 
 class RootData {
@@ -1677,20 +1675,35 @@ class Heap {
         return record.is_ok() ? record.unwrap()->borrow_direct(slot.position_) : nullptr;
     }
 
+  private:
+    // The holder must be resolved first or kept rooted with a unique shared layout.
+    // A Vec move preserves the buffer. Erasing or relocating entries changes the layout.
+    static inline auto data_property(const ObjectProperties &table, const OrdinaryDataSlot &slot)
+        -> const Property * {
+        if (slot.layout_version_ != table.layout_version() || slot.property_->accessor)
+            return nullptr;
+        return slot.property_;
+    }
+    static inline auto data_property(ObjectProperties &table, const OrdinaryDataSlot &slot)
+        -> Property * {
+        // Only a mutable table can redeem a slot issued by a const lookup for writing.
+        return const_cast<Property *>(data_property(static_cast<const ObjectProperties &>(table),
+                                                    slot));
+    }
+    static inline auto borrow_data(const ObjectProperties &table, const OrdinaryDataSlot &slot)
+        -> const Value * {
+        const auto *property = data_property(table, slot);
+        return property ? &property->value : nullptr;
+    }
+
+  public:
     class DataRead {
-        OrdinaryDataSlot slot_{ObjectId{}, usize(), 0};
-        const Property *property_{};
+        OrdinaryDataSlot slot_{ObjectId{}, nullptr, 0};
         friend class Heap;
 
-        DataRead(OrdinaryDataSlot slot, const Property &property)
-            : slot_(slot), property_(&property) {}
-
-        // The caller verifies the holder's identity and liveness. Moving a Vec transfers its
-        // buffer, and reallocation or erasure changes the layout before moving entries.
+        explicit DataRead(OrdinaryDataSlot slot) : slot_(slot) {}
         inline auto borrow(const ObjectProperties &table) const -> const Value * {
-            if (slot_.layout_version_ != table.layout_version() || property_->accessor)
-                return nullptr;
-            return &property_->value;
+            return borrow_data(table, slot_);
         }
 
       public:
@@ -1715,10 +1728,48 @@ class Heap {
         inline auto id() const -> ObjectId { return id_; }
         inline auto borrow(const OrdinaryDataSlot &slot) const -> const Value * {
             const auto *table = table_.get();
-            return table ? table->borrow_data_value(slot.position_, slot.layout_version_) : nullptr;
+            return table ? borrow_data(*table, slot) : nullptr;
         }
     };
 
+  private:
+    friend class GlobalEnvironment;
+    // Borrowed by the active frame. Only the identity and version survive in binding links.
+    class BindingScope {
+        rstd::uint64_t identity_{};
+        const rstd::uint64_t *layout_{};
+        const ObjectProperties *table_{};
+        friend class Heap;
+        BindingScope(rstd::uint64_t identity, const HeapStorage &storage,
+                     const ObjectProperties *table)
+            : identity_(identity), layout_(&storage.binding_layout_version), table_(table) {}
+
+      public:
+        BindingScope() = default;
+        auto identity() const -> rstd::uint64_t { return identity_; }
+        inline auto matches(rstd::uint64_t identity, rstd::uint64_t version) const -> bool {
+            return identity && identity_ == identity && *layout_ == version;
+        }
+        inline auto borrow(const DataRead &read) const -> const Value * {
+            return table_ ? read.borrow(*table_) : nullptr;
+        }
+    };
+    auto binding_scope(EnvironmentId start, const GlobalObject &object) -> BindingScope {
+        auto &storage = *storage_.get();
+        auto index = storage.environment_index(start);
+        if (index.is_err())
+            return {};
+        auto &slot = storage.environments[index.unwrap()];
+        if (!slot.binding_identity) {
+            static rstd::uint64_t next = 1;
+            slot.binding_identity = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+            if (!slot.binding_identity)
+                rstd::panic("binding scope identity exhausted");
+        }
+        return BindingScope(slot.binding_identity, storage, object.table_.get());
+    }
+
+  public:
     auto root_global_object(ObjectId id) -> Result<GlobalObject, HeapError> {
         auto &object = *rstd_try(storage_.get()->resolve(id));
         Rc<ObjectProperties> table;
@@ -1741,11 +1792,11 @@ class Heap {
     }
     auto mutable_binding(GlobalBinding binding) -> Value * {
         const auto &slot = binding.slot;
-        auto &object = binding.object;
-        if (!object.table_ || slot.object_ != object.id_ || slot.object_.heap != storage_->id ||
-            slot.layout_version_ != object.table_->layout_version())
+        auto *table = binding.object.table_.get();
+        if (!table || slot.object_.heap != storage_->id)
             return nullptr;
-        return object.table_.get()->borrow_writable_value(slot.position_);
+        auto *property = data_property(*table, slot);
+        return property && property->writable ? &property->value : nullptr;
     }
 
   public:
@@ -1844,7 +1895,7 @@ class Heap {
         const auto &properties = object.properties();
         auto layout_version = properties.layout_version();
         if (slot.is_some() && slot->object_ == id && slot->layout_version_ == layout_version) {
-            const auto &property = properties[slot->position_];
+            const auto &property = *slot->property_;
             if (property.key.is_string() && property.key.string() == name) {
                 if (!property.accessor)
                     return &property;
@@ -1857,7 +1908,7 @@ class Heap {
             slot = None();
             return nullptr;
         }
-        slot = Some(OrdinaryDataSlot(id, *index, layout_version));
+        slot = Some(OrdinaryDataSlot(id, &properties[*index], layout_version));
         return &properties[*index];
     }
 
@@ -1879,18 +1930,22 @@ class Heap {
         const auto *object = rstd_try(storage_->resolve(id));
         const auto *property = find_own_ordinary_data(id, *object, name, slot);
         if (read)
-            *read = property ? DataRead(*slot, *property) : DataRead{};
+            *read = property ? DataRead(*slot) : DataRead{};
         return Ok(property ? &property->value : nullptr);
     }
     auto write_own_ordinary_data_value(const OrdinaryDataSlot &slot, const Value &value)
         -> Result<Option<bool>, HeapError> {
         auto *object = rstd_try(storage_.get()->resolve(slot.object_));
-        auto &properties = object->properties();
-        if (!object->data.is_Ordinary() || slot.layout_version_ != properties.layout_version() ||
-            properties[slot.position_].accessor)
+        if (!object->data.is_Ordinary())
+            return Ok(None<bool>());
+        auto *property = data_property(object->properties(), slot);
+        if (!property)
             return Ok(None<bool>());
         rstd_try(storage_->validate(value));
-        return Ok(Some(properties.write_data_value(slot.position_, value)));
+        if (!property->writable)
+            return Ok(Some(false));
+        property->value = value;
+        return Ok(Some(true));
     }
     auto write_own_ordinary_data_value(ObjectId id, const PropertyKey &key, const Value &value)
         -> Result<bool, HeapError> {
@@ -3526,8 +3581,8 @@ class Heap {
             if (path && path->link_ && named && !data.is_TypedArray() && !data.is_Arguments()) {
                 auto &link = *path->link_;
                 link.base_ = path->base_;
-                link.data_ = DataRead(OrdinaryDataSlot(id, *index, object.properties().layout_version()),
-                                      property);
+                link.data_ = DataRead(OrdinaryDataSlot(id, &property,
+                                                       object.properties().layout_version()));
                 link.steps_ = path->steps_;
                 link.path_version_ = path->path_version_;
             }
@@ -3994,6 +4049,7 @@ class Heap {
             if (slot.environment.is_some() && !slot.marked) {
                 reclaimed_linked_environment |= slot.linked;
                 slot.linked = false;
+                slot.binding_identity = 0;
                 slot.environment = None();
                 if (slot.generation != ~rstd::uint64_t(0))
                     ++slot.generation;

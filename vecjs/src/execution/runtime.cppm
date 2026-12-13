@@ -2207,8 +2207,8 @@ class Runtime {
         DepthGuard depth(*this);
         // Only the retained body and caller window survive re-entry into JavaScript.
         if (!frame.call.body->has_binding_context() &&
-            context_.matches_ordinary_call(code.environment, target_realm, frame.call.strict,
-                                           code.private_environment, code.script_or_module))
+            context_.matches_function(frame.window.callee.as_Object().id, code, target_realm,
+                                      frame.call.strict))
             return execute_prepared(frame);
         return enter_prepared_context(code, target_realm, frame);
     }
@@ -2824,6 +2824,7 @@ class Runtime {
         Rc<RealmRecord::BytecodeLinks> links{};
         GlobalEnvironment *linked_environment{};
         EnvironmentId linked_start{};
+        GlobalEnvironment::BindingScope linked_scope{};
         builtins::math::BinaryExpression common{};
 
         inline auto binding_environment() -> GlobalEnvironment & {
@@ -2832,10 +2833,15 @@ class Runtime {
         inline auto binding_start() const -> EnvironmentId {
             return linked_environment ? linked_start : runtime.context_.lexical().value();
         }
+        void set_binding_start(EnvironmentId start) {
+            linked_start = start;
+            if (linked_environment)
+                linked_scope = linked_environment->binding_scope(start);
+        }
         auto link_bytecode(const bytecode::Code &code) -> RealmRecord::BytecodeLinks & {
             auto &realm = runtime.realm();
             linked_environment = &realm.environment();
-            linked_start = runtime.context_.lexical().value();
+            set_binding_start(runtime.context_.lexical().value());
             links = realm.bytecode_links(code);
             return *links.get();
         }
@@ -2849,22 +2855,22 @@ class Runtime {
         auto snapshot() const -> ExecutionContext { return runtime.context_.snapshot(); }
         void set_lexical(EnvironmentId environment) {
             runtime.context_.set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
-            linked_start = environment;
+            set_binding_start(environment);
         }
         auto enter_scope(const Script &script, ScopeId scope, bool head) -> EnvironmentId {
             auto entered = runtime.enter_lexical_scope(script, scope,
                                                        head ? LexicalEntry::Head : LexicalEntry::Hoisted);
-            linked_start = entered;
+            set_binding_start(entered);
             return entered;
         }
         auto enter_catch(const Script &script, PatternId pattern) -> EnvironmentId {
             auto entered = runtime.enter_catch_scope(script, pattern);
-            linked_start = entered;
+            set_binding_start(entered);
             return entered;
         }
         auto enter_with(Value value, Span span) -> Result<Completion, Diagnostic> {
             auto result = runtime.enter_with_scope(rstd::move(value), span);
-            linked_start = runtime.context_.lexical().value();
+            set_binding_start(runtime.context_.lexical().value());
             return result;
         }
         auto to_object(Value value, Span span) -> Result<Completion, Diagnostic> {
@@ -2876,7 +2882,7 @@ class Runtime {
         }
         auto next_iteration(const Script &script, ScopeId scope) -> EnvironmentId {
             auto entered = runtime.next_iteration(script, scope);
-            linked_start = entered;
+            set_binding_start(entered);
             return entered;
         }
         auto create_closure(const Script &script, ExpressionId expression,
@@ -2899,12 +2905,12 @@ class Runtime {
         }
         template <class Update>
         auto try_update_number(const bytecode::Code &code, usize index, Update update) -> bool {
-            return binding_environment().try_update_number(
-                binding_start(), bytecode_links(code).binding(index), update);
+            const auto &site = bytecode_links(code).binding(index);
+            return linked_environment->try_update_in_scope(linked_scope, site, update);
         }
         inline auto try_prepare_binding(const bytecode::Code &code, usize index) -> Option<BindingTarget> {
-            return binding_environment().try_prepare_binding(
-                *this, binding_start(), bytecode_links(code).binding(index));
+            const auto &site = bytecode_links(code).binding(index);
+            return linked_environment->try_prepare_in_scope(*this, linked_scope, site);
         }
         auto resolve_binding(const bytecode::Code &code, usize index, Span span)
             -> Result<ReferenceResult, Diagnostic> {
@@ -3028,7 +3034,7 @@ class Runtime {
             using bytecode::BindingLoad;
             auto &sites = bytecode_links(code);
             const auto &site = sites.binding(binding);
-            const auto linked = linked_environment->borrow_binding(linked_start, site);
+            const auto linked = linked_environment->borrow_in_scope(linked_scope, site);
             if (!linked.value)
                 return BindingLoad::Miss;
             if (field && try_load_linked_property(*linked.value, code.named_property(*field),
