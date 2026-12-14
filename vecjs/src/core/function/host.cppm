@@ -69,13 +69,20 @@ struct HostServices {
         auto make_bytes(slice<u8> bytes) -> Result<Completion, Diagnostic> {
             return rstd::trait_call<16>(this, bytes);
         }
+        auto make_array() -> Result<Completion, Diagnostic> { return rstd::trait_call<17>(this); }
+        auto is_array(Value value) -> Result<Completion, Diagnostic> {
+            return rstd::trait_call<18>(this, value);
+        }
+        auto object_keys(Value value) -> Result<Completion, Diagnostic> {
+            return rstd::trait_call<19>(this, value);
+        }
     };
     template <class T>
     using Funcs = rstd::TraitFuncs<&T::get, &T::call, &T::construct, &T::to_string, &T::to_number,
                                    &T::make_object, &T::define, &T::retain, &T::tick, &T::collect,
                                    &T::type_error, &T::detach_array_buffer, &T::shared_array_buffer,
                                    &T::import_shared_array_buffer, &T::start_task, &T::copy_bytes,
-                                   &T::make_bytes>;
+                                   &T::make_bytes, &T::make_array, &T::is_array, &T::object_keys>;
 };
 using HostContext = rstd::mut_ref<rstd::dyn<HostServices>>;
 using HostCallback = rstd::dyn<

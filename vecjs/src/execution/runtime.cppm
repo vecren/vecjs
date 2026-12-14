@@ -16,6 +16,7 @@ import :execution.bytecode.code;
 import :execution.bytecode.compiler;
 import :execution.bytecode.vm;
 import :builtins.dispatch;
+import :builtins.object.core;
 import :builtins.global.uri;
 import :builtins.math;
 import :builtins.json;
@@ -1941,10 +1942,11 @@ class Runtime {
         auto retain(Value value) -> Result<rstd::empty, Diagnostic> {
             if (failure.is_some())
                 return Err(Diagnostic(*failure));
-            auto root = runtime.heap_.root(value);
+            auto root = runtime.heap_.root_if_traced(value);
             if (root.is_err())
                 return Err(fail("host supplied an invalid value handle"_str));
-            roots.push(root.unwrap());
+            if (root->is_some())
+                roots.push(root.unwrap().unwrap());
             return Ok(rstd::empty{});
         }
         auto completed(Result<Completion, Diagnostic> result) -> Result<Completion, Diagnostic> {
@@ -2004,9 +2006,25 @@ class Runtime {
         }
         auto make_object() -> Result<Completion, Diagnostic> {
             rstd_try(tick());
-            auto object =
-                runtime.heap_.make_object(Some(id(runtime.realm().object_prototype()))).unwrap();
+            auto object = runtime.make_object_literal();
             return completed(Ok(Completion::normal(object.value())));
+        }
+        auto make_array() -> Result<Completion, Diagnostic> {
+            rstd_try(tick());
+            auto array = runtime.make_array_literal();
+            return completed(Ok(Completion::normal(array.value())));
+        }
+        auto is_array(Value value) -> Result<Completion, Diagnostic> {
+            rstd_try(tick());
+            rstd_try(retain(value));
+            OperationContext context{runtime};
+            return completed(context.is_array(value, span));
+        }
+        auto object_keys(Value value) -> Result<Completion, Diagnostic> {
+            rstd_try(tick());
+            rstd_try(retain(value));
+            OperationContext context{runtime};
+            return completed(builtins::object::enumerate(context, NativeFunction::ObjectKeys, value, span));
         }
         auto define(Value object, PropertyKey key, const PropertyDescriptor &descriptor)
             -> Result<Completion, Diagnostic> {

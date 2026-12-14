@@ -11,11 +11,15 @@ archive = "vecjs.host"
 [features.http]
 default = false
 
+[features.serde]
+default = false
+
 [usage]
 options = ["-Wall", "-Wextra", "-Werror=return-type"]
 
 [dependencies]
 vecjs = { workspace = true, pub = true }
+rstd-serde = { version = "0.1.19", condition = "feature.serde", pub = true }
 ncrequest = { version = "0.2.0", condition = "feature.http", pub = true }
 licrypto = { version = "0.2.0", condition = "feature.http" }
 
