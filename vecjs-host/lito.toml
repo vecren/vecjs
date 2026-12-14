@@ -27,3 +27,8 @@ rstd-nostd = { workspace = true, usage = "link" }
 name = "jsx"
 sources = ["tests/jsx.cpp", "tests/tsx.cpp"]
 link-stdlib = false
+
+[[test]]
+name = "native"
+sources = ["tests/native.cpp"]
+link-stdlib = false
