@@ -612,6 +612,22 @@ class Frame {
             drop();
             break;
         }
+        case Op::CreateObjectStores: {
+            auto &object = value_slot(stack_top_++);
+            context.make_object(object);
+            const auto slot = code_->operations()[pc_].operand;
+            if (initialized_[slot] || !context.try_charge_instructions(1))
+                break;
+            const auto id = object.as_Object().id;
+            pop_into(value_slot(slot));
+            initialized_[slot] = true;
+            ++pc_;
+            auto read = [&](usize index) {
+                return slot_input(index, initialized_.data(), values_.data());
+            };
+            pc_ += context.try_initialize_object(id, *code_, pc_ - usize(2), read);
+            break;
+        }
         case Op::CreateObject: {
             auto read_field = [&](const Operation &source, rstd::uint64_t &steps) -> const Value * {
                 if (source.op == Op::Constant)
@@ -939,6 +955,20 @@ class Frame {
             scopes_[scopes_.len() - usize(1)] =
                 context.next_iteration(code_->script(), ScopeId{argument});
             break;
+        case Op::ResetScopeSlots:
+            for (unsigned i{}; i < instruction.flags; ++i) {
+                const auto slot = argument + usize(i);
+                value_slot(slot) = Value{};
+                initialized_[slot] = false;
+            }
+            break;
+        case Op::InitBindingSlot: {
+            const auto slot = usize(instruction.flags);
+            rstd_try(context.charge_local_binding(code_->script(), PatternId{argument}));
+            pop_into(value_slot(slot));
+            initialized_[slot] = true;
+            break;
+        }
         case Op::BindPattern:
             if (instruction.flags && context.try_initialize_identifier(
                                          code_->script(), PatternId{argument}, operand(usize(1)))) {
@@ -1188,18 +1218,36 @@ class Frame {
         stack_top_ += usize(2);
         const auto first = stack_top_;
         const auto end = pc_ + usize(count);
-        while (pc_ < end) {
+        auto read = [&]() -> const Value * {
             const auto next = context.borrow_binding(*code_, instructions[pc_].operand);
             if (!next.value || !context.try_charge_instructions(1, next.steps))
-                break;
-            push(*next.value);
+                return nullptr;
             ++pc_;
+            return next.value;
+        };
+        if (count == 2) {
+            const auto *left = read();
+            if (!left)
+                return;
+            const auto *right = read();
+            if (!right || !context.try_loaded_pair(callee, receiver, *left, *right)) {
+                push(*left);
+                if (right)
+                    push(*right);
+                return;
+            }
+        } else {
+            while (pc_ < end) {
+                const auto *value = read();
+                if (!value)
+                    return;
+                push(*value);
+            }
+            if (!context.try_loaded_call(callee, receiver, call_arguments(instructions[pc_])))
+                return;
         }
-        if (pc_ == end &&
-            context.try_loaded_call(callee, receiver, call_arguments(instructions[pc_]))) {
-            ++pc_;
-            truncate_stack(first - usize(1));
-        }
+        ++pc_;
+        truncate_stack(first - usize(1));
     }
 
     template <class Context> auto dispatch(Context &context) -> Result<Completion, Diagnostic> {
@@ -1266,11 +1314,11 @@ class Frame {
                 right = materialize(*right, second, usize(3));
             pc_ += usize(count);
             const auto &receiver = constants[cursor[1].operand.to_primitive()];
-            output() = callee;
-            if (context.try_binary_call(output(), *left, *right, &receiver, 1)) {
+            if (context.try_binary_call(output(), callee, *left, *right, &receiver, 1)) {
                 ++pc_;
                 ++stack_top_;
             } else {
+                output() = callee;
                 output(usize(1)) = receiver;
                 if (!left_count)
                     output(usize(2)) = *left;
@@ -1309,7 +1357,7 @@ class Frame {
             const auto *second = read_input(field[2]);
             constexpr unsigned count = 3;
             if (!first || !second ||
-                !context.try_binary_call(callee, *first, *second, &receiver, count))
+                !context.try_binary_call(callee, callee, *first, *second, &receiver, count))
                 return false;
             receiver.release_owned_payload();
             pc_ += usize(count);
@@ -1364,6 +1412,28 @@ class Frame {
                     rstd_try(context.tick_fused_step(span));
                 output() = *read_slot(argument);
                 ++stack_top_;
+                break;
+            case Op::LocalIteration: {
+                if (!instruction.flags || !context.can_repeat_locally())
+                    break;
+                const auto *test = &instructions[argument];
+                const auto *left = read_slot(test->operand);
+                const auto *right = read_input(test[1]);
+                if (!left || !left->is_Number() || !right || !right->is_Number() ||
+                    !context.try_charge_instructions(5, instruction.flags))
+                    break;
+                auto &slot = locals[test->operand.to_primitive()].as_Number().value;
+                slot = operators::update_number(slot, (cursor[1].flags & 1u) != 0);
+                jump(context, argument);
+                ++pc_;
+                compare_slot(test, slot, right->as_Number().value);
+                break;
+            }
+            case Op::LoadBindingSlot:
+                if (!context.try_charge_fused_steps(instruction.flags)) [[unlikely]]
+                    rstd_try(context.charge_lookup(span, instruction.flags));
+                if (!push_slot(argument)) [[unlikely]]
+                    return Ok(context.uninitialized_local(slots[argument].name));
                 break;
             case Op::LoadSlot:
                 if (!push_slot(argument)) [[unlikely]]
@@ -1569,6 +1639,10 @@ class Frame {
                 }
                 break;
             }
+            case Op::LoadBindingSlotNumber:
+                if (!context.try_charge_fused_steps(instruction.flags)) [[unlikely]]
+                    rstd_try(context.charge_lookup(span, instruction.flags));
+                [[fallthrough]];
             case Op::LoadSlotNumber: {
                 const auto *base = read_slot(argument);
                 if (!base) [[unlikely]]
@@ -1604,9 +1678,9 @@ class Frame {
                     pc_ += usize(count);
                     remaining = 1;
                 }
-                const auto call =
-                    value ? context.try_slot_call(output(), *callee, receiver, *value, remaining)
-                          : SlotCall::Miss;
+                const auto call = value
+                                      ? context.try_slot_call(output(), *callee, *value, remaining)
+                                      : SlotCall::Miss;
                 if (call == SlotCall::Miss) {
                     output() = *callee;
                     // A computed argument is already in its final slot. Resume at Call.
@@ -1798,7 +1872,8 @@ class Frame {
             }
             case Op::CallRepeated: {
                 const auto start = stack_top_ - usize(4);
-                if (context.try_binary_call(value_slot(start), operand(usize(2)), operand(usize(1)))) {
+                if (context.try_binary_call(value_slot(start), value_slot(start), operand(usize(2)),
+                                            operand(usize(1)))) {
                     truncate_stack(start + usize(1));
                     break;
                 }
@@ -1919,6 +1994,14 @@ class Frame {
                 replace_operands(usize(2), rstd::move(result).take_value());
                 break;
             }
+            case Op::UpdateBindingSlot:
+                if (!context.try_charge_fused_steps(instruction.update_lookups() + 1))
+                    [[unlikely]] {
+                    rstd_try(context.charge_lookup(span, instruction.update_lookups()));
+                    rstd_try(context.tick_fused_step(cursor[1].span));
+                }
+                ++pc_;
+                [[fallthrough]];
             case Op::UpdateSlotLoop:
             case Op::UpdateSlotDrop:
             case Op::UpdateSlot: {
@@ -1969,7 +2052,8 @@ class Frame {
                     slot = next;
                     push(Value::Number(prefix ? next : previous));
                 } else {
-                    auto result = rstd_try(context.to_numeric(target, span));
+                    auto result = rstd_try(context.to_numeric(
+                        target, instruction.op == Op::UpdateBindingSlot ? cursor[1].span : span));
                     if (result.abrupt())
                         return Ok(rstd::move(result));
                     auto next = context.update_numeric(*result.value(), increment);

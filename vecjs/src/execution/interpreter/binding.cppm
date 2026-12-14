@@ -321,6 +321,24 @@ class BindingExecution {
     static constexpr unsigned simple_parameter_steps = 5 + 1 + 1;
     static constexpr unsigned simple_parameter_depth = 2;
 
+    // A frame slot needs the same interruption points as a declarative identifier.
+    template <class Enter, class Tick>
+    static auto charge_local_identifier(const Script &script, PatternId pattern, Enter enter,
+                                        Tick tick) -> Result<rstd::empty, Diagnostic> {
+        const auto &target = script.pattern(pattern);
+        auto binding = enter();
+        rstd_try(tick(target.span));
+        {
+            auto expression = enter();
+            const auto span = script.expression(target.data.as_Target().expression).span;
+            rstd_try(tick(span));
+            rstd_try(tick(span));
+        }
+        for (unsigned i = 3; i < simple_parameter_steps; ++i)
+            rstd_try(tick(target.span));
+        return Ok(rstd::empty{});
+    }
+
     explicit BindingExecution(BindingRequest request)
         : script_(rstd::move(request.script)), context_(rstd::move(request.context)),
           initialize_(request.initialize) {

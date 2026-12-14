@@ -198,8 +198,9 @@ class Runtime {
     rstd::uint64_t next_host_task_{};
     using RealmStorage = Box<RealmRecord>;
     Vec<RealmStorage> realms_;
-    RootedExecutionContext context_;
-    Vec<Option<ScriptOrModule>> suspended_scripts_;
+    RootedExecutionContext initial_context_;
+    RootedExecutionContext *context_{&initial_context_};
+    const ScriptOrModule *caller_script_{};
     static auto initial_realms(Heap &heap) -> Vec<RealmStorage> {
         Vec<RealmStorage> result;
         result.push(RealmStorage::make(heap, usize()));
@@ -214,12 +215,12 @@ class Runtime {
         return *realms_[identity.slot].as_mut_ptr().as_raw_ptr();
     }
     auto realm() -> RealmRecord & {
-        rstd_assert(context_.realm().is_some());
-        return realm(*context_.realm());
+        rstd_assert(context_->realm().is_some());
+        return realm(*context_->realm());
     }
     auto realm() const -> const RealmRecord & {
-        rstd_assert(context_.realm().is_some() && owns_realm(*context_.realm()));
-        return *realms_[context_.realm()->slot].as_ptr().as_raw_ptr();
+        rstd_assert(context_->realm().is_some() && owns_realm(*context_->realm()));
+        return *realms_[context_->realm()->slot].as_ptr().as_raw_ptr();
     }
     RunOptions options_;
     RandomState random_state_;
@@ -386,22 +387,46 @@ class Runtime {
             : context(value), previous(value.lexical()) {}
         ~EnvironmentGuard() { context.set_lexical(rstd::move(previous)).unwrap(); }
     };
+    // A suspended caller owns its script until the callee restores it.
+    auto suspend_script(const Option<ScriptOrModule> &script) -> const ScriptOrModule * {
+        auto previous = caller_script_;
+        if (script.is_some())
+            caller_script_ = &*script;
+        return previous;
+    }
     struct ContextGuard {
-        Runtime &runtime;
-        RootedExecutionContext previous;
-        bool active{true};
+        Runtime *runtime;
+        RootedExecutionContext *previous;
+        const ScriptOrModule *caller;
+        RootedExecutionContext current;
+
         explicit ContextGuard(Runtime &rt, Option<RootedExecutionContext> next = None())
-            : runtime(rt), previous(next.is_some() ? rstd::exchange(rt.context_, rstd::move(*next))
-                                                   : rt.context_.duplicate()) {
-            const auto &script = previous.active_script();
-            runtime.suspended_scripts_.push(script.is_some() ? Some(ScriptOrModule(*script))
-                                                             : None<ScriptOrModule>());
+            : runtime(&rt), previous(rt.context_),
+              caller(rt.suspend_script(previous->active_script())),
+              current(next.is_some() ? rstd::move(*next) : previous->duplicate()) {
+            rt.context_ = &current;
+        }
+        ContextGuard(Runtime &rt, const bytecode::Execution &state)
+            : runtime(&rt), previous(rt.context_),
+              caller(rt.suspend_script(previous->active_script())),
+              current(rt.heap_, state.context(), state.active_lexical()) {
+            rt.context_ = &current;
+        }
+        ContextGuard(ContextGuard &&other)
+            : runtime(other.runtime), previous(other.previous), caller(other.caller),
+              current(rstd::move(other.current)) {
+            if (runtime) {
+                rstd_assert(runtime->context_ == &other.current);
+                runtime->context_ = &current;
+                other.runtime = nullptr;
+            }
         }
         void restore_context() {
-            if (active) {
-                runtime.context_ = rstd::move(previous);
-                runtime.suspended_scripts_.pop().unwrap();
-                active = false;
+            if (runtime) {
+                rstd_assert(runtime->context_ == &current);
+                runtime->context_ = previous;
+                runtime->caller_script_ = caller;
+                runtime = nullptr;
             }
         }
         ~ContextGuard() { restore_context(); }
@@ -409,21 +434,26 @@ class Runtime {
     struct NativeContextGuard {
         Runtime &runtime;
         RealmId previous_realm;
+        Option<ScriptOrModule> script;
+        const ScriptOrModule *caller;
+
         NativeContextGuard(Runtime &rt, RealmId realm)
-            : runtime(rt), previous_realm(rt.realm_id()) {
-            runtime.suspended_scripts_.push(runtime.context_.take_active_script());
-            runtime.context_.set_realm(realm).unwrap();
+            : runtime(rt), previous_realm(rt.realm_id()), script(rt.context_->take_active_script()),
+              caller(rt.suspend_script(script)) {
+            runtime.context_->set_realm(realm).unwrap();
         }
+        NativeContextGuard(const NativeContextGuard &) = delete;
         ~NativeContextGuard() {
-            runtime.context_.set_realm(previous_realm).unwrap();
-            runtime.context_.set_active_script(runtime.suspended_scripts_.pop().unwrap()).unwrap();
+            runtime.caller_script_ = caller;
+            runtime.context_->set_realm(previous_realm).unwrap();
+            runtime.context_->set_active_script(rstd::move(script)).unwrap();
         }
     };
     auto enter_call_realm(RealmId identity, Span span) -> Result<rstd::empty, Diagnostic> {
         if (!owns_realm(identity))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "function Realm does not belong to this Runtime"_str});
-        context_.set_realm(identity).unwrap();
+        context_->set_realm(identity).unwrap();
         return Ok(rstd::empty{});
     }
     auto enter_function_realm(ObjectId function, Span span) -> Result<rstd::empty, Diagnostic> {
@@ -447,24 +477,24 @@ class Runtime {
     auto enter_function_script(const FunctionCode &code) -> Result<rstd::empty, Diagnostic> {
         rstd_try(validate_function_script(code));
         context_
-            .set_active_script(code.script_or_module.is_some()
-                                   ? Some(ScriptOrModule(*code.script_or_module))
-                                   : None<ScriptOrModule>())
+            ->set_active_script(code.script_or_module.is_some()
+                                    ? Some(ScriptOrModule(*code.script_or_module))
+                                    : None<ScriptOrModule>())
             .unwrap();
         return Ok(rstd::empty{});
     }
     auto set_function_context(const FunctionCode &code, const FunctionInfo &function)
         -> Result<rstd::empty, Diagnostic> {
         rstd_try(enter_function_script(code));
-        context_.set_strict(function.strict);
-        context_.set_generator_kind(function.kind == FunctionKind::AsyncGenerator ||
-                                            function.kind == FunctionKind::AsyncGeneratorMethod
-                                        ? GeneratorKind::Async
-                                    : function.kind == FunctionKind::Generator ||
-                                            function.kind == FunctionKind::GeneratorMethod
-                                        ? GeneratorKind::Sync
-                                        : GeneratorKind::None);
-        context_.set_private_environment(code.private_environment);
+        context_->set_strict(function.strict);
+        context_->set_generator_kind(function.kind == FunctionKind::AsyncGenerator ||
+                                             function.kind == FunctionKind::AsyncGeneratorMethod
+                                         ? GeneratorKind::Async
+                                     : function.kind == FunctionKind::Generator ||
+                                             function.kind == FunctionKind::GeneratorMethod
+                                         ? GeneratorKind::Sync
+                                         : GeneratorKind::None);
+        context_->set_private_environment(code.private_environment);
         return Ok(rstd::empty{});
     }
     auto binding_error(const BindingFailure &failure) -> Completion {
@@ -493,44 +523,47 @@ class Runtime {
                              : this_binding_error(value.unwrap_err());
     }
     auto this_value() -> Completion {
-        auto found = heap_.resolve_this_binding(context_.lexical().value());
+        auto found = heap_.resolve_this_binding(context_->lexical().value());
         if (found.is_err())
             return this_binding_error(found.unwrap_err());
         auto binding = found.unwrap();
         return Completion::normal(binding.is_some() ? binding.unwrap() : realm().global().value());
     }
     auto current_new_target() -> Value {
-        auto bindings = heap_.function_bindings(context_.lexical().value()).unwrap();
+        auto bindings = heap_.function_bindings(context_->lexical().value()).unwrap();
         return bindings.is_some() ? bindings->new_target : Value{};
     }
     auto private_reference(Value base, const JsString &name) -> Reference {
-        return Reference{ReferenceBase::Private(
-                             rstd::move(base), context_.private_environment().resolve(name).unwrap()),
-                         JsString{}, true};
+        return Reference{
+            ReferenceBase::Private(rstd::move(base),
+                                   context_->private_environment().resolve(name).unwrap()),
+            JsString{}, true};
     }
     auto private_in(const JsString &name, Value value) -> Completion {
         if (!value.is_Object())
             return type_error("private in requires an object"_str);
-        const auto identity = context_.private_environment().resolve(name).unwrap();
+        const auto identity = context_->private_environment().resolve(name).unwrap();
         return Completion::normal(
             Value::Boolean(heap_.private_has(value.as_Object().id, identity).unwrap()));
     }
     auto super_reference(Value receiver, Value key) -> Reference {
-        const auto bindings = heap_.function_bindings(context_.lexical().value()).unwrap();
+        const auto bindings = heap_.function_bindings(context_->lexical().value()).unwrap();
         const auto prototype = heap_.prototype(*bindings->home_object).unwrap();
-        return Reference::super_property(
-            prototype.is_some() ? Value::Object(*prototype) : Value::Null(), rstd::move(key),
-            rstd::move(receiver), context_.strict());
+        return Reference::super_property(prototype.is_some() ? Value::Object(*prototype)
+                                                             : Value::Null(),
+                                         rstd::move(key), rstd::move(receiver), context_->strict());
     }
     auto prepare_super_call() -> Value {
-        const auto bindings = heap_.function_bindings(context_.lexical().value()).unwrap().unwrap();
+        const auto bindings =
+            heap_.function_bindings(context_->lexical().value()).unwrap().unwrap();
         rstd_assert(bindings.super_call_allowed && bindings.function_object.is_some());
         const auto parent = heap_.prototype(*bindings.function_object).unwrap();
         return parent.is_some() ? Value::Object(*parent) : Value::Null();
     }
     auto super_call(Value callee, slice<Value> arguments, Span span)
         -> Result<Completion, Diagnostic> {
-        const auto environment = heap_.function_environment(context_.lexical().value()).unwrap().unwrap();
+        const auto environment =
+            heap_.function_environment(context_->lexical().value()).unwrap().unwrap();
         const auto bindings = heap_.function_bindings(environment).unwrap().unwrap();
         rstd_assert(bindings.super_call_allowed && bindings.function_object.is_some());
         auto result = rstd_try(invoke_constructor(callee, bindings.new_target, arguments, span));
@@ -712,7 +745,7 @@ class Runtime {
     auto evaluate_operand(const Script &script, ExpressionId expression)
         -> Result<OperandResult, Diagnostic> {
         return drive_expressions(
-            ExpressionExecution(script, expression, context_.snapshot(), ExpressionMode::Operand));
+            ExpressionExecution(script, expression, context_->snapshot(), ExpressionMode::Operand));
     }
     auto get_operand(OperandResult &operand, Span span) -> Result<Completion, Diagnostic> {
         if (operand.is_Abrupt())
@@ -1648,7 +1681,7 @@ class Runtime {
         return Ok(Completion::normal(capability.promise));
     }
     auto import_meta(Span span) -> Result<Completion, Diagnostic> {
-        auto metadata = heap_.module_import_meta(context_.lexical().value());
+        auto metadata = heap_.module_import_meta(context_->lexical().value());
         if (metadata.is_err())
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "import.meta requires a module environment"_str});
@@ -1676,7 +1709,7 @@ class Runtime {
                        ConstructorKind constructor_kind = ConstructorKind::Base,
                        Option<Span> class_source = None(),
                        Option<JsString> field_initializer_name = None()) -> Root {
-        ClosureScope scope{realm(), context_.private_environment(), active_script_or_module(),
+        ClosureScope scope{realm(), context_->private_environment(), active_script_or_module(),
                            script_bytecode(script)};
         return make_function(rstd::move(scope), nullptr, function, capture,
                              rstd::move(inferred_name), named_expression, home_object,
@@ -1772,7 +1805,7 @@ class Runtime {
             name = string("get "_str).concat(name);
         else if (kind == FunctionKind::Setter)
             name = string("set "_str).concat(name);
-        return make_function(script, function, context_.lexical().value(), Some(rstd::move(name)),
+        return make_function(script, function, context_->lexical().value(), Some(rstd::move(name)),
                              false, Some(object));
     }
     auto define_method(const Script &script, FunctionId function, ObjectId object,
@@ -1876,7 +1909,7 @@ class Runtime {
             return Ok(rstd::move(prototype));
         auto proto = prototype.value()->as_Object().id;
         ContextGuard restore(*this);
-        context_.set_private_environment(PrivateEnvironment{});
+        context_->set_private_environment(PrivateEnvironment{});
         auto result =
             make_function(function.script, function.function, realm().environment().lexical());
         (void)heap_.set_prototype(id(result), Some(proto)).unwrap();
@@ -1899,8 +1932,9 @@ class Runtime {
     }
     auto evaluate_named(const Script &script, ExpressionId expression, const JsString &name)
         -> Result<Completion, Diagnostic> {
-        auto result = rstd_try(drive_expressions(ExpressionExecution(
-            script, expression, context_.snapshot(), ExpressionMode::Value, Some(JsString(name)))));
+        auto result = rstd_try(
+            drive_expressions(ExpressionExecution(script, expression, context_->snapshot(),
+                                                  ExpressionMode::Value, Some(JsString(name)))));
         return get_operand(result, script.expression(expression).span);
     }
     auto instantiate_functions(const Script &script, const ScopeInfo &scope,
@@ -1915,7 +1949,7 @@ class Runtime {
                     last = false;
             if (!last)
                 continue;
-            auto function = make_function(script, declaration.function, context_.lexical().value(),
+            auto function = make_function(script, declaration.function, context_->lexical().value(),
                                           declaration.default_export ? Some(string("default"_str))
                                                                      : None<JsString>());
             if (eval) {
@@ -1937,12 +1971,12 @@ class Runtime {
     }
     void activate_module(EnvironmentId environment, RealmId identity) {
         rstd_assert(owns_realm(identity));
-        context_.set_realm(identity).unwrap();
-        context_.set_lexical(heap_.root(environment).unwrap()).unwrap();
-        context_.set_variable(Some(heap_.root(environment).unwrap())).unwrap();
-        context_.set_private_environment(PrivateEnvironment{});
-        context_.set_strict(true);
-        context_.set_generator_kind(GeneratorKind::None);
+        context_->set_realm(identity).unwrap();
+        context_->set_lexical(heap_.root(environment).unwrap()).unwrap();
+        context_->set_variable(Some(heap_.root(environment).unwrap())).unwrap();
+        context_->set_private_environment(PrivateEnvironment{});
+        context_->set_strict(true);
+        context_->set_generator_kind(GeneratorKind::None);
     }
     auto perform_eval(Value value, bool direct, Span span) -> Result<Completion, Diagnostic> {
         rstd_try(tick(span));
@@ -1950,8 +1984,8 @@ class Runtime {
         if (!value.is_String())
             return Ok(Completion::normal(rstd::move(value)));
         auto input = heap_.root(value).unwrap();
-        bool strict_caller = direct && context_.strict();
-        auto bindings = heap_.function_bindings(context_.lexical().value()).unwrap();
+        bool strict_caller = direct && context_->strict();
+        auto bindings = heap_.function_bindings(context_->lexical().value()).unwrap();
         bool in_function = direct && bindings.is_some();
         bool super_property = in_function && bindings->home_object.is_some();
         bool super_call = in_function && bindings->super_call_allowed;
@@ -1965,7 +1999,7 @@ class Runtime {
                         .kind != FunctionKind::FieldInitializer;
         }
         auto private_names =
-            direct ? context_.private_environment().visible_identifiers() : Vec<JsString>{};
+            direct ? context_->private_environment().visible_identifiers() : Vec<JsString>{};
         auto parsed = parse_eval(Source(value.as_String().value, rstd::format("<eval>")),
                                  {strict_caller, in_function, super_property, super_call,
                                   arguments_allowed, private_names.as_slice()});
@@ -1978,23 +2012,23 @@ class Runtime {
         auto script = parsed.unwrap();
         ContextGuard restore(*this);
         context_
-            .set_lexical(heap_
-                             .make_environment(Some(direct ? context_.lexical().value()
-                                                           : realm().environment().lexical()))
-                             .unwrap())
+            ->set_lexical(heap_
+                              .make_environment(Some(direct ? context_->lexical().value()
+                                                            : realm().environment().lexical()))
+                              .unwrap())
             .unwrap();
         if (!direct) {
-            context_.set_variable(None()).unwrap();
-            context_.set_private_environment(PrivateEnvironment{});
+            context_->set_variable(None()).unwrap();
+            context_->set_private_environment(PrivateEnvironment{});
         }
-        context_.set_strict(script.strict());
-        context_.set_generator_kind(GeneratorKind::None);
-        if (context_.strict())
-            context_.set_variable(Some(EnvironmentRoot(context_.lexical()))).unwrap();
-        auto variable = context_.variable().is_some() ? Some(context_.variable()->value())
-                                                      : None<EnvironmentId>();
+        context_->set_strict(script.strict());
+        context_->set_generator_kind(GeneratorKind::None);
+        if (context_->strict())
+            context_->set_variable(Some(EnvironmentRoot(context_->lexical()))).unwrap();
+        auto variable = context_->variable().is_some() ? Some(context_->variable()->value())
+                                                       : None<EnvironmentId>();
         auto declarations = realm().environment().instantiate_eval(
-            script.global_scope(), context_.lexical().value(), variable, context_.strict());
+            script.global_scope(), context_->lexical().value(), variable, context_->strict());
         if (declarations.is_err())
             return Ok(binding_error(declarations.unwrap_err()));
         auto functions =
@@ -2301,7 +2335,7 @@ class Runtime {
             const auto limit = runtime.options_.max_depth;
             if (depth >= frame_buffer_limit || runtime.depth_ >= limit ||
                 limit - runtime.depth_ <= 2 ||
-                !runtime.context_.shares_call_scope(link.call_scope) ||
+                !runtime.context_->shares_call_scope(link.call_scope) ||
                 !runtime.owns_realm(link.realm) || runtime.heap_.collection_due() ||
                 count > u32::MAX.to_primitive() - skipped)
                 return false;
@@ -2547,7 +2581,7 @@ class Runtime {
         if (!stored) {
             // Binding callbacks can relocate the callable. Keep its script alive independently.
             const Script script(code.script);
-            context_.set_variable(Some(EnvironmentRoot(context_.lexical()))).unwrap();
+            context_->set_variable(Some(EnvironmentRoot(context_->lexical()))).unwrap();
             auto initialized = rstd_try(
                 initialize_function_bindings(script, function, window.callee, window.arguments));
             if (initialized.abrupt())
@@ -2557,7 +2591,7 @@ class Runtime {
             auto iterator = rstd_try(
                 create_generator(window.callee, window.span, false, [&](ObjectId prototype) {
                     return heap_.make_bytecode_generator(Rc<bytecode::Code>(call.body),
-                                                         context_.snapshot(), prototype,
+                                                         context_->snapshot(), prototype,
                                                          window.arguments);
                 }));
             return Ok(finish_bytecode_call(window.callee, rstd::move(iterator)));
@@ -2583,7 +2617,7 @@ class Runtime {
         if (!body.binding_names().is_empty() || body.named_property_count() != usize()) {
             auto &owner = realm();
             link->environment = &owner.environment();
-            link->start = context_.lexical().value();
+            link->start = context_->lexical().value();
             link->scope = link->environment->binding_scope(link->start);
             link->sites = owner.bytecode_links(body);
         }
@@ -2637,7 +2671,7 @@ class Runtime {
             return Ok(false);
         // Only the retained body and caller window survive re-entry into JavaScript.
         if (!frame.call.body->has_binding_context()) {
-            if (auto scope = context_.match_call_scope(code, target_realm, frame.call.strict))
+            if (auto scope = context_->match_call_scope(code, target_realm, frame.call.strict))
                 return link_prepared_call(frame, target_realm, scope);
         }
         return enter_prepared_context(code, target_realm, frame);
@@ -2695,7 +2729,7 @@ class Runtime {
                  (depth < frame_buffer_limit && frame_stack_.links[depth].may_forward_return())) &&
                 DirectReturn<>{*this, callee, arguments, *link}.deliver())
                 return Ok(false);
-            if (context_.shares_call_scope(link->call_scope))
+            if (context_->shares_call_scope(link->call_scope))
                 return call_linked_function(
                     BytecodeCall{*this, callee, receiver, arguments, span, *calls.last});
         }
@@ -2832,7 +2866,7 @@ class Runtime {
                                    rstd::move(receiver), rstd::move(new_target), transfer,
                                    derived_environment);
         ContextGuard restore(*this);
-        context_.set_realm(caller_realm).unwrap();
+        context_->set_realm(caller_realm).unwrap();
         if (call_target.is_NotCallable())
             return Ok(type_error("value is not callable"_str));
         if (call_target.is_Proxy()) {
@@ -2848,7 +2882,7 @@ class Runtime {
             const auto &native = call_target.as_Native();
             auto realm = native.realm.is_some() ? *native.realm : caller_realm;
             rstd_try(enter_call_realm(realm, span));
-            context_.set_active_script(None<ScriptOrModule>()).unwrap();
+            context_->set_active_script(None<ScriptOrModule>()).unwrap();
             return invoke_native(native.function, callee, receiver, arguments, new_target, span,
                                  transfer);
         }
@@ -2862,7 +2896,7 @@ class Runtime {
         }
         auto created_in = target.creation_realm();
         rstd_try(enter_call_realm(created_in.is_some() ? *created_in : caller_realm, span));
-        context_.set_active_script(None<ScriptOrModule>()).unwrap();
+        context_->set_active_script(None<ScriptOrModule>()).unwrap();
         if (target.is_Host()) {
             HostAdapter context{*this, span, {}, None()};
             rstd_try(context.retain(callee));
@@ -2949,13 +2983,13 @@ class Runtime {
         const bool direct_frame = next.is_some();
         ContextGuard restore(*this, rstd::move(next));
         if (!direct_frame) {
-            context_.set_realm(target_realm).unwrap();
-            context_.set_active_script(None<ScriptOrModule>()).unwrap();
+            context_->set_realm(target_realm).unwrap();
+            context_->set_active_script(None<ScriptOrModule>()).unwrap();
         }
         if (class_constructor && new_target.is_Undefined())
             return Ok(type_error("class constructor requires new"_str));
         rstd_try(set_function_context(code, function));
-        if (!lexical_this && !context_.strict()) {
+        if (!lexical_this && !context_->strict()) {
             if (receiver.is_Null() || receiver.is_Undefined())
                 receiver = realm().global().value();
             else if (!receiver.is_Object()) {
@@ -2971,8 +3005,8 @@ class Runtime {
             if (prepared.is_some() && !class_constructor && !derived &&
                 !(**prepared).needs_function_environment()) {
                 if (!direct_frame) {
-                    context_.set_lexical(heap_.root(code.environment).unwrap()).unwrap();
-                    context_.set_variable(None()).unwrap();
+                    context_->set_lexical(heap_.root(code.environment).unwrap()).unwrap();
+                    context_->set_variable(None()).unwrap();
                 }
                 if (lexical_this)
                     return evaluate_bytecode_body(**prepared, arguments, nullptr, &transfer);
@@ -2984,11 +3018,11 @@ class Runtime {
         if (options_.bytecode && prepared.is_none())
             ++bytecode_stats_.fallbacks;
         context_
-            .set_lexical(make_call_environment(code, callee, receiver, rstd::move(new_target),
-                                               lexical_this, derived))
+            ->set_lexical(make_call_environment(code, callee, receiver, rstd::move(new_target),
+                                                lexical_this, derived))
             .unwrap();
-        context_.set_variable(Some(EnvironmentRoot(context_.lexical()))).unwrap();
-        auto function_environment = EnvironmentRoot(context_.lexical());
+        context_->set_variable(Some(EnvironmentRoot(context_->lexical()))).unwrap();
+        auto function_environment = EnvironmentRoot(context_->lexical());
         if (initialize_fields) {
             auto result =
                 rstd_try(initialize_instance_elements(receiver, callee.as_Object().id, span));
@@ -3030,11 +3064,10 @@ class Runtime {
         bool generator = function.kind == FunctionKind::Generator ||
                          function.kind == FunctionKind::GeneratorMethod;
         auto make_body = [&] {
-            return prepared.is_some()
-                       ? InterpreterExecution(bytecode::Execution(
-                             Rc<bytecode::Code>(*prepared), context_.snapshot()))
-                       : InterpreterExecution(StatementExecution::function(
-                             code.script, code.function, context_.snapshot()));
+            return prepared.is_some() ? InterpreterExecution(bytecode::Execution(
+                                            Rc<bytecode::Code>(*prepared), context_->snapshot()))
+                                      : InterpreterExecution(StatementExecution::function(
+                                            code.script, code.function, context_->snapshot()));
         };
         if (asynchronous) {
             auto record = heap_.make_async_execution(*async_cap).unwrap();
@@ -3046,8 +3079,8 @@ class Runtime {
                 if (async_generator)
                     return heap_.make_async_generator(make_body(), prototype);
                 if (prepared.is_some())
-                    return heap_.make_bytecode_generator(Rc<bytecode::Code>(*prepared),
-                                                         context_.snapshot(), prototype, arguments);
+                    return heap_.make_bytecode_generator(
+                        Rc<bytecode::Code>(*prepared), context_->snapshot(), prototype, arguments);
                 return heap_.make_generator(make_body(), prototype);
             });
         auto result = rstd_try(prepared.is_some() ? run_bytecode(**prepared, {}, nullptr, &transfer)
@@ -3189,28 +3222,30 @@ class Runtime {
     auto enter_lexical_scope(const Script &script, ScopeId scope, LexicalEntry entry)
         -> EnvironmentId {
         const auto &info = script.scope(scope);
-        const auto outer = context_.lexical().value();
+        const auto outer = context_->lexical().value();
         context_
-            .set_lexical(entry == LexicalEntry::Head
-                             ? realm().environment().enter_uninitialized(info, outer)
-                             : realm().environment().enter(info, outer))
+            ->set_lexical(entry == LexicalEntry::Head
+                              ? realm().environment().enter_uninitialized(info, outer)
+                              : realm().environment().enter(info, outer))
             .unwrap();
-        const auto environment = context_.lexical().value();
+        const auto environment = context_->lexical().value();
         if (entry == LexicalEntry::Hoisted)
             instantiate_functions(script, info, environment).unwrap();
         return environment;
     }
     auto enter_catch_scope(const Script &script, PatternId pattern) -> EnvironmentId {
-        context_.set_lexical(realm().environment().enter_catch(
-            context_.lexical().value(), script.pattern(pattern).bound_names.as_slice())).unwrap();
-        return context_.lexical().value();
+        context_
+            ->set_lexical(realm().environment().enter_catch(
+                context_->lexical().value(), script.pattern(pattern).bound_names.as_slice()))
+            .unwrap();
+        return context_->lexical().value();
     }
     auto next_iteration(const Script &script, ScopeId scope) -> EnvironmentId {
         context_
-            .set_lexical(realm().environment().next_iteration(script.scope(scope),
-                                                              context_.lexical().value()))
+            ->set_lexical(realm().environment().next_iteration(script.scope(scope),
+                                                               context_->lexical().value()))
             .unwrap();
-        return context_.lexical().value();
+        return context_->lexical().value();
     }
 
     auto enter_with_scope(Value value, Span span) -> Result<Completion, Diagnostic> {
@@ -3220,9 +3255,9 @@ class Runtime {
         auto root = heap_.root(*object.value()).unwrap();
         auto environment = heap_
                                .make_object_environment(root.value().as_Object().id, true,
-                                                        Some(context_.lexical().value()))
+                                                        Some(context_->lexical().value()))
                                .unwrap();
-        context_.set_lexical(rstd::move(environment)).unwrap();
+        context_->set_lexical(rstd::move(environment)).unwrap();
         return Ok(Completion::normal());
     }
 
@@ -3294,6 +3329,22 @@ class Runtime {
         });
     }
 
+    auto try_initialize_field(ObjectId base, Heap::NamedPropertyLink &link, const Value &value,
+                              rstd::uint64_t instructions, unsigned folded) -> bool {
+        return try_property_writes(instructions, folded, [&](rstd::uint64_t limit) {
+            return heap_.try_initialize_field(base, link, value, limit);
+        });
+    }
+    template <class Index>
+    auto try_initialize_fields(ObjectId base, RealmRecord::BytecodeLinks &links,
+                               const Rc<LiteralLayout> &layout, slice<const Value *> inputs,
+                               Index index, rstd::uint64_t instructions, unsigned folded) -> bool {
+        auto field = [&](usize i) -> Heap::NamedPropertyLink & { return links.field(index(i)); };
+        return try_property_writes(instructions, folded, [&](rstd::uint64_t limit) {
+            return heap_.try_initialize_fields(base, layout, inputs, field, limit);
+        });
+    }
+
     struct BytecodeBindings {
         const Value &receiver;
         const Value &new_target;
@@ -3316,7 +3367,7 @@ class Runtime {
             return linked_environment ? *linked_environment : runtime.realm().environment();
         }
         inline auto binding_start() const -> EnvironmentId {
-            return linked_environment ? linked_start : runtime.context_.lexical().value();
+            return linked_environment ? linked_start : runtime.context_->lexical().value();
         }
         void set_binding_start(EnvironmentId start) {
             linked_start = start;
@@ -3326,7 +3377,7 @@ class Runtime {
         auto link_bytecode(const bytecode::Code &code) -> RealmRecord::BytecodeLinks & {
             auto &realm = runtime.realm();
             linked_environment = &realm.environment();
-            set_binding_start(runtime.context_.lexical().value());
+            set_binding_start(runtime.context_->lexical().value());
             links = realm.bytecode_links(code);
             return *links.get();
         }
@@ -3340,6 +3391,18 @@ class Runtime {
             return runtime.agent_.control.is_none() && !runtime.heap_.collection_due();
         }
         void collect_if_needed() { runtime.heap_.collect_if_needed(); }
+        auto charge_lookup(Span span, unsigned steps) -> Result<rstd::empty, Diagnostic> {
+            return runtime.tick_many(span, steps);
+        }
+        auto charge_local_binding(const Script &script, PatternId pattern)
+            -> Result<rstd::empty, Diagnostic> {
+            runtime.heap_.collect_if_needed();
+            if (runtime.try_charge_simple_parameters(usize(1)))
+                return Ok(rstd::empty{});
+            return BindingExecution::charge_local_identifier(
+                script, pattern, [&] { return DepthGuard(runtime); },
+                [&](Span span) { return runtime.tick(span); });
+        }
         auto try_initialize_identifier(const Script &script, PatternId pattern, const Value &value)
             -> bool {
             // A supplied input and an own declarative binding use the simple parameter path.
@@ -3353,21 +3416,21 @@ class Runtime {
             // The active frame still traces the input and scope at the binding safe point.
             runtime.heap_.collect_if_needed();
             if (!runtime.can_bind_identifier() ||
-                runtime.heap_.initialize_binding(runtime.context_.lexical().value(), *name, value)
+                runtime.heap_.initialize_binding(runtime.context_->lexical().value(), *name, value)
                     .is_err())
                 return false;
             if (!runtime.try_charge_steps(cost))
                 rstd::panic("identifier initialization exceeded available steps");
             return true;
         }
-        auto snapshot() const -> ExecutionContext { return runtime.context_.snapshot(); }
+        auto snapshot() const -> ExecutionContext { return runtime.context_->snapshot(); }
         void set_lexical(EnvironmentId environment) {
-            if (runtime.context_.lexical().value() != environment)
-                runtime.context_.set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
+            if (runtime.context_->lexical().value() != environment)
+                runtime.context_->set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
             set_binding_start(environment);
         }
         auto try_reenter_block(EnvironmentId id) -> bool {
-            if (!runtime.heap_.try_reset_block(id, runtime.context_.lexical().value()))
+            if (!runtime.heap_.try_reset_block(id, runtime.context_->lexical().value()))
                 return false;
             set_lexical(id);
             return true;
@@ -3385,7 +3448,7 @@ class Runtime {
         }
         auto enter_with(Value value, Span span) -> Result<Completion, Diagnostic> {
             auto result = runtime.enter_with_scope(rstd::move(value), span);
-            set_binding_start(runtime.context_.lexical().value());
+            set_binding_start(runtime.context_->lexical().value());
             return result;
         }
         auto to_object(Value value, Span span) -> Result<Completion, Diagnostic> {
@@ -3418,8 +3481,8 @@ class Runtime {
         auto resolve_name(const JsString &name, Span span) -> Result<ReferenceResult, Diagnostic> {
             OperationContext operations{runtime};
             return runtime.realm().environment().resolve(operations,
-                                                         runtime.context_.lexical().value(), name,
-                                                         runtime.context_.strict(), span);
+                                                         runtime.context_->lexical().value(), name,
+                                                         runtime.context_->strict(), span);
         }
         template <class Update>
         auto try_update_number(const bytecode::Code &code, usize index, Update update) -> bool {
@@ -3454,16 +3517,16 @@ class Runtime {
             OperationContext operations{runtime};
             return binding_environment().resolve(
                 operations, binding_start(), code.binding_names()[index],
-                runtime.context_.strict(), span, &bytecode_links(code).binding(index));
+                runtime.context_->strict(), span, &bytecode_links(code).binding(index));
         }
         auto materialize_binding(const BindingTarget &target, const JsString &name) -> Reference {
-            return target.materialize(name, runtime.context_.strict());
+            return target.materialize(name, runtime.context_->strict());
         }
         auto load_prepared(const BindingTarget &target, const JsString &name, Span span)
             -> Result<ValueResult, Diagnostic> {
             OperationContext operations{runtime};
             return binding_environment().load_prepared(operations, target, name,
-                                                        runtime.context_.strict(), span);
+                                                       runtime.context_->strict(), span);
         }
         inline auto try_store_prepared(const BindingTarget &target, const Value &value) -> bool {
             return binding_environment().try_store_prepared(*this, target, value);
@@ -3474,6 +3537,22 @@ class Runtime {
             const auto &property = reference.base.as_Property();
             return !property.super_reference && property.base.is_Object() &&
                    PropertyKey::accepts(property.key);
+        }
+        template <class Read>
+        auto try_initialize_object(ObjectId base, const bytecode::Code &code, usize site, Read read)
+            -> usize {
+            auto &links = bytecode_links(code);
+            return code.try_initialize_object(
+                site, read,
+                [&](usize index, const Value &value, rstd::uint64_t instructions, unsigned folded) {
+                    return runtime.try_initialize_field(base, links.field(index), value,
+                                                        instructions, folded);
+                },
+                [&](const Rc<LiteralLayout> &names, slice<const Value *> inputs, auto index,
+                    rstd::uint64_t instructions, unsigned folded) {
+                    return runtime.try_initialize_fields(base, links, names, inputs, index,
+                                                         instructions, folded);
+                });
         }
         auto try_store_named_property(ObjectId base, const bytecode::Code &code, usize index,
                                       const Value &value, unsigned instructions) -> bool {
@@ -3541,7 +3620,7 @@ class Runtime {
         }
         auto property_reference(Value base, Value key) -> Reference {
             return Reference::property(rstd::move(base), rstd::move(key),
-                                       runtime.context_.strict());
+                                       runtime.context_->strict());
         }
         auto private_reference(Value base, const JsString &name) -> Reference {
             return runtime.private_reference(rstd::move(base), name);
@@ -3561,7 +3640,7 @@ class Runtime {
             return PropertyKey::from_value(key).function_name();
         }
         void initialize_name(const JsString &name, Value value) {
-            runtime.initialize_name(runtime.context_.lexical().value(), name, rstd::move(value));
+            runtime.initialize_name(runtime.context_->lexical().value(), name, rstd::move(value));
         }
         auto store_reference(Reference &reference, const Value &value, Span span)
             -> Result<Completion, Diagnostic> {
@@ -3592,7 +3671,7 @@ class Runtime {
             -> Result<ValueResult, Diagnostic> {
             OperationContext operations{runtime};
             return runtime.realm().environment().load_value(
-                operations, runtime.context_.lexical().value(), name, runtime.context_.strict(),
+                operations, runtime.context_->lexical().value(), name, runtime.context_->strict(),
                 allow_unresolvable, receiver, span);
         }
         auto load_binding(const bytecode::Code &code, usize index, Span span, Value &destination,
@@ -3612,7 +3691,7 @@ class Runtime {
             }
             OperationContext operations{runtime};
             return environment.load_binding(operations, start, binding, code.binding_names()[index],
-                                            runtime.context_.strict(), allow_unresolvable,
+                                            runtime.context_->strict(), allow_unresolvable,
                                             destination, receiver, span);
         }
         template <bool Slot = false>
@@ -3668,15 +3747,17 @@ class Runtime {
                 });
         }
         [[gnu::noinline]] auto try_slot_call(Value &destination, const Value &callee,
-                                             const Value &receiver, const Value &input,
-                                             unsigned instructions) -> bytecode::SlotCall {
+                                             const Value &input, unsigned instructions)
+            -> bytecode::SlotCall {
             using bytecode::SlotCall;
+            // LoadSlotCall has a verified undefined receiver.
+            const Value receiver;
             if (auto *link = calls.lookup(runtime, callee, receiver);
                 link && !runtime.heap_.collection_due()) {
                 auto arguments = slice<Value>::from_raw_parts(&input, usize(1));
                 if (DirectReturn<>{runtime, destination, arguments, *link, instructions}.deliver())
                     return SlotCall::Returned;
-                if (runtime.context_.shares_call_scope(link->call_scope) &&
+                if (runtime.context_->shares_call_scope(link->call_scope) &&
                     try_charge_instructions(instructions))
                     return SlotCall::Linked;
                 return SlotCall::Miss;
@@ -3805,12 +3886,13 @@ class Runtime {
             return runtime.read_named_property(base, code.named_property(index), receiver,
                                                bytecode_links(code).field(index));
         }
-        [[gnu::noinline]] auto link_binary_call(Value &callee, const Value &first,
-                                                const Value &second, const Value *receiver,
-                                                unsigned instructions) -> bool {
+        [[gnu::noinline]] auto link_binary_call(Value &result, const Value &callee,
+                                                const Value &first, const Value &second,
+                                                const Value *receiver, unsigned instructions)
+            -> bool {
             if (auto *link = receiver ? calls.lookup(runtime, callee, *receiver) : nullptr) {
                 DirectReturn<BinaryInputs> call{
-                    runtime, callee, {{&first, &second}}, *link, instructions};
+                    runtime, result, {{&first, &second}}, *link, instructions};
                 if (!link->call.body->try_forward_numeric_pair(call, first.as_Number().value,
                                                                second.as_Number().value))
                     return false;
@@ -3826,26 +3908,28 @@ class Runtime {
                     if (!runtime.try_charge_bytecode_call(realm, instructions))
                         return false;
                     binary_target = callee.as_Object().id;
-                    callee.replace_Number(
+                    result.replace_Number(
                         common.evaluate(kernel, first.as_Number().value, second.as_Number().value));
                     return true;
                 });
         }
-        inline auto try_binary_call(Value &callee, const Value &first, const Value &second,
-                                    const Value *receiver = nullptr, unsigned instructions = 0)
-            -> bool {
-            if (runtime.heap_.collection_due() || !callee.is_Object() || !first.is_Number() ||
-                !second.is_Number())
+        inline auto try_binary_call(Value &result, const Value &callee, const Value &first,
+                                    const Value &second, const Value *receiver = nullptr,
+                                    unsigned instructions = 0) -> bool {
+            if (runtime.heap_.collection_due() || !callee.is_Object())
                 return false;
+            if (!first.is_Number() || !second.is_Number())
+                return receiver && try_return_pair(result, callee, *receiver, first, second,
+                                                   instructions, InputStorage::Frame);
             // A resolved native target is immutable. The realm outlives this frame.
             const auto &target = callee.as_Object().id;
             const auto x = first.as_Number().value, y = second.as_Number().value;
             if (!target.heap || target != binary_target)
-                return link_binary_call(callee, first, second, receiver, instructions);
+                return link_binary_call(result, callee, first, second, receiver, instructions);
             // Admission checks the current depth. Pure kernels cannot nest or re-enter.
             if (!runtime.try_charge_steps(1, instructions))
                 return false;
-            callee.replace_Number(common.repeat(x, y));
+            result.replace_Number(common.repeat(x, y));
             return true;
         }
         auto call_property(Value &callee, const Value &receiver, slice<Value> arguments, Span span,
@@ -3866,6 +3950,24 @@ class Runtime {
                     return result;
             }
             return call(callee, receiver, arguments, span);
+        }
+        enum class InputStorage { Binding, Frame };
+        [[gnu::noinline]] auto try_return_pair(Value &result, const Value &callee,
+                                               const Value &receiver, const Value &left,
+                                               const Value &right, unsigned instructions,
+                                               InputStorage storage) -> bool {
+            auto *link = calls.lookup(runtime, callee, receiver);
+            // Only frame inputs keep their value when a nested call mutates a binding.
+            if (!link ||
+                (storage == InputStorage::Binding && link->call.body->requires_forwarded_call()))
+                return false;
+            return DirectReturn<BinaryInputs>{
+                runtime, result, {{&left, &right}}, *link, instructions}
+                .deliver();
+        }
+        auto try_loaded_pair(Value &callee, const Value &receiver, const Value &left,
+                             const Value &right) -> bool {
+            return try_return_pair(callee, callee, receiver, left, right, 1, InputStorage::Binding);
         }
         auto try_loaded_call(Value &callee, const Value &receiver, slice<Value> arguments) -> bool {
             auto *link = calls.lookup(runtime, callee, receiver);
@@ -4139,7 +4241,7 @@ class Runtime {
     }
     auto run_binding_frame(bytecode::Frame &frame, BytecodeContext &context)
         -> Result<Completion, Diagnostic> {
-        EnvironmentGuard lexical(context_);
+        EnvironmentGuard lexical(*context_);
         for (;;) {
             auto result = rstd_try(frame.run(context));
             if (frame.has_binding()) {
@@ -4171,7 +4273,7 @@ class Runtime {
             }
             ++bytecode_stats_.fallbacks;
         }
-        return drive_statements(StatementExecution::script(script, context_.snapshot()));
+        return drive_statements(StatementExecution::script(script, context_->snapshot()));
     }
 
     auto can_bind_identifier() const -> bool {
@@ -4198,10 +4300,11 @@ class Runtime {
     auto initialize_parameters(const Script &script, const FunctionInfo &function,
                                const Value &callee, slice<Value> arguments)
         -> Result<Completion, Diagnostic> {
-        if (!context_.strict() && function.has_parameter_expressions)
-            context_.set_lexical(heap_.make_environment(Some(context_.lexical().value())).unwrap())
+        if (!context_->strict() && function.has_parameter_expressions)
+            context_
+                ->set_lexical(heap_.make_environment(Some(context_->lexical().value())).unwrap())
                 .unwrap();
-        auto parameters = context_.lexical().value();
+        auto parameters = context_->lexical().value();
         if (can_initialize_simple_parameters(function) &&
             try_charge_simple_parameters(function.parameter_names.len())) {
             if (!function.parameter_names.is_empty())
@@ -4233,7 +4336,7 @@ class Runtime {
             if (arguments_needed) {
                 auto object = heap_
                                   .make_arguments(arguments, function.parameter_names.as_slice(),
-                                                  !context_.strict() && function.simple_parameters
+                                                  !context_->strict() && function.simple_parameters
                                                       ? Some(parameters)
                                                       : None(),
                                                   callee, realm().throw_type_error().value(),
@@ -4241,8 +4344,8 @@ class Runtime {
                                                   realm().array_values().value())
                                   .unwrap();
                 heap_
-                    .create_binding(parameters, JsString(arguments_name), !context_.strict(),
-                                    context_.strict())
+                    .create_binding(parameters, JsString(arguments_name), !context_->strict(),
+                                    context_->strict())
                     .unwrap();
                 heap_.initialize_binding(parameters, arguments_name, object.value()).unwrap();
             }
@@ -4267,13 +4370,13 @@ class Runtime {
                 can_bind_identifier()) {
                 const auto *name = script.binding_identifier(parameter.pattern);
                 if (name && try_charge_steps(BindingExecution::simple_parameter_steps)) {
-                    heap_.set_binding(parameters, *name, rstd::move(value), context_.strict())
+                    heap_.set_binding(parameters, *name, rstd::move(value), context_->strict())
                         .unwrap();
                     continue;
                 }
             }
             auto initialized = rstd_try(drive_bindings(
-                BindingRequest{script, parameter.pattern, context_.snapshot(), value,
+                BindingRequest{script, parameter.pattern, context_->snapshot(), value,
                                !function.simple_parameters, None(), parameter.initializer}));
             if (initialized.abrupt())
                 return Ok(rstd::move(initialized));
@@ -4287,12 +4390,12 @@ class Runtime {
         if (initialized.abrupt())
             return Ok(rstd::move(initialized));
         const auto &scope = script.scope(function.scope);
-        auto parameters = context_.lexical().value();
+        auto parameters = context_->lexical().value();
         if (function.has_parameter_expressions) {
-            context_.set_lexical(heap_.make_environment(Some(parameters)).unwrap()).unwrap();
-            context_.set_variable(Some(EnvironmentRoot(context_.lexical()))).unwrap();
+            context_->set_lexical(heap_.make_environment(Some(parameters)).unwrap()).unwrap();
+            context_->set_variable(Some(EnvironmentRoot(context_->lexical()))).unwrap();
         }
-        auto variables = context_.lexical().value();
+        auto variables = context_->lexical().value();
         for (const auto &declaration : scope.var_names) {
             if (heap_.has_binding(variables, declaration.name).unwrap())
                 continue;
@@ -4307,10 +4410,10 @@ class Runtime {
             heap_.create_binding(variables, JsString(declaration.name), true).unwrap();
             heap_.initialize_binding(variables, declaration.name, rstd::move(initial)).unwrap();
         }
-        if (context_.strict())
+        if (context_->strict())
             realm().environment().create_lexical_bindings(variables, scope);
         else
-            context_.set_lexical(realm().environment().enter(scope, variables)).unwrap();
+            context_->set_lexical(realm().environment().enter(scope, variables)).unwrap();
         instantiate_functions(script, scope, variables).unwrap();
         return Ok(Completion::normal());
     }
@@ -4355,20 +4458,15 @@ class Runtime {
                     [&](usize index, const Value &value, rstd::uint64_t instructions,
                         unsigned folded) {
                         auto links = realm(target_realm).bytecode_links(*call.body);
-                        return try_store_ordinary_property(receiver.as_Object().id,
-                                                           links.get()->field(index), value,
-                                                           instructions, folded);
+                        return try_initialize_field(receiver.as_Object().id,
+                                                    links.get()->field(index), value, instructions,
+                                                    folded);
                     },
                     [&](const Rc<LiteralLayout> &layout, slice<const Value *> inputs, auto index,
                         rstd::uint64_t instructions, unsigned folded) {
                         auto links = realm(target_realm).bytecode_links(*call.body);
-                        auto field = [&](usize i) -> Heap::NamedPropertyLink & {
-                            return links.get()->field(index(i));
-                        };
-                        return try_property_writes(instructions, folded, [&](rstd::uint64_t limit) {
-                            return heap_.try_initialize_fields(receiver.as_Object().id, layout,
-                                                               inputs, field, limit);
-                        });
+                        return try_initialize_fields(receiver.as_Object().id, *links.get(), layout,
+                                                     inputs, index, instructions, folded);
                     })) {
                 ++bytecode_stats_.calls;
                 callee = rstd::move(receiver);
@@ -4383,7 +4481,7 @@ class Runtime {
             DepthGuard depth(*this);
             BytecodeBindings bindings{receiver, callee};
             if (!call.body->has_binding_context() &&
-                context_.match_call_scope(*code, target_realm, call.strict))
+                context_->match_call_scope(*code, target_realm, call.strict))
                 return evaluate_bytecode_body(*call.body, arguments, &bindings, &transfer);
             ContextGuard restore(*this,
                                  Some(RootedExecutionContext(heap_.root(code->environment).unwrap(),
@@ -4455,7 +4553,7 @@ class Runtime {
     }
     auto evaluate(const Script &script, ExpressionId expression) -> Result<Completion, Diagnostic> {
         auto result = rstd_try(
-            drive_expressions(ExpressionExecution(script, expression, context_.snapshot())));
+            drive_expressions(ExpressionExecution(script, expression, context_->snapshot())));
         return get_operand(result, script.expression(expression).span);
     }
     auto append_template(Value prefix, Value input, const JsString &suffix, Span span)
@@ -4576,10 +4674,10 @@ class Runtime {
         case ExpressionData::Tag::Function: {
             auto function = data.as_Function().function;
             bool inferred = name.is_some() && script.function(function).name.is_none();
-            return Ok(Completion::normal(make_function(script, function, context_.lexical().value(),
-                                                       inferred ? Some(JsString(*name)) : None(),
-                                                       !inferred)
-                                             .value()));
+            return Ok(Completion::normal(
+                make_function(script, function, context_->lexical().value(),
+                              inferred ? Some(JsString(*name)) : None(), !inferred)
+                    .value()));
         }
         case ExpressionData::Tag::This:
             return Ok(this_value());
@@ -4660,28 +4758,16 @@ class Runtime {
         rstd::unreachable();
     }
 
-    struct ExecutionActivation {
-        Runtime *runtime;
-        RootedExecutionContext previous;
+    struct ExecutionActivation : ContextGuard {
         unsigned depth;
         ExecutionActivation(Runtime &rt, RootedExecutionContext next, unsigned additional)
-            : runtime(&rt), previous(rstd::move(rt.context_)), depth(rt.depth_) {
-            rt.suspended_scripts_.push(previous.active_script().is_some()
-                                           ? Some(ScriptOrModule(*previous.active_script()))
-                                           : None<ScriptOrModule>());
-            rt.context_ = rstd::move(next);
-            rt.set_depth(rt.depth_ + additional);
+            : ContextGuard(rt, Some(rstd::move(next))), depth(rt.depth_) {
+            rt.set_depth(depth + additional);
         }
-        ExecutionActivation(ExecutionActivation &&other)
-            : runtime(other.runtime), previous(rstd::move(other.previous)), depth(other.depth) {
-            other.runtime = nullptr;
-        }
+        ExecutionActivation(ExecutionActivation &&) = default;
         ~ExecutionActivation() {
-            if (runtime) {
-                runtime->context_ = rstd::move(previous);
-                runtime->suspended_scripts_.pop().unwrap();
+            if (runtime)
                 runtime->set_depth(depth);
-            }
         }
     };
     void initialize_name(EnvironmentId environment, const JsString &name, Value value) {
@@ -4698,9 +4784,7 @@ class Runtime {
                 error->set_source(state.source());
                 return Err(rstd::move(*error));
             }
-            ExecutionActivation active(
-                runtime,
-                RootedExecutionContext(runtime.heap_, state.context(), state.active_lexical()), 0);
+            ContextGuard active(runtime, state);
             auto roots = runtime.heap_.retain_active(state);
             collect_if_needed();
             if (!state.started()) {
@@ -4739,21 +4823,21 @@ class Runtime {
             auto active = RootedExecutionContext::retain(runtime.heap_, context).unwrap();
             return Ok(ExecutionActivation(runtime, rstd::move(active), depth));
         }
-        auto snapshot() const -> ExecutionContext { return runtime.context_.snapshot(); }
-        auto lexical() const -> EnvironmentId { return runtime.context_.lexical().value(); }
+        auto snapshot() const -> ExecutionContext { return runtime.context_->snapshot(); }
+        auto lexical() const -> EnvironmentId { return runtime.context_->lexical().value(); }
         void set_lexical(EnvironmentId environment) {
-            runtime.context_.set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
+            runtime.context_->set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
         }
         auto tick(Span span) -> Result<rstd::empty, Diagnostic> { return runtime.tick(span); }
         void enter_class(const Option<JsString> &name) {
-            runtime.context_.set_strict(true);
-            runtime.context_.set_lexical(runtime.heap_.make_environment(Some(lexical())).unwrap())
+            runtime.context_->set_strict(true);
+            runtime.context_->set_lexical(runtime.heap_.make_environment(Some(lexical())).unwrap())
                 .unwrap();
             if (name.is_some())
                 runtime.heap_.create_binding(lexical(), JsString(*name), false, true).unwrap();
         }
         void set_private_environment(PrivateEnvironment environment) {
-            runtime.context_.set_private_environment(rstd::move(environment));
+            runtime.context_->set_private_environment(rstd::move(environment));
         }
         auto class_object_prototype() const -> Value {
             return runtime.realm().object_prototype().value();
@@ -4945,7 +5029,7 @@ class Runtime {
         auto resolve(const JsString &name, Span span) -> Result<ReferenceResult, Diagnostic> {
             OperationContext context{runtime};
             return runtime.realm().environment().resolve(context, lexical(), name,
-                                                         runtime.context_.strict(), span);
+                                                         runtime.context_->strict(), span);
         }
         auto private_reference(Value base, const JsString &name) -> Reference {
             return runtime.private_reference(rstd::move(base), name);
@@ -5466,7 +5550,7 @@ class Runtime {
 
     explicit Runtime(SymbolRegistry symbols = {}, AgentOptions agent = {})
         : symbols_(rstd::move(symbols)), agent_(rstd::move(agent)), realms_(initial_realms(heap_)),
-          context_(
+          initial_context_(
               heap_.root(realms_[usize()].as_ptr().as_raw_ptr()->environment().lexical()).unwrap(),
               Some(realms_[usize()].as_ptr().as_raw_ptr()->identity())) {
         if (agent_.control.is_some())
@@ -5510,7 +5594,7 @@ class Runtime {
         if (!owns_realm(identity))
             return Err(HeapError::ForeignRealm);
         ContextGuard restore(*this);
-        context_.set_realm(identity).unwrap();
+        context_->set_realm(identity).unwrap();
         return make_host_function(name, length, rstd::forward<F>(callback), rstd::move(captures));
     }
 
@@ -5544,13 +5628,14 @@ class Runtime {
                         Diagnostic{DiagnosticKind::HostError,
                                    {},
                                    "finalization Realm does not belong to this Runtime"_str});
-                context_.set_realm(identity).unwrap();
-                context_.set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
-                context_.set_variable(None()).unwrap();
-                context_.set_private_environment(PrivateEnvironment{});
-                context_.set_strict(false);
-                context_.set_generator_kind(GeneratorKind::None);
-                context_.set_active_script(None<ScriptOrModule>()).unwrap();
+                context_->set_realm(identity).unwrap();
+                context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap())
+                    .unwrap();
+                context_->set_variable(None()).unwrap();
+                context_->set_private_environment(PrivateEnvironment{});
+                context_->set_strict(false);
+                context_->set_generator_kind(GeneratorKind::None);
+                context_->set_active_script(None<ScriptOrModule>()).unwrap();
                 for (;;) {
                     rstd_try(tick({}));
                     auto cell = heap_.take_finalization_cell(id).unwrap();
@@ -5618,12 +5703,12 @@ class Runtime {
         running_jobs_ = true;
         auto result = [&]() -> Result<Execution, Diagnostic> {
             ContextGuard restore(*this);
-            context_.set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
-            context_.set_variable(None()).unwrap();
-            context_.set_private_environment(PrivateEnvironment{});
-            context_.set_strict(false);
-            context_.set_generator_kind(GeneratorKind::None);
-            context_.set_active_script(None<ScriptOrModule>()).unwrap();
+            context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
+            context_->set_variable(None()).unwrap();
+            context_->set_private_environment(PrivateEnvironment{});
+            context_->set_strict(false);
+            context_->set_generator_kind(GeneratorKind::None);
+            context_->set_active_script(None<ScriptOrModule>()).unwrap();
             if (!running_checkpoint_)
                 initialize_limits(options);
             OperationContext context{*this};
@@ -5653,13 +5738,14 @@ class Runtime {
                     return Err(Diagnostic{DiagnosticKind::HostError,
                                           {},
                                           "job Realm does not belong to this Runtime"_str});
-                context_.set_realm(identity).unwrap();
-                context_.set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
-                context_.set_variable(None()).unwrap();
-                context_.set_private_environment(PrivateEnvironment{});
-                context_.set_strict(false);
-                context_.set_generator_kind(GeneratorKind::None);
-                context_.set_active_script(rstd::move(queued.active_script)).unwrap();
+                context_->set_realm(identity).unwrap();
+                context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap())
+                    .unwrap();
+                context_->set_variable(None()).unwrap();
+                context_->set_private_environment(PrivateEnvironment{});
+                context_->set_strict(false);
+                context_->set_generator_kind(GeneratorKind::None);
+                context_->set_active_script(rstd::move(queued.active_script)).unwrap();
                 auto completion = Completion::normal();
                 if (queued.job.is_some()) {
                     completion = rstd_try(builtins::promise::run_job(context, *queued.job, {}));
@@ -5775,13 +5861,13 @@ class Runtime {
         auto slot = realms_.len();
         realms_.push(RealmStorage::make(heap_, slot));
         auto identity = realms_[slot].as_ptr().as_raw_ptr()->identity();
-        context_.set_realm(identity).unwrap();
-        context_.set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
-        context_.set_variable(None()).unwrap();
-        context_.set_private_environment(PrivateEnvironment{});
-        context_.set_strict(false);
-        context_.set_generator_kind(GeneratorKind::None);
-        context_.set_active_script(None<ScriptOrModule>()).unwrap();
+        context_->set_realm(identity).unwrap();
+        context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
+        context_->set_variable(None()).unwrap();
+        context_->set_private_environment(PrivateEnvironment{});
+        context_->set_strict(false);
+        context_->set_generator_kind(GeneratorKind::None);
+        context_->set_active_script(None<ScriptOrModule>()).unwrap();
         initialize_realm();
         return identity;
     }
@@ -5791,7 +5877,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "Realm does not belong to this Runtime"_str});
         ContextGuard restore(*this);
-        context_.set_realm(identity).unwrap();
+        context_->set_realm(identity).unwrap();
         return run(script, options);
     }
     auto run_source_in_realm(RealmId identity, Source source, RunOptions options = {})
@@ -5806,7 +5892,7 @@ class Runtime {
         if (error.kind != DiagnosticKind::SyntaxError)
             return Err(rstd::move(error));
         ContextGuard restore(*this);
-        context_.set_realm(identity).unwrap();
+        context_->set_realm(identity).unwrap();
         auto result = binding_error({BindingFailureKind::SyntaxError, JsString{}, error.message});
         return Ok(Execution(heap_.root(*result.value()).unwrap(), rstd::move(result)));
     }
@@ -5816,7 +5902,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "Realm does not belong to this Runtime"_str});
         ContextGuard restore(*this);
-        context_.set_realm(identity).unwrap();
+        context_->set_realm(identity).unwrap();
         return instantiate_module(script);
     }
     auto link_module_graph(RealmId identity, const ModuleGraph &graph, ModuleId root)
@@ -5825,7 +5911,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "Realm does not belong to this Runtime"_str});
         ContextGuard restore(*this);
-        context_.set_realm(identity).unwrap();
+        context_->set_realm(identity).unwrap();
         return link_module_graph(graph, root);
     }
     auto is_foreign_intrinsic_array(Value function) const -> Result<bool, HeapError> {
@@ -5841,18 +5927,14 @@ class Runtime {
                   same_value(function, owner.array_constructor().value()));
     }
     auto current_script_or_module() const -> Option<ScriptOrModule> {
-        return context_.active_script().is_some() ? Some(ScriptOrModule(*context_.active_script()))
-                                                  : None<ScriptOrModule>();
+        return context_->active_script().is_some()
+                   ? Some(ScriptOrModule(*context_->active_script()))
+                   : None<ScriptOrModule>();
     }
     auto active_script_or_module() const -> Option<ScriptOrModule> {
-        if (context_.active_script().is_some())
+        if (context_->active_script().is_some())
             return current_script_or_module();
-        for (auto i = suspended_scripts_.len(); i > usize();) {
-            const auto &script = suspended_scripts_[--i];
-            if (script.is_some())
-                return Some(ScriptOrModule(*script));
-        }
-        return None<ScriptOrModule>();
+        return caller_script_ ? Some(ScriptOrModule(*caller_script_)) : None<ScriptOrModule>();
     }
     auto current_script() const -> Option<Script> {
         auto record = current_script_or_module();
@@ -5996,7 +6078,7 @@ class Runtime {
         auto lexical =
             heap_.make_module_environment(Some(realm().environment().lexical())).unwrap();
         activate_module(lexical.value(), realm().identity());
-        context_.set_active_script(Some(ScriptOrModule(Script(script), realm().identity())))
+        context_->set_active_script(Some(ScriptOrModule(Script(script), realm().identity())))
             .unwrap();
         realm().environment().instantiate_module(script.global_scope(), lexical.value());
         instantiate_functions(script, script.global_scope(), lexical.value(), false, false, true)
@@ -6013,7 +6095,7 @@ class Runtime {
             .set_module_namespace_exports(namespace_object.value().as_Object().id,
                                           rstd::move(exports))
             .unwrap();
-        return Ok(ModuleInstance(ScriptOrModule(*context_.active_script()), rstd::move(lexical),
+        return Ok(ModuleInstance(ScriptOrModule(*context_->active_script()), rstd::move(lexical),
                                  rstd::move(namespace_object)));
     }
 
@@ -6029,7 +6111,7 @@ class Runtime {
         ContextGuard linking(*this);
         if (linked.storage_->realm.is_none())
             linked.storage_.get()->realm = Some(realm().identity());
-        context_.set_realm(*linked.storage_->realm).unwrap();
+        context_->set_realm(*linked.storage_->realm).unwrap();
         Vec<ModuleId> added;
         Vec<ModuleId> pending;
         pending.push(ModuleId(root));
@@ -6145,7 +6227,7 @@ class Runtime {
                 continue;
             ContextGuard context(*this);
             activate_module(record.instance.environment_.value(), record.instance.realm_id());
-            context_.set_active_script(Some(ScriptOrModule(record.instance.script_or_module())))
+            context_->set_active_script(Some(ScriptOrModule(record.instance.script_or_module())))
                 .unwrap();
             instantiate_functions(record.instance.script(), record.instance.script().global_scope(),
                                   record.instance.environment_.value(), false, false, true)
@@ -6230,7 +6312,7 @@ class Runtime {
         CounterGuard active(active_entries_);
         ContextGuard context(*this);
         activate_module(module.environment_.value(), module.realm_id());
-        context_.set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
+        context_->set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
         if (reset_limits)
             initialize_limits(options);
         auto executed = evaluate_script_body(module.script());
@@ -6269,7 +6351,7 @@ class Runtime {
         CounterGuard active(active_entries_);
         ContextGuard restore(*this);
         activate_module(module.environment_.value(), module.realm_id());
-        context_.set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
+        context_->set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
         Option<Rc<bytecode::Code>> prepared;
         if (options_.bytecode) {
             prepared = rstd_try(prepare_bytecode(module.script(), None()));
@@ -6294,9 +6376,9 @@ class Runtime {
                                               rejected.value());
         auto body = prepared.is_some()
                         ? InterpreterExecution(bytecode::Execution(Rc<bytecode::Code>(*prepared),
-                                                                   context_.snapshot(), true))
+                                                                   context_->snapshot(), true))
                         : InterpreterExecution(
-                              StatementExecution::script(module.script(), context_.snapshot()));
+                              StatementExecution::script(module.script(), context_->snapshot()));
         auto result = drive_async(execution_value, rstd::move(body), {});
         if (result.is_err()) {
             module_jobs_[job] = None<ModuleJob>();
@@ -6519,7 +6601,7 @@ class Runtime {
             return Ok(Execution(heap_.root(promise).unwrap(), Completion::normal(promise)));
         }
         ContextGuard evaluation(*this);
-        context_.set_realm(graph.records()[index].instance.realm_id()).unwrap();
+        context_->set_realm(graph.records()[index].instance.realm_id()).unwrap();
         initialize_limits(options);
         OperationContext context{*this};
         auto created = rstd_try(
@@ -6656,12 +6738,12 @@ class Runtime {
         bool reset_limits = active_entries_ == 0;
         CounterGuard active(active_entries_);
         ContextGuard context(*this);
-        context_.set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
-        context_.set_variable(None()).unwrap();
-        context_.set_private_environment(PrivateEnvironment{});
-        context_.set_strict(script.strict());
-        context_.set_generator_kind(GeneratorKind::None);
-        context_.set_active_script(Some(ScriptOrModule(Script(script), realm().identity())))
+        context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
+        context_->set_variable(None()).unwrap();
+        context_->set_private_environment(PrivateEnvironment{});
+        context_->set_strict(script.strict());
+        context_->set_generator_kind(GeneratorKind::None);
+        context_->set_active_script(Some(ScriptOrModule(Script(script), realm().identity())))
             .unwrap();
         if (reset_limits)
             initialize_limits(options);
@@ -6670,7 +6752,7 @@ class Runtime {
         if (declarations.is_err())
             result = binding_error(declarations.unwrap_err());
         else {
-            instantiate_functions(script, script.global_scope(), context_.lexical().value(), true)
+            instantiate_functions(script, script.global_scope(), context_->lexical().value(), true)
                 .unwrap();
             realm().environment().instantiate_variables(script.global_scope());
             result = rstd_try(evaluate_script_body(script));

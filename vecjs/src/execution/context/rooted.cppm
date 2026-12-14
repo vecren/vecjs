@@ -31,15 +31,14 @@ class RootedExecutionContext {
 
     // Activation has already validated the execution and script Realms.
     RootedExecutionContext(Heap &heap, const ExecutionContext &context, EnvironmentId lexical)
-        : lexical_(heap.root(lexical).unwrap()), private_(context.private_environment),
+        : lexical_(heap.root_active(lexical)), private_(context.private_environment),
           strict_(context.strict), generator_kind_(context.generator_kind),
           active_script_(context.active_script.is_some()
                              ? Some(ScriptOrModule(*context.active_script))
                              : None<ScriptOrModule>()),
           realm_(context.realm) {
         if (context.variable.is_some())
-            variable_ = Some(*context.variable == lexical ? EnvironmentRoot(lexical_)
-                                                          : heap.root(*context.variable).unwrap());
+            variable_.insert(heap.root_active(*context.variable));
     }
 
     auto duplicate() const -> RootedExecutionContext {

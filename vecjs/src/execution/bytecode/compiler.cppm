@@ -1316,7 +1316,7 @@ class BodyCompiler {
         }
     }
 
-    auto assemble(bool optimize, bool generator_parameters = false)
+    auto assemble(bool optimize, const FunctionInfo *generator = nullptr)
         -> Result<Option<Rc<Code>>, Diagnostic> {
         auto code = Code::create(
             script_.source().clone(), rstd::move(instructions_), rstd::move(constants_),
@@ -1327,7 +1327,9 @@ class BodyCompiler {
         if (code.is_err())
             return Err(code.unwrap_err());
         auto body = code.unwrap();
-        body.get()->stores_generator_parameters_ = generator_parameters;
+        if (generator)
+            body.get()->stores_generator_parameters_ =
+                !managed_scopes_ || body.get()->layout_generator_scopes(*generator);
         return Ok(Some(rstd::move(body)));
     }
 
@@ -1371,13 +1373,18 @@ class BodyCompiler {
         function_slots_ = visible_.len();
         return enter_scope(function.scope, function.span);
     }
-    auto layout_generator_parameters(const FunctionInfo &function, const ScopeInfo &scope) -> bool {
-        if (managed_scopes_ || retains_script_ || !slots_.is_empty() || !function.strict ||
+    auto layout_generator_bindings(const FunctionInfo &function, const ScopeInfo &scope) -> bool {
+        if (retains_script_ || !slots_.is_empty() || !function.strict ||
             !function.simple_parameters || function.has_parameter_expressions ||
-            function.may_use_arguments || function.parameter_names.is_empty() ||
+            function.may_use_arguments ||
             function.parameters.len() != function.parameter_names.len() ||
             !scope.functions.is_empty() || !scope.var_names.is_empty() ||
-            !scope.lexical_names.is_empty())
+            (!managed_scopes_ && !scope.lexical_names.is_empty()))
+            return false;
+        // Managed scopes need the verified control edges and capture analysis.
+        if (managed_scopes_)
+            return true;
+        if (function.parameter_names.is_empty())
             return false;
         // Only read-only parameters can replace the entire function environment.
         for (const auto &ins : instructions_) {
@@ -1486,9 +1493,9 @@ class BodyCompiler {
             return Ok(None<Rc<Code>>());
         constant(Value{}, function.span);
         emit(Op::Return, function.span);
-        const bool generator_parameters = optimize && suspension_mode_ == SuspensionMode::Yield &&
-                                          layout_generator_parameters(function, scope);
-        return assemble(optimize, generator_parameters);
+        const bool local = optimize && suspension_mode_ == SuspensionMode::Yield &&
+                           layout_generator_bindings(function, scope);
+        return assemble(optimize, local ? &function : nullptr);
     }
 
     auto compile_script(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
