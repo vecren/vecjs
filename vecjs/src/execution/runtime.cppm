@@ -298,6 +298,10 @@ class Runtime {
         GlobalEnvironment *environment{};
         EnvironmentId start{};
         GlobalEnvironment::BindingScope scope{};
+        struct Captures {
+            Heap::CaptureRead inputs[2];
+        };
+        Option<Box<Captures>> captures{};
 
         [[gnu::always_inline]] auto accepts(const Runtime &runtime, const Value &callee,
                                             const Value &receiver) const -> bool {
@@ -2365,6 +2369,13 @@ class Runtime {
             callee.replace_Number(left);
             operators::apply_number_binary(op, callee, right);
         }
+        auto deliver_binding() -> bool {
+            if (!link.call.body->can_forward_binding() || link.call_scope ||
+                runtime.heap_.collection_due() || !runtime.forward_linked_binding(*this))
+                return false;
+            ++runtime.bytecode_stats_.calls;
+            return true;
+        }
         [[gnu::always_inline]] auto deliver() -> bool {
             if (!link.call.body->try_forward_return(*this))
                 return false;
@@ -2673,10 +2684,28 @@ class Runtime {
             return link_prepared_call(frame, target_realm);
         return execute_prepared(frame);
     }
+    auto forward_linked_binding(DirectReturn<> &call) -> bool {
+        auto &link = call.link;
+        if (link.captures.is_none())
+            link.captures = Some(Box<OrdinaryLink::Captures>::make());
+        auto &inputs = (**link.captures).inputs;
+        rstd::uint64_t steps{};
+        auto read = [&](const JsString &name, bool right) [[gnu::always_inline]] -> const Value * {
+            auto &input = inputs[right];
+            auto *value = heap_.read_capture(link.start, name, input, remaining_steps_ - steps);
+            if (value)
+                steps += input.steps;
+            return value;
+        };
+        return link.call.body->try_forward_binding(
+            call.arguments, call.callee, read, [&](rstd::uint64_t instructions) {
+                return call.charge_return(1 + steps, instructions);
+            });
+    }
     [[gnu::noinline]] auto forward_binding_return(const FunctionCode &code, PreparedFrame &frame)
         -> bool {
         rstd::uint64_t steps{};
-        auto read = [&](const JsString &name) -> const Value * {
+        auto read = [&](const JsString &name, bool) -> const Value * {
             auto found =
                 heap_.borrow_declarative_binding(code.environment, name, remaining_steps_ - steps);
             if (found.is_err())
@@ -2700,6 +2729,13 @@ class Runtime {
             return execute_prepared_environment(code, target_realm, frame);
         if (frame.call.body->can_forward_binding() && owns_function_script(code) &&
             forward_binding_return(code, frame)) {
+            auto &link = frame.window.link;
+            // A stream of one-shot closures must not evict a live target at every call.
+            if (link.is_none() || !heap_.valid_function_link(link->target)) {
+                link = Some(OrdinaryLink{frame.target, frame.call, target_realm,
+                                         options_.optimize_bytecode});
+                link->start = code.environment;
+            }
             ++bytecode_stats_.calls;
             return Ok(false);
         }
@@ -2772,10 +2808,13 @@ class Runtime {
             return call_bytecode_fallback(callee, receiver, arguments, span);
         if (auto *link = calls.lookup(*this, callee, receiver)) {
             const auto depth = frame_stack_.count;
+            DirectReturn<> direct{*this, callee, arguments, *link};
             // A forwarded call must use one of the retained targets at the next depth.
             if ((!link->call.body->requires_forwarded_call() ||
                  (depth < frame_buffer_limit && frame_stack_.links[depth].may_forward_return())) &&
-                DirectReturn<>{*this, callee, arguments, *link}.deliver())
+                direct.deliver())
+                return Ok(false);
+            if (direct.deliver_binding())
                 return Ok(false);
             if (context_->shares_call_scope(link->call_scope))
                 return call_linked_function(
@@ -3816,7 +3855,8 @@ class Runtime {
             if (auto *link = calls.lookup(runtime, callee, receiver);
                 link && !runtime.heap_.collection_due()) {
                 auto arguments = slice<Value>::from_raw_parts(&input, usize(1));
-                if (DirectReturn<>{runtime, destination, arguments, *link, instructions}.deliver())
+                DirectReturn<> direct{runtime, destination, arguments, *link, instructions};
+                if (direct.deliver() || direct.deliver_binding())
                     return SlotCall::Returned;
                 if (runtime.context_->shares_call_scope(link->call_scope) &&
                     try_charge_instructions(instructions))
@@ -4032,7 +4072,10 @@ class Runtime {
         }
         auto try_loaded_call(Value &callee, const Value &receiver, slice<Value> arguments) -> bool {
             auto *link = calls.lookup(runtime, callee, receiver);
-            return link && DirectReturn<>{runtime, callee, arguments, *link, 1}.deliver();
+            if (!link)
+                return false;
+            DirectReturn<> direct{runtime, callee, arguments, *link, 1};
+            return direct.deliver() || direct.deliver_binding();
         }
         auto call(Value &callee, const Value &receiver, slice<Value> arguments, Span span)
             -> Result<bool, Diagnostic> {

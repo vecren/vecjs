@@ -1875,9 +1875,11 @@ class Heap {
     };
 
     // Callable metadata is fixed at allocation. Only collection can release an object slot.
+    inline auto valid_function_link(const FunctionLink &link) const -> bool {
+        return link.id_.heap == storage_->id && link.version_ == storage_->function_link_version;
+    }
     inline auto matches_function(const Value &callee, const FunctionLink &link) const -> bool {
-        return callee.is_Object() && callee.as_Object().id == link.id_ &&
-               link.id_.heap == storage_->id && link.version_ == storage_->function_link_version;
+        return callee.is_Object() && callee.as_Object().id == link.id_ && valid_function_link(link);
     }
 
   private:
@@ -2570,6 +2572,43 @@ class Heap {
         -> Result<Value, EnvironmentError> {
         return read_binding(slot.environment_, name, Some(slot.position_));
     }
+
+  private:
+    struct CaptureRead {
+        Option<DeclarativeBindingSlot> slot;
+        rstd::uint64_t steps{};
+    };
+    [[gnu::always_inline]] auto read_capture(EnvironmentId id, const JsString &name,
+                                             CaptureRead &link, rstd::uint64_t budget)
+        -> const Value * {
+        if (link.slot.is_some() && link.steps <= budget) {
+            if (const auto *value = borrow_direct_binding(*link.slot))
+                return value;
+        }
+        return link_capture(id, name, link, budget);
+    }
+    [[gnu::noinline]] auto link_capture(EnvironmentId id, const JsString &name, CaptureRead &link,
+                                        rstd::uint64_t budget) -> const Value * {
+        // Link every intervening scope so inserting a shadow invalidates the slot.
+        for (rstd::uint64_t step = 0; step < budget; ++step) {
+            auto found = lookup_environment_binding(id, name, true);
+            if (found.is_err())
+                return nullptr;
+            const auto result = found.unwrap();
+            if (result.object.is_some())
+                return nullptr;
+            if (result.binding.is_some()) {
+                link = {result.binding, step + 1};
+                return borrow_direct_binding(*link.slot);
+            }
+            if (result.outer.is_none())
+                return nullptr;
+            id = *result.outer;
+        }
+        return nullptr;
+    }
+
+  public:
     auto borrow_direct_binding(const DeclarativeBindingSlot &slot) const -> const Value * {
         if (slot.layout_version_ != binding_layout_version())
             return nullptr;

@@ -2714,11 +2714,11 @@ class Code {
     }
 
     template <class Read, class Charge>
-    auto try_forward_binding(slice<Value> arguments, Value &result, Read read, Charge charge) const
-        -> bool {
+    [[gnu::always_inline]] auto try_forward_binding(slice<Value> arguments, Value &result,
+                                                    Read read, Charge charge) const -> bool {
         const auto &path = return_path_;
         if (path.kind == ReturnKind::Binding) {
-            const auto *value = read(binding_names_[path.source]);
+            const auto *value = read(binding_names_[path.source], false);
             if (!value || !charge(path.instructions.to_primitive()))
                 return false;
             result = *value;
@@ -2726,17 +2726,17 @@ class Code {
         }
         if (path.kind != ReturnKind::BindingBinary)
             return false;
-        auto input = [&](const Operation &op) -> const Value * {
+        auto input = [&](const Operation &op, bool right) -> const Value * {
             if (op.op == Op::LoadBinding || op.op == Op::LoadBindingNumber)
-                return read(binding_names_[op.operand]);
+                return read(binding_names_[op.operand], right);
             if (op.op == Op::Constant || op.op == Op::BinaryConstant)
                 return &constants_[op.operand];
             return op.operand < arguments.len() ? &arguments[op.operand] : nullptr;
         };
-        const auto *left = input(operations_[path.source]);
+        const auto *left = input(operations_[path.source], false);
         if (!left || !left->is_Number())
             return false;
-        const auto *right = input(operations_[path.right]);
+        const auto *right = input(operations_[path.right], true);
         if (!right || !right->is_Number() || !charge(path.instructions.to_primitive()))
             return false;
         const auto rhs = right->as_Number().value;
