@@ -1,17 +1,17 @@
 [workspace]
 name = "vecjs"
-members = ["vecjs", "vecjs-host", "vecjs-cli"]
-default-members = ["vecjs-cli"]
+members = ["vecjs", "vecjs-host"]
+default-members = ["vecjs-host"]
 
 [workspace.package]
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
 
 [workspace.dependencies]
 ligraph = { version = "0.1.0" }
 liunicode = "0.1.0"
-vecjs = { path = "vecjs", version = "0.1.0" }
-vecjs-host = { path = "vecjs-host", version = "0.1.0" }
+vecjs = "0.1.0"
 rstd-std = "0.1.5"
 rstd-parse = "0.1.5"
 rstd-json = "0.1.5"
