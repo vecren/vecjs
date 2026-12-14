@@ -3,7 +3,7 @@ module;
 
 export module vecjs.host:http;
 export import vecjs;
-export import ncrequest;
+export import lifetchto.http;
 import :modules.loader;
 import :io;
 import :node.support;
@@ -12,9 +12,9 @@ import :http_cookies;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 using rstd::bytes::Bytes;
+using rstd::rc::Rc;
 using rstd::sync::Arc;
 using rstd::sync::Mutex;
-using rstd::sync::atomic::Atomic;
 
 export namespace vecjs::host {
 
@@ -27,16 +27,15 @@ struct HttpPolicy {
 };
 
 class HttpClientHost {
-    struct Io {
-        Arc<ncrequest::RequestControl> control = Arc<ncrequest::RequestControl>::make();
-        Mutex<Option<ncrequest::ResponseBody>> body{None<ncrequest::ResponseBody>()};
-        Option<Arc<ncrequest::Response>> response;
-        Atomic<bool> reading{false};
+    using Transfer = lifetchto::Transfer<lifetchto::http::ResponseMessage>;
+    struct Response {
+        Transfer transfer;
+        lifetchto::http::ResponseMessage message;
     };
     struct Message {
         HostTaskId task;
         usize request;
-        Option<Arc<ncrequest::Response>> head;
+        Option<Arc<Response>> head;
         Option<Bytes> bytes;
         Option<lihttpto::Headers> trailers;
         Option<String> error;
@@ -44,23 +43,62 @@ class HttpClientHost {
         i64 requested{}, received{};
     };
     struct Inbox {
-        Vec<Message> messages;
-        bool closed{};
+        struct Queue {
+            Vec<Message> messages;
+            bool closed{};
+        };
+        Mutex<Queue> queue{Queue{}};
+        rstd::sync::Condvar ready;
+
+        void push(Message message) const {
+            {
+                auto guard = queue.lock().unwrap();
+                if (guard->closed)
+                    return;
+                guard->messages.push(rstd::move(message));
+            }
+            ready.notify_one();
+        }
+        auto pop() const -> Option<Message> {
+            auto guard = queue.lock().unwrap();
+            if (guard->messages.is_empty())
+                return None();
+            return Some(guard->messages.remove(usize()));
+        }
+        void close() const {
+            auto guard = queue.lock().unwrap();
+            guard->closed = true;
+            guard->messages.clear();
+            ready.notify_all();
+        }
+        void wait_for(rstd::time::Duration duration) const {
+            auto guard = queue.lock().unwrap();
+            ready.wait_timeout_while(guard, duration, [](const Queue &value) {
+                return !value.closed && value.messages.is_empty();
+            });
+        }
     };
     struct Entry {
         usize id;
-        Arc<Io> io;
+        Option<lifetchto::TransferControl> control;
+        Option<Arc<Response>> response;
+        bool reading{}, consumed{};
+
+        void cancel() const {
+            if (control.is_some())
+                control->cancel();
+        }
     };
     struct CookieEntry {
         usize id;
         ScopedCookieJar storage;
     };
     struct State {
-        Arc<ncrequest::Session> session;
+        lifetchto::Engine engine;
+        lifetchto::http::Client client;
         rstd::async::RuntimeHandle executor;
         HttpPolicy policy;
-        Mutex<Inbox> inbox{Inbox{}};
-        rstd::sync::Condvar ready;
+        Arc<Inbox> inbox = Arc<Inbox>::make();
         Vec<Entry> requests;
         Vec<CookieEntry> cookies;
         usize cookie_next{};
@@ -69,24 +107,15 @@ class HttpClientHost {
         usize next{};
         bool closed{};
 
-        State(Arc<ncrequest::Session> session, rstd::async::RuntimeHandle executor,
-              HttpPolicy policy)
-            : session(rstd::move(session)), executor(rstd::move(executor)),
-              policy(rstd::move(policy)) {}
-        auto lookup(usize id) -> Option<Arc<Io>> {
-            for (const auto &entry : requests)
+        State(lifetchto::Engine engine, lifetchto::http::Client client,
+              rstd::async::RuntimeHandle executor, HttpPolicy policy)
+            : engine(rstd::move(engine)), client(rstd::move(client)),
+              executor(rstd::move(executor)), policy(rstd::move(policy)) {}
+        auto lookup(usize id) -> Entry * {
+            for (auto &entry : requests)
                 if (entry.id == id)
-                    return Some(entry.io.clone());
-            return None<Arc<Io>>();
-        }
-        void push(Message message) {
-            {
-                auto queue = inbox.lock().unwrap();
-                if (queue->closed)
-                    return;
-                queue->messages.push(rstd::move(message));
-            }
-            ready.notify_one();
+                    return &entry;
+            return nullptr;
         }
         void keep(rstd::async::JoinHandle<void> job) {
             for (usize i = jobs.len(); i > usize(); --i)
@@ -96,9 +125,9 @@ class HttpClientHost {
         }
     };
     rstd::async::Runtime executor_;
-    Arc<State> state_;
+    Rc<State> state_;
 
-    HttpClientHost(rstd::async::Runtime executor, Arc<State> state)
+    HttpClientHost(rstd::async::Runtime executor, Rc<State> state)
         : executor_(rstd::move(executor)), state_(rstd::move(state)) {}
     static auto failure(ref<str> message) -> Diagnostic {
         return {DiagnosticKind::HostError, {}, message};
@@ -138,73 +167,64 @@ class HttpClientHost {
             rstd::time::SystemTime::now().duration_since(rstd::time::SystemTime::unix_epoch());
         return now.is_ok() ? i64(now->as_secs().to_primitive()) : i64();
     }
-    static auto fetch(Arc<State> state, Arc<Io> io, usize id, ncrequest::Request request,
-                      HostTaskId task) -> ncrequest::coro<void> {
-        Message message{task, id};
-        message.requested = cookie_time();
-        auto submission = state->session->send(rstd::move(request), Some(io->control.clone()));
-        if (submission.is_err()) {
-            message.error = Some(String::make(submission.unwrap_err().error.is_Canceled()
-                                                  ? "ABORT_ERR"_str
-                                                  : "ERR_HTTP_TRANSPORT"_str));
-            state->push(rstd::move(message));
-            co_return;
+    static auto http_error(const lifetchto::Error &error, ref<str> fallback,
+                           const Transfer *transfer = nullptr) -> String {
+        if (error.is_Canceled())
+            return String::make("ABORT_ERR"_str);
+        // Cancellation can close a transport while it is still starting.
+        if (transfer) {
+            auto reason = transfer->control().snapshot().stop_requested;
+            if (reason.is_some() && *reason == lifetchto::StopReason::Canceled)
+                return String::make("ABORT_ERR"_str);
         }
-        auto pending = rstd::move(submission).unwrap();
-        auto response = co_await pending.response();
-        message.received = rstd::cmp::max(message.requested, cookie_time());
-        if (response.is_err()) {
-            const auto &error = response.unwrap_err();
-            message.error =
-                Some(String::make(error.is_Transport() && error.as_Transport().cause.is_Canceled()
-                                      ? "ABORT_ERR"_str
-                                      : "ERR_HTTP_TRANSPORT"_str));
-        } else {
-            auto owned = rstd::move(response).unwrap();
-            auto body = owned->take_body();
-            if (body.is_err()) {
-                message.error = Some(String::make("ERR_HTTP_BODY"_str));
-            } else {
-                *io->body.lock().unwrap() = Some(rstd::move(body).unwrap());
-                message.head = Some(rstd::move(owned));
-            }
-        }
-        state->push(rstd::move(message));
+        return String::make(fallback);
     }
-    static auto read(Arc<State> state, Arc<Io> io, usize id, HostTaskId task)
-        -> ncrequest::coro<void> {
-        Option<ncrequest::ResponseBody> body;
-        {
-            auto stored = io->body.lock().unwrap();
-            body = stored->take();
-        }
+    static auto fetch(Arc<Inbox> inbox, Transfer transfer, usize id, HostTaskId task, i64 requested)
+        -> lifetchto::coro<void> {
         Message message{task, id};
-        if (body.is_none()) {
-            message.error = Some(String::make("ERR_HTTP_BODY_CONSUMED"_str));
+        message.requested = requested;
+        auto response = co_await transfer.output();
+        message.received = rstd::cmp::max(requested, cookie_time());
+        if (response.is_err()) {
+            message.error =
+                Some(http_error(response.unwrap_err(), "ERR_HTTP_TRANSPORT"_str, &transfer));
         } else {
-            auto part = co_await body->next();
-            if (part.is_err()) {
-                const auto &error = part.unwrap_err();
-                message.error = Some(
-                    String::make(error.is_Transport() && error.as_Transport().cause.is_Canceled()
-                                     ? "ABORT_ERR"_str
-                                     : "ERR_HTTP_BODY"_str));
-            } else if (part->is_none()) {
-                auto trailers = body->trailers();
+            message.head = Some(
+                Arc<Response>::make(Response{rstd::move(transfer), rstd::move(response).unwrap()}));
+        }
+        inbox->push(rstd::move(message));
+    }
+    static auto read(Arc<Inbox> inbox, Arc<Response> response, usize id, HostTaskId task)
+        -> lifetchto::coro<void> {
+        Message message{task, id};
+        auto &body = response->message.body;
+        auto &transfer = response->transfer;
+        auto part = co_await body.next();
+        if (part.is_err()) {
+            message.error = Some(http_error(part.unwrap_err(), "ERR_HTTP_BODY"_str, &transfer));
+        } else if (part->is_some()) {
+            message.bytes = part->take();
+        } else {
+            auto report = co_await transfer.control().wait();
+            if (report->logical.result.is_err()) {
+                auto error = transfer.take_error();
+                message.error =
+                    Some(error.is_some() ? http_error(*error, "ERR_HTTP_BODY"_str, &transfer)
+                                         : String::make("ERR_HTTP_BODY"_str));
+            } else {
+                auto trailers = body.trailers();
                 if (trailers.is_err()) {
-                    message.error = Some(String::make("ERR_HTTP_BODY"_str));
+                    message.error =
+                        Some(http_error(trailers.unwrap_err(), "ERR_HTTP_BODY"_str, &transfer));
                 } else {
                     message.eof = true;
                     message.trailers = rstd::move(trailers).unwrap();
                 }
-            } else {
-                message.bytes = part->take();
-                *io->body.lock().unwrap() = body.take();
             }
         }
-        state->push(rstd::move(message));
+        inbox->push(rstd::move(message));
     }
-    static auto begin(Arc<State> state, HostContext context, slice<Value> args)
+    static auto begin(State *state, HostContext context, slice<Value> args)
         -> Result<Completion, Diagnostic> {
         if (state->closed || (args.len() != usize(6) && args.len() != usize(7)))
             return Err(failure("HTTP host is unavailable"_str));
@@ -214,11 +234,11 @@ class HttpClientHost {
                 Diagnostic{DiagnosticKind::ResourceLimit, {}, "HTTP request limit exceeded"_str});
         auto url = rstd_try(text(args[usize()]));
         auto method = rstd_try(text(args[usize(1)]));
-        auto parsed = ncrequest::Request::from_url(url.as_str());
-        if (parsed.is_err() || !allows(state->policy, parsed->url_info()))
+        auto parsed = lihttpto::Url::parse_http(url.as_str());
+        if (parsed.is_err() || !allows(state->policy, *parsed))
             return Ok(context->type_error("HTTP origin is not permitted"_str));
-        auto request = rstd::move(parsed).unwrap();
-        if (request.try_set_method(method.as_str()).is_err())
+        auto verb = lihttpto::Method::parse(method.as_str());
+        if (verb.is_err())
             return Ok(context->type_error("invalid HTTP method"_str));
         auto length = rstd_try(context->get(args[usize(2)], JsString::from_utf8("length"_str)));
         if (length.abrupt())
@@ -245,15 +265,15 @@ class HttpClientHost {
             if (headers.add(name.as_str(), field.as_str()).is_err())
                 return Ok(context->type_error("invalid HTTP header"_str));
         }
-        auto options = request.options().clone();
-        options.execution.cookies = lifetchto::http::RequestCookies::Disabled();
-        options.execution.partition = String::make(state->policy.cache_partition.as_str());
+        lifetchto::http::ExecuteOptions options;
+        options.cookies = lifetchto::http::RequestCookies::Disabled();
+        options.partition = String::make(state->policy.cache_partition.as_str());
         if (args.len() == usize(7) && !args[usize(6)].is_Null()) {
             auto id = rstd_try(number(args[usize(6)]));
             bool found{};
             for (const auto &entry : state->cookies)
                 if (entry.id == id) {
-                    options.execution.cookies = lifetchto::http::RequestCookies::Shared(
+                    options.cookies = lifetchto::http::RequestCookies::Shared(
                         Arc<rstd::dyn<lifetchto::http::CookieJar>>::make(entry.storage.clone()));
                     found = true;
                     break;
@@ -263,39 +283,54 @@ class HttpClientHost {
             if (headers.get("Cookie"_str).is_some())
                 return Ok(context->type_error("cookie header conflicts with cookie jar"_str));
         }
-        request.update_header(headers);
+        lifetchto::http::UploadPlan upload;
         if (!args[usize(3)].is_Null()) {
             auto bytes = rstd_try(context->copy_bytes(args[usize(3)], state->policy.upload_bytes));
             if (bytes.is_none())
                 return Ok(context->type_error("HTTP body must be a byte view"_str));
-            request.set_body(Bytes::copy_from_slice(bytes->as_slice()));
+            upload = lifetchto::http::UploadPlan::bytes(Bytes::copy_from_slice(bytes->as_slice()));
         }
-        request.set_options(rstd::move(options));
         auto task = rstd_try(context->start_task(args[usize(4)], args[usize(5)]));
         auto id = ++state->next;
-        auto io = Arc<Io>::make();
-        state->requests.push(Entry{id, io.clone()});
         state->pending.push(HostTaskId(task));
-        state->keep(
-            state->executor.spawn(fetch(state.clone(), io.clone(), id, rstd::move(request), task)));
+        auto requested = cookie_time();
+        auto submission = state->client.execute(
+            {{rstd::move(parsed).unwrap(), rstd::move(verb).unwrap(), rstd::move(headers)},
+             rstd::move(upload)},
+            rstd::move(options));
+        if (submission.is_err()) {
+            state->requests.push(Entry{id});
+            Message message{task, id};
+            message.error =
+                Some(http_error(submission.unwrap_err().error, "ERR_HTTP_TRANSPORT"_str));
+            state->inbox->push(rstd::move(message));
+        } else {
+            auto transfer = rstd::move(submission).unwrap();
+            state->requests.push(Entry{id, Some(transfer.control())});
+            state->keep(state->executor.spawn(
+                fetch(state->inbox.clone(), rstd::move(transfer), id, task, requested)));
+        }
         return Ok(Completion::normal(Value::Number(double(id.to_primitive()))));
     }
-    static auto next(Arc<State> state, HostContext context, slice<Value> args)
+    static auto next(State *state, HostContext context, slice<Value> args)
         -> Result<Completion, Diagnostic> {
         if (state->closed || args.len() != usize(3))
             return Err(failure("HTTP host is unavailable"_str));
         auto id = rstd_try(number(args[usize()]));
-        auto io = state->lookup(id);
-        if (io.is_none() || (*io)->response.is_none() || (*io)->reading.exchange(true))
+        auto *entry = state->lookup(id);
+        if (!entry || entry->reading || (!entry->consumed && entry->response.is_none()))
             return Ok(context->type_error("HTTP response is not readable"_str));
-        auto registered = context->start_task(args[usize(1)], args[usize(2)]);
-        if (registered.is_err()) {
-            (*io)->reading.store(false);
-            return Err(registered.unwrap_err());
-        }
-        auto task = registered.unwrap();
+        auto task = rstd_try(context->start_task(args[usize(1)], args[usize(2)]));
+        entry->reading = true;
         state->pending.push(HostTaskId(task));
-        state->keep(state->executor.spawn(read(state.clone(), io->clone(), id, task)));
+        if (entry->consumed) {
+            Message message{task, id};
+            message.error = Some(String::make("ERR_HTTP_BODY_CONSUMED"_str));
+            state->inbox->push(rstd::move(message));
+        } else {
+            state->keep(state->executor.spawn(
+                read(state->inbox.clone(), entry->response->clone(), id, task)));
+        }
         return Ok(Completion::normal(Value{}));
     }
     static void property(Runtime &runtime, const Root &object, ref<str> key, Value value) {
@@ -335,7 +370,7 @@ class HttpClientHost {
         }
         auto record = runtime.heap().make_object(None<ObjectId>()).unwrap();
         if (message.head.is_some()) {
-            auto &head = (*message.head)->head();
+            const auto &head = (*message.head)->message.head;
             property(runtime, record, "statusCode"_str,
                      Value::Number(head.status.value().to_primitive()));
             property(runtime, record, "statusMessage"_str,
@@ -346,7 +381,7 @@ class HttpClientHost {
                                : String::make();
             property(runtime, record, "httpVersion"_str,
                      Value::String(JsString::from_utf8(version.as_str())));
-            auto cache = (*message.head)->cache();
+            const auto &cache = (*message.head)->message.cache;
             auto info = runtime.heap().make_object(None<ObjectId>()).unwrap();
             property(runtime, info, "requested"_str,
                      Value::Number(message.requested.to_primitive()));
@@ -375,10 +410,12 @@ class HttpClientHost {
     HttpClientHost(HttpClientHost &&) = default;
     ~HttpClientHost() { stop(); }
     static auto make(HttpPolicy policy, lifetchto::http::TransportOptions transport = {},
-                     ncrequest::SessionOptions options = {}) -> Result<HttpClientHost, Diagnostic> {
+                     lifetchto::http::ClientConfig config = {},
+                     rstd::alloc::SharedAllocator buffer_allocator = {})
+        -> Result<HttpClientHost, Diagnostic> {
         if (policy.requests == usize() || policy.requests > usize(32))
             return Err(failure("invalid HTTP request limit"_str));
-        if (options.http.policy.redirect.is_some())
+        if (config.policy.redirect.is_some())
             return Err(failure("HTTP host does not follow redirects"_str));
         auto executor = rstd::async::RuntimeBuilder::multi_thread()
                             .worker_threads(usize(2))
@@ -387,22 +424,37 @@ class HttpClientHost {
         if (executor.is_err())
             return Err(failure("HTTP executor initialization failed"_str));
         auto runtime = executor.unwrap();
-        auto session = ncrequest::Session::make(runtime.handle(), rstd::move(transport), options);
-        if (session.is_err())
-            return Err(failure("HTTP session initialization failed"_str));
-        auto state = Arc<State>::make(session.unwrap(), runtime.handle(), rstd::move(policy));
+        auto engine = lifetchto::Engine::make(runtime.handle());
+        if (engine.is_err())
+            return Err(failure("HTTP engine initialization failed"_str));
+        auto backend = lifetchto::http::NativeBackend::make(
+            engine->resources(), rstd::move(transport), rstd::move(buffer_allocator));
+        if (backend.is_err())
+            return Err(failure("HTTP transport initialization failed"_str));
+        auto client = lifetchto::http::Client::make(
+            engine->handle(), lifetchto::http::BackendBinding::Owned(backend->backend()),
+            rstd::move(config));
+        if (client.is_err())
+            return Err(failure("HTTP client initialization failed"_str));
+        auto state =
+            rstd::rc::make_rc<State>(rstd::move(engine).unwrap(), rstd::move(client).unwrap(),
+                                     runtime.handle(), rstd::move(policy));
         return Ok(HttpClientHost(rstd::move(runtime), rstd::move(state)));
     }
     auto install(Runtime &runtime, FileModuleLoader &loader) -> Result<ModuleId, Diagnostic> {
         rstd_try(install_node_support(runtime, loader));
         Vec<HostModuleExport> exports;
         auto add = [&](ref<str> name, auto callback) {
-            auto function = runtime.make_host_function(name, 0, rstd::move(callback)).unwrap();
+            auto invoke = [owner = state_.clone(), callback](HostContext context, Value,
+                                                             slice<Value> args, slice<Value>) {
+                return callback(owner.clone().get(), context, args);
+            };
+            auto function = runtime.make_host_function(name, 0, rstd::move(invoke)).unwrap();
             exports.push(HostModuleExport{JsString::from_utf8(name), rstd::move(function)});
         };
         add("cookieCreate"_str,
-            [state = state_.clone()](HostContext context, Value, slice<Value> args,
-                                     slice<Value>) -> Result<Completion, Diagnostic> {
+            [](State *state, HostContext context,
+               slice<Value> args) -> Result<Completion, Diagnostic> {
                 if (args.len() != usize(1) || state->cookies.len() >= usize(8))
                     return Ok(context->type_error("cookie jar limit exceeded"_str));
                 auto length =
@@ -443,8 +495,8 @@ class HttpClientHost {
                 return Ok(Completion::normal(Value::Number(double(id.to_primitive()))));
             });
         add("cookieAccess"_str,
-            [state = state_.clone()](HostContext context, Value, slice<Value> args,
-                                     slice<Value>) -> Result<Completion, Diagnostic> {
+            [](State *state, HostContext context,
+               slice<Value> args) -> Result<Completion, Diagnostic> {
                 if (args.len() != usize(3))
                     return Ok(context->type_error("invalid cookie arguments"_str));
                 auto id = rstd_try(number(args[usize()]));
@@ -470,8 +522,8 @@ class HttpClientHost {
                 return Ok(context->type_error("cookie jar is closed"_str));
             });
         add("cookieClose"_str,
-            [state = state_.clone()](HostContext context, Value, slice<Value> args,
-                                     slice<Value>) -> Result<Completion, Diagnostic> {
+            [](State *state, HostContext context,
+               slice<Value> args) -> Result<Completion, Diagnostic> {
                 if (args.len() != usize(1))
                     return Ok(context->type_error("invalid cookie arguments"_str));
                 auto id = rstd_try(number(args[usize()]));
@@ -483,43 +535,33 @@ class HttpClientHost {
                     }
                 return Ok(Completion::normal(Value{}));
             });
-        add("begin"_str,
-            [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) {
-                return begin(state.clone(), context, args);
-            });
-        add("next"_str,
-            [state = state_.clone()](HostContext context, Value, slice<Value> args, slice<Value>) {
-                return next(state.clone(), context, args);
-            });
+        add("begin"_str, begin);
+        add("next"_str, next);
         add("cancel"_str,
-            [state = state_.clone()](HostContext, Value, slice<Value> args,
-                                     slice<Value>) -> Result<Completion, Diagnostic> {
+            [](State *state, HostContext, slice<Value> args) -> Result<Completion, Diagnostic> {
                 if (args.len() != usize(1))
                     return Err(failure("invalid HTTP cancellation"_str));
-                auto io = state->lookup(rstd_try(number(args[usize()])));
-                if (io.is_some())
-                    (*io)->control->cancel();
+                if (auto *entry = state->lookup(rstd_try(number(args[usize()]))))
+                    entry->cancel();
                 return Ok(Completion::normal(Value{}));
             });
         add("release"_str,
-            [state = state_.clone()](HostContext, Value, slice<Value> args,
-                                     slice<Value>) -> Result<Completion, Diagnostic> {
+            [](State *state, HostContext, slice<Value> args) -> Result<Completion, Diagnostic> {
                 if (args.len() != usize(1))
                     return Err(failure("invalid HTTP release"_str));
                 auto id = rstd_try(number(args[usize()]));
                 for (usize i{}; i < state->requests.len(); ++i) {
                     if (state->requests[i].id != id)
                         continue;
-                    state->requests[i].io->control->cancel();
+                    state->requests[i].cancel();
                     state->requests.remove(i);
                     break;
                 }
                 return Ok(Completion::normal(Value{}));
             });
-        add("fatal"_str,
-            [](HostContext, Value, slice<Value>, slice<Value>) -> Result<Completion, Diagnostic> {
-                return Err(failure("unhandled HTTP listener error"_str));
-            });
+        add("fatal"_str, [](State *, HostContext, slice<Value>) -> Result<Completion, Diagnostic> {
+            return Err(failure("unhandled HTTP listener error"_str));
+        });
         return loader.register_builtin(JsString::from_utf8("host:http"_str), rstd::move(exports));
     }
     static auto install_standard_library(FileModuleLoader &loader, ref<rstd::path::Path> root)
@@ -547,28 +589,27 @@ class HttpClientHost {
         return Ok(empty{});
     }
     auto poll(Runtime &runtime, usize maximum = usize(32)) -> Result<usize, Diagnostic> {
+        auto *state = state_.get();
         usize completed{};
         while (completed < maximum) {
-            Option<Message> message;
-            {
-                auto queue = state_->inbox.lock().unwrap();
-                if (queue->messages.is_empty())
-                    break;
-                message = Some(queue->messages.remove(usize()));
-            }
-            for (usize i{}; i < state_->pending.len(); ++i)
-                if (state_->pending[i] == message->task) {
-                    state_->pending.remove(i);
+            auto message = state->inbox->pop();
+            if (message.is_none())
+                break;
+            for (usize i{}; i < state->pending.len(); ++i)
+                if (state->pending[i] == message->task) {
+                    state->pending.remove(i);
                     break;
                 }
-            if (message->head.is_some()) {
-                auto io = state_->lookup(message->request);
-                if (io.is_some())
-                    (*io)->response = Some(message->head->clone());
-            } else {
-                auto io = state_->lookup(message->request);
-                if (io.is_some())
-                    (*io)->reading.store(false);
+            if (auto *entry = state->lookup(message->request)) {
+                if (message->head.is_some()) {
+                    entry->response = Some(message->head->clone());
+                } else if (entry->reading) {
+                    entry->reading = false;
+                    if (message->eof || message->error.is_some()) {
+                        entry->consumed = true;
+                        entry->response = None();
+                    }
+                }
             }
             auto value = rstd_try(result_value(runtime, *message));
             auto result =
@@ -582,35 +623,31 @@ class HttpClientHost {
         return Ok(completed);
     }
     void stop() {
-        if (!state_ || state_->closed)
+        auto *state = state_.get();
+        if (!state || state->closed)
             return;
-        state_->closed = true;
-        for (auto &entry : state_->requests)
-            entry.io->control->cancel();
-        for (auto &job : state_->jobs)
+        state->closed = true;
+        for (auto &entry : state->requests)
+            entry.cancel();
+        for (auto &job : state->jobs)
             job.abort();
-        state_->session->request_close();
-        (void)executor_.block_on(state_->session->close());
-        for (auto &entry : state_->cookies)
+        state->client.request_close();
+        state->engine.request_close();
+        (void)executor_.block_on(state->client.close());
+        (void)executor_.block_on(state->engine.close());
+        for (auto &entry : state->cookies)
             entry.storage.request_close();
-        state_->cookies.clear();
-        auto queue = state_->inbox.lock().unwrap();
-        queue->closed = true;
-        queue->messages.clear();
-        state_->ready.notify_all();
+        state->cookies.clear();
+        state->inbox->close();
     }
-    void wait_for(rstd::time::Duration duration) {
-        auto queue = state_->inbox.lock().unwrap();
-        state_->ready.wait_timeout_while(queue, duration, [](const Inbox &value) {
-            return !value.closed && value.messages.is_empty();
-        });
-    }
+    void wait_for(rstd::time::Duration duration) { state_->inbox->wait_for(duration); }
     void close(Runtime &runtime) {
         stop();
-        for (auto task : state_->pending)
+        auto *state = state_.get();
+        for (auto task : state->pending)
             runtime.discard_host_task(task);
-        state_->pending.clear();
-        state_->requests.clear();
+        state->pending.clear();
+        state->requests.clear();
     }
 };
 
