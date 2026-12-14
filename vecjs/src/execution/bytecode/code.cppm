@@ -129,6 +129,7 @@ enum class Op {
     LoadBindingReference,
     LoadParameterBinding,
     LoadSlotElement,
+    CallProperty,
 };
 
 struct Instruction {
@@ -361,9 +362,10 @@ constexpr InstructionInfo instruction_info[] = {
      usize(0), usize(1)},
     {"LoadParameterBinding"_str, Operand::Slot, usize(0), usize(1)},
     {"LoadSlotElement"_str, Operand::Slot, usize(0), usize(1)},
+    {"CallProperty"_str, Operand::ArgumentCount, usize(2), usize(1)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::LoadSlotElement) + 1);
+              static_cast<unsigned>(Op::CallProperty) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -1544,6 +1546,8 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, sli
                                                       : Op::LoadBindingMethod;
             else if (base.op == Op::LoadSlot)
                 base.op = op == Op::LoadNamedProperty ? Op::LoadSlotProperty : Op::LoadSlotMethod;
+            else if (base.op == Op::Call && !base.flags && op == Op::LoadNamedProperty)
+                base.op = Op::CallProperty;
             continue;
         }
         if ((op != Op::Binary && op != Op::CompareJumpIfFalse) || !adjacent(pc))
@@ -2225,6 +2229,20 @@ class Code {
             return false;
         const auto index = operations_[return_path_.source + usize(1)].operand;
         return read(named_property(index).key, return_path_.instructions.to_primitive());
+    }
+
+    template <class Context>
+    [[gnu::always_inline]] auto try_forward_numeric_pair(Context &context, double first,
+                                                         double second) const -> bool {
+        const auto &path = return_path_;
+        if (path.kind != ReturnKind::BinaryParameters)
+            return try_forward_return(context);
+        if (path.source >= usize(2) || path.right >= usize(2) ||
+            !context.charge_return(1, path.instructions.to_primitive()))
+            return false;
+        context.return_number_binary(path.operation, path.source == usize() ? first : second,
+                                     path.right == usize() ? first : second);
+        return true;
     }
 
     template <class Context>

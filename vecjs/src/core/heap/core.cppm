@@ -170,6 +170,20 @@ struct GeneratorData {
     Option<GeneratorBody> execution;
     usize payload_bytes;
     GeneratorStatus status{GeneratorStatus::SuspendedStart};
+
+    // Running frames are already visited through active roots.
+    auto parked() const -> const GeneratorBody * {
+        return status != GeneratorStatus::Executing && execution.is_some() ? &*execution : nullptr;
+    }
+    auto running() -> GeneratorBody & {
+        rstd_assert(status == GeneratorStatus::Executing);
+        return *execution;
+    }
+    void complete() {
+        status = GeneratorStatus::Completed;
+        execution = None();
+        payload_bytes = {};
+    }
 };
 struct AsyncGeneratorRequest {
     Completion completion;
@@ -844,8 +858,7 @@ struct Object {
         if (data.is_Promise())
             data.as_Promise().value.trace(value);
         if (data.is_Generator()) {
-            const auto &execution = data.as_Generator().value.execution;
-            if (execution.is_some()) {
+            if (auto *execution = data.as_Generator().value.parked()) {
                 auto environment = [](EnvironmentId) {};
                 execution->trace(value, environment);
             }
@@ -922,8 +935,7 @@ struct Object {
             for (const auto &request : (*data.as_AsyncGenerator().value).queue)
                 request.trace(mark_value);
         if (data.is_Generator()) {
-            const auto &execution = data.as_Generator().value.execution;
-            if (execution.is_some())
+            if (auto *execution = data.as_Generator().value.parked())
                 execution->trace(mark_value, mark_environment);
         }
         if (data.is_AsyncExecution() || data.is_AsyncGenerator()) {
@@ -1667,7 +1679,7 @@ class Heap {
     }
     template <class Init>
     auto create_callable(Callable &&callable, Option<ObjectId> prototype, Init initialize)
-        -> Result<Root, HeapError> {
+        -> Result<ObjectId, HeapError> {
         rstd_try(validate_callable(callable));
         auto payload = callable_buffers_.is_empty() ? Object::CallableBuffer::make()
                                                     : callable_buffers_.pop().unwrap();
@@ -1675,21 +1687,32 @@ class Heap {
         auto id = rstd_try(allocate_initialized(
             Object::CallableInitializer<Init>{rstd::move(prototype), payload, initialize}));
         storage_.get()->account_allocation(usize(sizeof(Callable)));
-        return Ok(Root(storage_, Value::Object(id)));
+        return Ok(id);
     }
 
   public:
     auto make_callable(Callable callable, Option<ObjectId> prototype = None())
         -> Result<Root, HeapError> {
-        return create_callable(rstd::move(callable), rstd::move(prototype),
-                               [] { return PropertyStorage{}; });
+        auto id = rstd_try(create_callable(rstd::move(callable), rstd::move(prototype),
+                                           [] { return PropertyStorage{}; }));
+        return Ok(Root(storage_, Value::Object(id)));
     }
     auto make_script_function(FunctionCode &&code, ObjectId prototype, JsString name, usize length)
         -> Result<Root, HeapError> {
-        return create_callable(Callable::ECMAScript(rstd::move(code)), Some(prototype), [&] {
-            return PropertyStorage::Function(function_length_key_, function_name_key_,
-                                             rstd::move(name), length);
-        });
+        Value slot;
+        rstd_try(
+            make_script_function_into(slot, rstd::move(code), prototype, rstd::move(name), length));
+        return Ok(Root(storage_, rstd::move(slot)));
+    }
+    auto make_script_function_into(Value &slot, FunctionCode &&code, ObjectId prototype,
+                                   JsString name, usize length) -> Result<rstd::empty, HeapError> {
+        auto id =
+            rstd_try(create_callable(Callable::ECMAScript(rstd::move(code)), Some(prototype), [&] {
+                return PropertyStorage::Function(function_length_key_, function_name_key_,
+                                                 rstd::move(name), length);
+            }));
+        slot.replace_Object(id);
+        return Ok(rstd::empty{});
     }
     auto proxy(ObjectId id) const -> Result<Option<ProxySnapshot>, HeapError> {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;
@@ -2126,24 +2149,21 @@ class Heap {
         record.reset_block();
         return true;
     }
-    auto allocate_environment(EnvironmentRecord record) -> Result<EnvironmentRoot, HeapError> {
+    auto allocate_environment(EnvironmentRecord record, FunctionBindings *function = nullptr)
+        -> Result<EnvironmentRoot, HeapError> {
         auto outer = record.outer();
         if (outer.is_some())
             rstd_try(storage_.get()->resolve(*outer));
         if (record.is_Object())
             rstd_try(storage_.get()->resolve(record.as_Object().record.object));
-        else {
-            const auto &function = record.as_Declarative().record.function_bindings();
-            if (function.is_some()) {
-                rstd_try(storage_.get()->validate(function->this_value));
-                rstd_try(storage_.get()->validate(function->new_target));
-                if (function->function_object.is_some()) {
-                    if (!rstd_try(is_callable(Value::Object(*function->function_object))))
-                        return Err(HeapError::NotCallable);
-                }
-                if (function->home_object.is_some())
-                    rstd_try(storage_.get()->resolve(*function->home_object));
-            }
+        else if (function) {
+            rstd_try(storage_.get()->validate(function->this_value));
+            rstd_try(storage_.get()->validate(function->new_target));
+            if (function->function_object.is_some() &&
+                !rstd_try(is_callable(Value::Object(*function->function_object))))
+                return Err(HeapError::NotCallable);
+            if (function->home_object.is_some())
+                rstd_try(storage_.get()->resolve(*function->home_object));
         }
         auto &storage = *storage_.get();
         auto index = storage.next_environment;
@@ -2155,6 +2175,8 @@ class Heap {
             storage.environments.push(EnvironmentSlot{});
         auto &slot = storage.environments[index];
         slot.environment.insert(rstd::move(record));
+        if (function)
+            slot.environment->as_Declarative().record.install_function(rstd::move(*function));
         storage.next_environment = index + usize(1);
         storage.account_allocation(usize(sizeof(EnvironmentSlot)));
         return Ok(EnvironmentRoot(storage_, EnvironmentId{storage.id, index, slot.generation}));
@@ -2204,8 +2226,8 @@ class Heap {
     }
     auto make_function_environment(EnvironmentId outer, FunctionBindings bindings)
         -> Result<EnvironmentRoot, HeapError> {
-        return allocate_environment(EnvironmentRecord::Declarative(
-            DeclarativeRecord(Some(outer), Some(rstd::move(bindings)))));
+        return allocate_environment(EnvironmentRecord::Declarative(DeclarativeRecord(Some(outer))),
+                                    &bindings);
     }
     auto make_object_environment(ObjectId object, bool with_environment,
                                  Option<EnvironmentId> outer = None())
@@ -3280,7 +3302,7 @@ class Heap {
     template <class State>
     auto validate_execution_edges(const State &state) const -> Result<rstd::empty, HeapError> {
         Option<HeapError> failure;
-        auto value = [&](Value value) {
+        auto value = [&](const Value &value) {
             auto result = storage_.get()->validate(value);
             if (result.is_err())
                 failure = Some(result.unwrap_err());
@@ -3473,6 +3495,16 @@ class Heap {
         state.status = AsyncGeneratorStatus::Completed;
         return Ok(rstd::empty{});
     }
+    enum class IteratorField { Other, Value, Done };
+    auto iterator_field(const PropertyKey &key) const -> IteratorField {
+        if (key.is_string()) {
+            if (key.string() == iterator_value_)
+                return IteratorField::Value;
+            if (key.string() == iterator_done_)
+                return IteratorField::Done;
+        }
+        return IteratorField::Other;
+    }
     auto make_iterator_result(ObjectId prototype, Value value, bool done)
         -> Result<Value, HeapError> {
         rstd_try(storage_->validate(value));
@@ -3519,25 +3551,20 @@ class Heap {
         rstd_assert(generator.status == GeneratorStatus::Executing);
         generator.payload_bytes = body.payload_bytes();
     }
-    auto take_generator_body(ObjectId id, bool abrupt, Option<GeneratorBody> &body)
-        -> Result<rstd::empty, HeapError> {
-        rstd_assert(body.is_none());
+    // The active receiver keeps its nonmoving object slot live until completion or yield.
+    auto enter_generator(ObjectId id, bool abrupt) -> Result<GeneratorData *, HeapError> {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_Generator())
             return Err(HeapError::NotGenerator);
         auto &generator = data.as_Generator().value;
         if (generator.status == GeneratorStatus::Executing)
             return Err(HeapError::GeneratorExecuting);
+        if (abrupt && generator.status == GeneratorStatus::SuspendedStart)
+            generator.complete();
         if (generator.status == GeneratorStatus::Completed)
-            return Ok(rstd::empty{});
-        if (abrupt && generator.status == GeneratorStatus::SuspendedStart) {
-            generator.status = GeneratorStatus::Completed;
-            generator.execution = None();
-            generator.payload_bytes = {};
-            return Ok(rstd::empty{});
-        }
+            return Ok(static_cast<GeneratorData *>(nullptr));
         generator.status = GeneratorStatus::Executing;
-        body = generator.execution.take();
+        auto &body = generator.execution;
         if (body->is_Start()) {
             const auto &start = body->as_Start();
             auto frame =
@@ -3547,29 +3574,34 @@ class Heap {
             *body = GeneratorBody::Bytecode(rstd::move(frame));
             generator.payload_bytes = body->payload_bytes();
         }
-        return Ok(rstd::empty{});
+        return Ok(&generator);
     }
-    auto park_generator_body(ObjectId id, Option<GeneratorBody> &&state = None(),
-                             ExecutionSuspension *yielded = nullptr)
+    auto checked_yield(const GeneratorBody &state) -> Result<ExecutionSuspension, HeapError> {
+        if (state.is_Interpreter())
+            rstd_try(validate_execution(*state.as_Interpreter().state));
+        else
+            rstd_try(validate_execution_edges(*state.as_Bytecode().state));
+        if (!state.suspended())
+            return Err(HeapError::InvalidGeneratorState);
+        auto suspension = state.suspension();
+        if (suspension.kind != SuspensionKind::Yield)
+            return Err(HeapError::InvalidGeneratorState);
+        return Ok(rstd::move(suspension));
+    }
+    auto suspend_generator(GeneratorData &generator) -> ExecutionSuspension {
+        auto yielded = checked_yield(generator.running()).unwrap();
+        generator.status = GeneratorStatus::SuspendedYield;
+        return yielded;
+    }
+    auto park_generator_body(ObjectId id, Option<GeneratorBody> &&state = None())
         -> Result<rstd::empty, HeapError> {
-        if (state.is_some()) {
-            if (state->is_Interpreter())
-                rstd_try(validate_execution(*state->as_Interpreter().state));
-            else
-                rstd_try(validate_execution_edges(*state->as_Bytecode().state));
-            if (!state->suspended())
-                return Err(HeapError::InvalidGeneratorState);
-            auto suspension = state->suspension();
-            if (suspension.kind != SuspensionKind::Yield)
-                return Err(HeapError::InvalidGeneratorState);
-            if (yielded)
-                *yielded = rstd::move(suspension);
-        }
+        if (state.is_some())
+            (void)rstd_try(checked_yield(*state));
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_Generator())
             return Err(HeapError::NotGenerator);
         auto &generator = data.as_Generator().value;
-        if (generator.status != GeneratorStatus::Executing)
+        if (generator.status != GeneratorStatus::Executing || generator.execution.is_some())
             return Err(HeapError::GeneratorNotExecuting);
         generator.status =
             state.is_some() ? GeneratorStatus::SuspendedYield : GeneratorStatus::Completed;
@@ -3588,10 +3620,10 @@ class Heap {
     }
     auto take_generator(ObjectId id, bool abrupt)
         -> Result<Option<Box<InterpreterExecution>>, HeapError> {
-        Option<GeneratorBody> body;
-        rstd_try(take_generator_body(id, abrupt, body));
-        if (body.is_none())
+        auto *generator = rstd_try(enter_generator(id, abrupt));
+        if (!generator)
             return Ok(None<Box<InterpreterExecution>>());
+        auto body = generator->execution.take();
         promote_generator(id, *body);
         return Ok(Some(rstd::move(body->as_Interpreter().state)));
     }

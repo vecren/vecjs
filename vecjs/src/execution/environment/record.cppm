@@ -66,47 +66,95 @@ class DeclarativeRecord {
         bool deletable{};
         Option<ImportTarget> import_target;
     };
+    class Bindings {
+        RSTD_ENUM_DEFAULT(Bindings, (List), (List, (Vec<Binding> entries;)),
+                          (Module, (Vec<Binding> entries; Option<ObjectId> meta;)),
+                          (Parameter, (JsString name; Value value;)))
+    };
+    static_assert(sizeof(Bindings) <=
+                  sizeof(Vec<Binding>) + sizeof(Option<ObjectId>) + alignof(Option<ObjectId>));
+
     Option<EnvironmentId> outer_;
-    Vec<Binding> bindings_;
+    Bindings bindings_;
     Option<FunctionBindings> function_;
-    bool module_{};
-    Option<ObjectId> import_meta_;
+
+    auto entries() const -> const Vec<Binding> & {
+        return is_module() ? bindings_.as_Module().entries : bindings_.as_List().entries;
+    }
+    auto entries() -> Vec<Binding> & {
+        if (bindings_.is_Parameter()) {
+            // Preserve the position of the captured parameter when more names are declared.
+            auto &parameter = bindings_.as_Parameter();
+            Vec<Binding> expanded;
+            expanded.reserve(usize(2));
+            expanded.push(Binding{rstd::move(parameter.name), rstd::move(parameter.value), true,
+                                  true, false, false, None()});
+            bindings_ = Bindings::List(rstd::move(expanded));
+        }
+        return is_module() ? bindings_.as_Module().entries : bindings_.as_List().entries;
+    }
 
     auto index(const JsString &name) const -> Option<usize> {
-        for (usize i{}; i < bindings_.len(); ++i)
-            if (bindings_[i].name == name)
+        if (bindings_.is_Parameter())
+            return bindings_.as_Parameter().name == name ? Some(usize()) : None<usize>();
+        const auto &list = entries();
+        for (usize i{}; i < list.len(); ++i)
+            if (list[i].name == name)
                 return Some(usize(i));
         return None();
     }
-    static auto read(const Binding &binding) -> Result<BindingValue, BindingError> {
+    auto read(usize position) const -> Result<BindingValue, BindingError> {
+        if (bindings_.is_Parameter())
+            return Ok(BindingValue::Direct(Value(bindings_.as_Parameter().value)));
+        const auto &binding = entries()[position];
         if (!binding.initialized)
             return Err(BindingError::Uninitialized);
         if (binding.import_target.is_some())
             return Ok(BindingValue::Indirect(ImportTarget(*binding.import_target)));
         return Ok(BindingValue::Direct(Value(binding.value)));
     }
-    auto direct_binding(DeclarativeBindingPosition position) const -> const Binding * {
-        if (position.index_ >= bindings_.len())
+    template <class Storage>
+    static auto direct_value(Storage &bindings, DeclarativeBindingPosition position,
+                             bool require_mutable) -> decltype(&bindings.as_Parameter().value) {
+        if (bindings.is_Parameter())
+            return position.index_ == usize() ? &bindings.as_Parameter().value : nullptr;
+        auto &list =
+            bindings.is_Module() ? bindings.as_Module().entries : bindings.as_List().entries;
+        if (position.index_ >= list.len())
             return nullptr;
-        const auto &binding = bindings_[position.index_];
-        return binding.initialized && binding.import_target.is_none() ? &binding : nullptr;
+        auto &binding = list[position.index_];
+        if (!binding.initialized || binding.import_target.is_some() ||
+            (require_mutable && !binding.mutable_))
+            return nullptr;
+        return &binding.value;
     }
     friend class Heap;
+    void install_function(FunctionBindings &&bindings) {
+        rstd_assert(function_.is_none() && !is_module());
+        function_.insert(rstd::move(bindings));
+    }
     using BindingBuffers = Vec<Vec<Binding>>;
     void recycle_bindings(BindingBuffers &buffers) {
-        if (bindings_.capacity() == usize() || bindings_.capacity() > usize(4) ||
-            buffers.len() >= usize(512))
+        if (bindings_.is_Parameter())
             return;
-        bindings_.clear();
-        buffers.push(rstd::move(bindings_));
+        auto &list = entries();
+        if (list.capacity() == usize() || list.capacity() > usize(4) || buffers.len() >= usize(512))
+            return;
+        list.clear();
+        buffers.push(rstd::move(list));
     }
     template <class Name>
     void initialize_parameters(usize count, slice<Value> arguments, Name name_at,
                                BindingBuffers &buffers) {
-        if (count > usize() && count <= usize(4) && bindings_.capacity() < count &&
-            !buffers.is_empty())
-            bindings_ = buffers.pop().unwrap();
-        bindings_.reserve(count);
+        if (count == usize(1) && !is_module()) {
+            bindings_ = Bindings::Parameter(name_at(usize()),
+                                            arguments.is_empty() ? Value{} : arguments[usize()]);
+            return;
+        }
+        auto &list = entries();
+        if (count > usize() && count <= usize(4) && list.capacity() < count && !buffers.is_empty())
+            list = buffers.pop().unwrap();
+        list.reserve(count);
         for (usize i{}; i < count; ++i)
             add_parameter(name_at(i), i < arguments.len() ? arguments[i] : Value{});
     }
@@ -114,26 +162,32 @@ class DeclarativeRecord {
         // A duplicate parameter takes the value at its last position, even if omitted.
         auto existing = index(name);
         if (existing.is_some()) {
-            bindings_[*existing].value = rstd::move(value);
+            entries()[*existing].value = rstd::move(value);
             return;
         }
-        bindings_.push(Binding{name, rstd::move(value), true, true, false, false, None()});
+        entries().push(Binding{name, rstd::move(value), true, true, false, false, None()});
     }
     void reset_block() {
-        for (auto &binding : bindings_) {
+        for (auto &binding : entries()) {
             binding.value.replace_Undefined();
             binding.initialized = false;
         }
     }
     auto borrow_mutable(DeclarativeBindingPosition position) -> Value * {
-        const auto *binding = direct_binding(position);
-        return binding && binding->mutable_ ? &bindings_[position.index_].value : nullptr;
+        return direct_value(bindings_, position, true);
     }
     auto matches(DeclarativeBindingPosition position, const JsString &name) const -> bool {
-        return position.index_ < bindings_.len() && bindings_[position.index_].name == name;
+        if (bindings_.is_Parameter())
+            return position.index_ == usize() && bindings_.as_Parameter().name == name;
+        const auto &list = entries();
+        return position.index_ < list.len() && list[position.index_].name == name;
     }
-    static auto write(Binding &binding, Value value, bool strict)
-        -> Result<rstd::empty, BindingError> {
+    auto write(usize position, Value value, bool strict) -> Result<rstd::empty, BindingError> {
+        if (bindings_.is_Parameter()) {
+            bindings_.as_Parameter().value = rstd::move(value);
+            return Ok(rstd::empty{});
+        }
+        auto &binding = entries()[position];
         if (!binding.initialized)
             return Err(BindingError::Uninitialized);
         if (!binding.mutable_) {
@@ -147,12 +201,17 @@ class DeclarativeRecord {
   public:
     explicit DeclarativeRecord(Option<EnvironmentId> outer,
                                Option<FunctionBindings> function = None(), bool module = false)
-        : outer_(outer), function_(rstd::move(function)), module_(module) {}
-    auto is_module() const -> bool { return module_; }
-    auto import_meta() const -> Option<ObjectId> { return import_meta_; }
+        : outer_(outer), function_(rstd::move(function)) {
+        if (module)
+            bindings_ = Bindings::Module(Vec<Binding>{}, None());
+    }
+    auto is_module() const -> bool { return bindings_.is_Module(); }
+    auto import_meta() const -> Option<ObjectId> {
+        return is_module() ? bindings_.as_Module().meta : None<ObjectId>();
+    }
     void set_import_meta(ObjectId object) {
-        rstd_assert(module_ && import_meta_.is_none());
-        import_meta_ = Some(object);
+        rstd_assert(is_module() && bindings_.as_Module().meta.is_none());
+        bindings_.as_Module().meta = Some(object);
     }
     auto function_bindings() const -> const Option<FunctionBindings> & { return function_; }
     auto get_this_binding() const -> Result<Value, BindingError> {
@@ -173,7 +232,9 @@ class DeclarativeRecord {
     }
     auto outer() const -> Option<EnvironmentId> { return outer_; }
     auto has(const JsString &name) const -> bool { return index(name).is_some(); }
-    auto binding_count() const -> usize { return bindings_.len(); }
+    auto binding_count() const -> usize {
+        return bindings_.is_Parameter() ? usize(1) : entries().len();
+    }
     auto find_binding(const JsString &name) const -> Option<DeclarativeBindingPosition> {
         return index(name).map([](usize index) { return DeclarativeBindingPosition(index); });
     }
@@ -181,13 +242,13 @@ class DeclarativeRecord {
         -> Result<rstd::empty, BindingError> {
         if (has(name))
             return Err(BindingError::Duplicate);
-        bindings_.push(Binding{rstd::move(name), {}, false, mutable_, strict, deletable, None()});
+        entries().push(Binding{rstd::move(name), {}, false, mutable_, strict, deletable, None()});
         return Ok(rstd::empty{});
     }
     auto create_import(JsString name, ImportTarget target) -> Result<rstd::empty, BindingError> {
         if (has(name))
             return Err(BindingError::Duplicate);
-        bindings_.push(
+        entries().push(
             Binding{rstd::move(name), {}, true, false, true, false, Some(rstd::move(target))});
         return Ok(rstd::empty{});
     }
@@ -195,7 +256,7 @@ class DeclarativeRecord {
         auto found = index(name);
         if (found.is_none())
             return Err(BindingError::Missing);
-        auto &binding = bindings_[*found];
+        auto &binding = entries()[*found];
         if (binding.initialized)
             return Err(BindingError::AlreadyInitialized);
         binding.value = rstd::move(value);
@@ -206,15 +267,14 @@ class DeclarativeRecord {
         auto found = index(name);
         if (found.is_none())
             return Err(BindingError::Missing);
-        return read(bindings_[*found]);
+        return read(*found);
     }
     auto get(DeclarativeBindingPosition position, const JsString &name) const
         -> Result<BindingValue, BindingError> {
-        return matches(position, name) ? read(bindings_[position.index_]) : get(name);
+        return matches(position, name) ? read(position.index_) : get(name);
     }
     auto borrow_direct(DeclarativeBindingPosition position) const -> const Value * {
-        const auto *binding = direct_binding(position);
-        return binding ? &binding->value : nullptr;
+        return direct_value(bindings_, position, false);
     }
     auto set(const JsString &name, Value value, bool strict) -> Result<rstd::empty, BindingError> {
         auto found = index(name);
@@ -224,27 +284,27 @@ class DeclarativeRecord {
             (void)create(name, true, false, true).unwrap();
             return initialize(name, rstd::move(value));
         }
-        return write(bindings_[*found], rstd::move(value), strict);
+        return write(*found, rstd::move(value), strict);
     }
     auto set(DeclarativeBindingPosition position, const JsString &name, Value value, bool strict)
         -> Result<rstd::empty, BindingError> {
         if (matches(position, name))
-            return write(bindings_[position.index_], rstd::move(value), strict);
+            return write(position.index_, rstd::move(value), strict);
         return set(name, rstd::move(value), strict);
     }
     auto delete_binding(const JsString &name) -> bool {
         auto found = index(name);
         if (found.is_none())
             return true;
-        if (!bindings_[*found].deletable)
+        if (bindings_.is_Parameter() || !entries()[*found].deletable)
             return false;
-        (void)bindings_.remove(*found);
+        (void)entries().remove(*found);
         return true;
     }
     template <typename Visitor, typename EnvironmentVisitor>
     void trace(Visitor &&visitor, EnvironmentVisitor &&environment) const {
-        if (import_meta_.is_some())
-            visitor(Value::Object(*import_meta_));
+        if (is_module() && bindings_.as_Module().meta.is_some())
+            visitor(Value::Object(*bindings_.as_Module().meta));
         if (function_.is_some()) {
             visitor(function_->this_value);
             visitor(function_->new_target);
@@ -253,7 +313,11 @@ class DeclarativeRecord {
             if (function_->home_object.is_some())
                 visitor(Value::Object(*function_->home_object));
         }
-        for (const auto &binding : bindings_)
+        if (bindings_.is_Parameter()) {
+            visitor(bindings_.as_Parameter().value);
+            return;
+        }
+        for (const auto &binding : entries())
             if (binding.import_target.is_some())
                 environment(binding.import_target->environment);
             else if (binding.initialized)

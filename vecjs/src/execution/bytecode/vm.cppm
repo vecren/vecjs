@@ -426,6 +426,22 @@ class Frame {
         const auto argument = instruction.operand;
         const auto span = instruction.span;
         switch (instruction.op) {
+        case Op::CallProperty: {
+            const auto consumed = argument + usize(2);
+            const auto start = stack_top_ - consumed;
+            auto &callee = value_slot(start);
+            bool projected = false;
+            const auto &key = code_->named_property(code_->operations()[pc_].operand).key;
+            const bool thrown =
+                rstd_try(context.call_property(callee, value_slot(start + usize(1)),
+                                               call_arguments(instruction), span, key, projected));
+            if (thrown)
+                return Ok(Some(Completion::throw_(rstd::move(callee))));
+            truncate_stack(start + usize(1));
+            if (projected)
+                ++pc_;
+            break;
+        }
         case Op::LoadThis:
         case Op::LoadNewTarget: {
             auto result = rstd_try(instruction.op == Op::LoadThis ? context.load_this(span)
@@ -730,15 +746,12 @@ class Frame {
             push(rstd_try(context.template_object(code_->script(), ExpressionId{argument})));
             break;
         case Op::Construct: {
-            const auto stack = active_values();
-            const auto consumed = argument + usize(1);
-            const auto start = stack.len() - consumed;
-            const auto arguments = call_arguments(instruction);
-            auto result = rstd_try(context.construct(stack[start], arguments, span));
-            if (result.abrupt())
-                return Ok(Some(rstd::move(result)));
+            const auto start = stack_top_ - argument - usize(1);
+            auto &callee = value_slot(start);
+            if (rstd_try(context.construct(callee, call_arguments(instruction), span)))
+                return Ok(Some(Completion::throw_(rstd::move(callee))));
             consume_argument_list(instruction);
-            replace_operands(consumed, rstd::move(result).take_value());
+            truncate_stack(start + usize(1));
             break;
         }
         case Op::Unary: {
@@ -994,11 +1007,6 @@ class Frame {
             return Ok(Some(Completion::throw_(pop())));
         case Op::Await:
         case Op::Yield: {
-            if (instruction.op == Op::Yield && code_->suspension_mode() == SuspensionMode::Yield) {
-                // The traced operand becomes the result of the yield expression on resume.
-                yielded_operand_ = true;
-                return Ok(Some(Completion::normal()));
-            }
             const auto kind =
                 instruction.op == Op::Await ? SuspensionKind::Await : SuspensionKind::Yield;
             continuation().suspension = Some(ExecutionSuspension{pop(), false, kind});
@@ -1990,6 +1998,13 @@ class Frame {
                     return Ok<Completion, Diagnostic>(Completion::normal());
                 }
                 return Ok(Completion::return_(pop()));
+            case Op::Yield:
+                if (code_->suspension_mode() == SuspensionMode::Yield) {
+                    // The traced operand becomes the result of the yield expression on resume.
+                    yielded_operand_ = true;
+                    return Ok(Completion::normal());
+                }
+                [[fallthrough]];
             default: {
                 auto exit = rstd_try(dispatch_extended(context, instruction));
                 if (exit.is_some())
@@ -2099,14 +2114,18 @@ class Frame {
             return {operand(usize(1)), false};
         return *(**continuation_).suspension;
     }
+    void resume_next(Value value) {
+        if (!yielded_operand_)
+            return resume(Completion::normal(rstd::move(value)));
+        yielded_operand_ = false;
+        value_slot(stack_top_ - usize(1)) = rstd::move(value);
+    }
     void resume(Completion completion) {
         if (yielded_operand_) {
+            if (!completion.abrupt())
+                return resume_next(
+                    completion.value().is_some() ? rstd::move(completion).take_value() : Value{});
             yielded_operand_ = false;
-            if (!completion.abrupt()) {
-                value_slot(stack_top_ - usize(1)) =
-                    completion.value().is_some() ? rstd::move(completion).take_value() : Value{};
-                return;
-            }
             drop();
             continuation().received = Some(rstd::move(completion));
             return;
@@ -2164,8 +2183,6 @@ class Frame {
   private:
     template <class Context> auto run_frame(Context &context) -> Result<Completion, Diagnostic> {
         rstd_assert(!suspended() && !has_binding() && !has_class());
-        if (!scopes_.is_empty())
-            restore_scope(context);
         auto *state = continuation_.is_some() ? &**continuation_ : nullptr;
         if (state && state->binding_result.is_some()) {
             auto completion = state->binding_result.take().unwrap();
@@ -2224,10 +2241,14 @@ class Frame {
     }
 
   public:
+    auto active_lexical(EnvironmentId outer) const -> EnvironmentId {
+        return scopes_.is_empty() ? outer : scopes_[scopes_.len() - usize(1)];
+    }
     template <class Context> inline auto run(Context &context) -> Result<Completion, Diagnostic> {
-        auto result = continuation_.is_none() && code_->handlers().is_empty() && scopes_.is_empty()
-                          ? dispatch(context)
-                          : run_frame(context);
+        if (!scopes_.is_empty())
+            restore_scope(context);
+        auto result = continuation_.is_none() && code_->handlers().is_empty() ? dispatch(context)
+                                                                              : run_frame(context);
         if (result.is_err()) {
             auto error = result.unwrap_err();
             error.set_source(code_->source());
@@ -2309,6 +2330,7 @@ class Execution {
           script_body_(script_body) {}
 
     auto context() const -> const ExecutionContext & { return context_; }
+    auto active_lexical() const -> EnvironmentId { return frame_.active_lexical(context_.lexical); }
     auto span() const -> Span { return frame_.span(); }
     auto source() const -> const Source & { return code_->source(); }
     auto script_body() const -> bool { return script_body_; }
@@ -2316,6 +2338,10 @@ class Execution {
     auto resuming() const -> bool { return resuming_; }
     auto suspended() const -> bool { return frame_.suspended(); }
     auto suspension() const -> ExecutionSuspension { return frame_.suspension(); }
+    void resume_next(Value value) {
+        resuming_ = true;
+        frame_.resume_next(rstd::move(value));
+    }
     void resume(Completion completion) {
         resuming_ = true;
         frame_.resume(rstd::move(completion));
