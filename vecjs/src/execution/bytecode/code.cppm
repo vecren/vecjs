@@ -1878,6 +1878,7 @@ class Code {
         None,
         Binding,
         BindingUpdate,
+        BindingBinary,
         Closure,
         InitializedClosure,
         InitializeReceiver,
@@ -2055,9 +2056,16 @@ class Code {
     void classify_path(ReturnPath &result, usize start, usize prefix) const {
         auto pc = start;
         bool only_parameters = true;
+        bool binding = false;
         bool binary = false;
         auto at = [&](Op op) { return pc < operations_.len() && operations_[pc].op == op; };
         auto input = [&](bool right) {
+            if ((at(Op::LoadBinding) || at(Op::LoadBindingNumber)) && !operations_[pc].flags) {
+                binding = true;
+                only_parameters = false;
+                ++pc;
+                return true;
+            }
             if (at(Op::Constant) || (right && at(Op::BinaryConstant))) {
                 only_parameters = false;
                 ++pc;
@@ -2085,19 +2093,14 @@ class Code {
                 return;
             }
         }
-        if (at(Op::LoadBinding) && !operations_[pc].flags) {
-            ++pc;
-        } else {
-            if (!input(false))
+        if (!input(false))
+            return;
+        result.right = pc;
+        if (input(true)) {
+            if ((!at(Op::Binary) && !at(Op::BinaryInt32)) || (binding && pc != start + usize(2)))
                 return;
-            result.right = pc;
-            if (input(true)) {
-                if (!at(Op::Binary) && !at(Op::BinaryInt32))
-                    return;
-                binary = true;
-                result.operation =
-                    static_cast<Punctuator>(operations_[pc++].operand.to_primitive());
-            }
+            binary = true;
+            result.operation = static_cast<Punctuator>(operations_[pc++].operand.to_primitive());
         }
         // A fresh lexical slot may copy the result once without observing or converting it.
         if (operations_.len() - pc >= usize(2) && operations_[pc].op == Op::InitSlot &&
@@ -2116,7 +2119,7 @@ class Code {
             return;
         }
         if (binary) {
-            result.kind = ReturnKind::Binary;
+            result.kind = binding ? ReturnKind::BindingBinary : ReturnKind::Binary;
             return;
         }
         if (next.op == Op::LoadNamedProperty) {
@@ -2125,9 +2128,9 @@ class Code {
             result.right = next.operand;
             return;
         }
-        result.kind = source.op == Op::LoadBinding ? ReturnKind::Binding
-                      : source.op == Op::Constant  ? ReturnKind::Constant
-                                                   : ReturnKind::Parameter;
+        result.kind = binding                     ? ReturnKind::Binding
+                      : source.op == Op::Constant ? ReturnKind::Constant
+                                                  : ReturnKind::Parameter;
         result.source = source.operand;
     }
 
@@ -2705,9 +2708,41 @@ class Code {
             [&](double &number) { return update_binding_number(number, source[1].flags); });
     }
 
-    template <class Read> inline auto try_forward_binding(Read read) const -> bool {
-        return return_path_.kind == ReturnKind::Binding &&
-               read(binding_names_[return_path_.source], return_path_.instructions.to_primitive());
+    auto can_forward_binding() const -> bool {
+        return return_path_.kind == ReturnKind::Binding ||
+               return_path_.kind == ReturnKind::BindingBinary;
+    }
+
+    template <class Read, class Charge>
+    auto try_forward_binding(slice<Value> arguments, Value &result, Read read, Charge charge) const
+        -> bool {
+        const auto &path = return_path_;
+        if (path.kind == ReturnKind::Binding) {
+            const auto *value = read(binding_names_[path.source]);
+            if (!value || !charge(path.instructions.to_primitive()))
+                return false;
+            result = *value;
+            return true;
+        }
+        if (path.kind != ReturnKind::BindingBinary)
+            return false;
+        auto input = [&](const Operation &op) -> const Value * {
+            if (op.op == Op::LoadBinding || op.op == Op::LoadBindingNumber)
+                return read(binding_names_[op.operand]);
+            if (op.op == Op::Constant || op.op == Op::BinaryConstant)
+                return &constants_[op.operand];
+            return op.operand < arguments.len() ? &arguments[op.operand] : nullptr;
+        };
+        const auto *left = input(operations_[path.source]);
+        if (!left || !left->is_Number())
+            return false;
+        const auto *right = input(operations_[path.right]);
+        if (!right || !right->is_Number() || !charge(path.instructions.to_primitive()))
+            return false;
+        const auto rhs = right->as_Number().value;
+        result.replace_Number(left->as_Number().value);
+        operators::apply_number_binary(path.operation, result, rhs);
+        return true;
     }
 
     template <class Read> auto try_forward_argument_field(usize argument, Read read) const -> bool {

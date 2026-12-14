@@ -574,11 +574,12 @@ class GlobalEnvironment {
     }
 
   private:
-    auto borrow_inner_binding(const IndexedBinding &binding, EnvironmentId start,
-                              const JsString &name, rstd::uint64_t budget) const
-        -> BorrowedBinding {
-        // Keep the established link when an inner block reads through a different scope.
-        if (!binding.environment_.start || !budget)
+    [[gnu::noinline]] auto borrow_inner_binding(const IndexedBinding &binding, EnvironmentId start,
+                                                const JsString &name, rstd::uint64_t budget,
+                                                bool has_binding_context) const -> BorrowedBinding {
+        // Keep an existing link when a new activation or an inner scope uses the same site.
+        const auto &link = binding.environment_;
+        if (!link.start || !budget || (!has_binding_context && link.binding.is_none()))
             return {};
         auto found = heap_.borrow_declarative_binding(start, name, budget);
         if (found.is_err())

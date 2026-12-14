@@ -46,8 +46,8 @@ struct RunOptions {
     rstd::uint64_t max_steps{1000000};
     bool bytecode{};
     bool optimize_bytecode{true};
-    // Hosts that inspect complete function environments must leave this disabled.
-    bool compact_closures{};
+    // Disable when creating closures to let the host inspect uncaptured bindings.
+    bool compact_closures{true};
 };
 struct BytecodeStats {
     rstd::uint64_t compiled{};
@@ -2673,6 +2673,24 @@ class Runtime {
             return link_prepared_call(frame, target_realm);
         return execute_prepared(frame);
     }
+    [[gnu::noinline]] auto forward_binding_return(const FunctionCode &code, PreparedFrame &frame)
+        -> bool {
+        rstd::uint64_t steps{};
+        auto read = [&](const JsString &name) -> const Value * {
+            auto found =
+                heap_.borrow_declarative_binding(code.environment, name, remaining_steps_ - steps);
+            if (found.is_err())
+                return nullptr;
+            const auto binding = found.unwrap();
+            steps += binding.steps;
+            return binding.value;
+        };
+        auto charge = [&](rstd::uint64_t instructions) {
+            return try_charge_steps(steps, instructions);
+        };
+        return frame.call.body->try_forward_binding(frame.window.arguments, frame.window.callee,
+                                                    read, charge);
+    }
     auto run_prepared_call(const FunctionCode &code, PreparedFrame &frame)
         -> Result<bool, Diagnostic> {
         const auto target_realm = code.realm.is_some() ? *code.realm : realm_id();
@@ -2680,20 +2698,11 @@ class Runtime {
         DepthGuard depth(*this);
         if (frame.call.body->needs_function_environment())
             return execute_prepared_environment(code, target_realm, frame);
-        auto read = [&](const JsString &name, rstd::uint64_t instructions) {
-            if (instructions >= remaining_steps_ || !owns_function_script(code))
-                return false;
-            auto lookup = heap_.borrow_declarative_binding(code.environment, name,
-                                                           remaining_steps_ - instructions);
-            if (lookup.is_err())
-                return false;
-            const auto binding = rstd::move(lookup).unwrap();
-            if (!binding.value || !try_charge_steps(binding.steps, instructions))
-                return false;
-            frame.window.callee = *binding.value;
+        if (frame.call.body->can_forward_binding() && owns_function_script(code) &&
+            forward_binding_return(code, frame)) {
             ++bytecode_stats_.calls;
-            return true;
-        };
+            return Ok(false);
+        }
         auto update = [&](const JsString &name, rstd::uint64_t instructions, auto apply) {
             if (instructions >= remaining_steps_ || !owns_function_script(code))
                 return false;
@@ -2706,8 +2715,7 @@ class Runtime {
                                                return true;
                                            });
         };
-        if (frame.call.body->try_forward_binding(read) ||
-            frame.call.body->try_forward_binding_update(update))
+        if (frame.call.body->try_forward_binding_update(update))
             return Ok(false);
         // Only the retained body and caller window survive re-entry into JavaScript.
         if (!frame.call.body->has_binding_context()) {
@@ -3733,15 +3741,14 @@ class Runtime {
             auto &environment = binding_environment();
             auto &binding = bytecode_links(code).binding(index);
             const auto &start = binding_start();
-            if (code.has_binding_context()) {
-                const auto inner = environment.borrow_inner_binding(
-                    binding, start, code.binding_names()[index], runtime.remaining_steps_);
-                if (inner.value && try_charge_fused_steps(inner.steps)) {
-                    if (receiver)
-                        receiver->replace_Undefined();
-                    destination = *inner.value;
-                    return Ok(false);
-                }
+            const auto inner = environment.borrow_inner_binding(
+                binding, start, code.binding_names()[index], runtime.remaining_steps_,
+                code.has_binding_context());
+            if (inner.value && try_charge_fused_steps(inner.steps)) {
+                if (receiver)
+                    receiver->replace_Undefined();
+                destination = *inner.value;
+                return Ok(false);
             }
             OperationContext operations{runtime};
             return environment.load_binding(operations, start, binding, code.binding_names()[index],
