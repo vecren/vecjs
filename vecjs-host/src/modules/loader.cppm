@@ -145,11 +145,13 @@ class FileModuleLoader {
                       slice<ModuleAttribute> attributes) -> Result<ModuleId, ModuleLoadFailure> {
         if (auto known = builtin(specifier); known.is_some()) {
             if (!attributes.is_empty())
-                return Err(ModuleLoadFailure{host_error("builtin module attributes are not supported"_str)});
+                return Err(ModuleLoadFailure{
+                    host_error("builtin module attributes are not supported"_str)});
             return Ok(*known);
         }
         if (builtin(referrer_path).is_some())
-            return Err(ModuleLoadFailure{host_error("builtin modules may only import registered modules"_str)});
+            return Err(ModuleLoadFailure{
+                host_error("builtin modules may only import registered modules"_str)});
         auto json = request_is_json(attributes);
         if (json.is_err())
             return Err(ModuleLoadFailure{json.unwrap_err()});
@@ -279,7 +281,8 @@ class FileModuleLoader {
     auto load_entry(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure> {
         auto resolved = canonical(path);
         if (resolved.is_none() || !inside_root(*resolved))
-            return Err(ModuleLoadFailure{host_error("entry module is outside the module root"_str)});
+            return Err(
+                ModuleLoadFailure{host_error("entry module is outside the module root"_str)});
         auto module = rstd_try(load_file(rstd::move(*resolved), false));
         rstd_try(expand());
         return Ok(module);

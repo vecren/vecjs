@@ -36,7 +36,8 @@ struct Types {
     static constexpr auto describe(Item *) {
         using namespace vecjs::host;
         return NativeRecord<NativeMember<&Item::name, "name">, NativeMember<&Item::mode, "mode">,
-                            NativeMember<&Item::values, "values">, NativeMember<&Item::active, "active">>{};
+                            NativeMember<&Item::values, "values">,
+                            NativeMember<&Item::active, "active">>{};
     }
     static constexpr auto describe(Mode *) {
         using namespace vecjs::host;
@@ -44,7 +45,8 @@ struct Types {
     }
     static constexpr auto describe(Tree *) {
         using namespace vecjs::host;
-        return NativeRecord<NativeMember<&Tree::value, "value">, NativeMember<&Tree::children, "children">>{};
+        return NativeRecord<NativeMember<&Tree::value, "value">,
+                            NativeMember<&Tree::children, "children">>{};
     }
 };
 
@@ -56,11 +58,12 @@ auto tree(Tree value) -> Tree { return value; }
 auto count(u32 value) -> u32 { return value; }
 
 auto collector(Runtime &runtime) {
-    return runtime.make_host_function("collect"_str, 0, [](
-        HostContext context, Value, slice<Value>, slice<Value>) -> Result<Completion, Diagnostic> {
-        context->collect();
-        return Ok(Completion::normal(Value{}));
-    });
+    return runtime.make_host_function("collect"_str, 0,
+                                      [](HostContext context, Value, slice<Value>,
+                                         slice<Value>) -> Result<Completion, Diagnostic> {
+                                          context->collect();
+                                          return Ok(Completion::normal(Value{}));
+                                      });
 }
 
 void check_module(slice<host::NativeFunction> functions, ref<str> source) {
@@ -73,7 +76,8 @@ void check_module(slice<host::NativeFunction> functions, ref<str> source) {
     ASSERT_TRUE(collect.is_ok());
     Vec<HostModuleExport> exports;
     exports.push({JsString::from_utf8("collect"_str), collect.unwrap()});
-    ASSERT_TRUE(loader.register_builtin(JsString::from_utf8("app/gc"_str), rstd::move(exports)).is_ok());
+    ASSERT_TRUE(
+        loader.register_builtin(JsString::from_utf8("app/gc"_str), rstd::move(exports)).is_ok());
     auto script = parse_module(source);
     ASSERT_TRUE(script.is_ok());
     auto entry = loader.load(host::FileModuleLoader::inline_path(root), script.unwrap()).unwrap();
@@ -127,8 +131,12 @@ TEST(VecjsNative, RecordsEnumsAndContainers) {
     EXPECT_EQ(calls, 1);
 }
 
-struct UserId { u16 value; };
-struct NamedId { UserId id; };
+struct UserId {
+    u16 value;
+};
+struct NamedId {
+    UserId id;
+};
 struct Query {
     Option<NamedId> owner;
     Vec<NamedId> entries;
@@ -144,22 +152,27 @@ struct Query {
 };
 
 auto user(u16 value) -> Result<UserId, String> {
-    if (!value.to_primitive()) return Err(String::make("zero id"_str));
+    if (!value.to_primitive())
+        return Err(String::make("zero id"_str));
     return Ok(UserId{value});
 }
 auto number_from_id(const UserId &id) -> Result<u16, String> {
-    if (id.value == u16(13)) return Err(String::make("reserved id"_str));
+    if (id.value == u16(13))
+        return Err(String::make("reserved id"_str));
     return Ok(u16(id.value));
 }
 auto named(UserId value) -> NamedId { return {value}; }
 auto unnamed(NamedId value) -> UserId { return value.id; }
-auto query(Query value) -> Query { ++calls; return value; }
+auto query(Query value) -> Query {
+    ++calls;
+    return value;
+}
 auto accept_id(UserId value) -> u16 { return value.value; }
 auto create_id(u16 value) -> UserId { return {value}; }
 
+using host::NativeConversion;
 using host::NativeMember;
 using host::NativeRecord;
-using host::NativeConversion;
 
 struct QueryTypes {
     static constexpr auto describe(UserId *) {
@@ -169,12 +182,13 @@ struct QueryTypes {
         return NativeConversion<UserId, &named, &unnamed>{};
     }
     static constexpr auto describe(Query *) {
-        return NativeRecord<NativeMember<&Query::owner, "owner">, NativeMember<&Query::entries, "entries">,
-                            NativeMember<&Query::width, "width">, NativeMember<&Query::height, "height">,
-                            NativeMember<&Query::x, "x">, NativeMember<&Query::y, "y">,
-                            NativeMember<&Query::signed8, "signed8">, NativeMember<&Query::unsigned8, "unsigned8">,
-                            NativeMember<&Query::signed16, "signed16">, NativeMember<&Query::unsigned16, "unsigned16">,
-                            NativeMember<&Query::key, "key">>{};
+        return NativeRecord<
+            NativeMember<&Query::owner, "owner">, NativeMember<&Query::entries, "entries">,
+            NativeMember<&Query::width, "width">, NativeMember<&Query::height, "height">,
+            NativeMember<&Query::x, "x">, NativeMember<&Query::y, "y">,
+            NativeMember<&Query::signed8, "signed8">, NativeMember<&Query::unsigned8, "unsigned8">,
+            NativeMember<&Query::signed16, "signed16">,
+            NativeMember<&Query::unsigned16, "unsigned16">, NativeMember<&Query::key, "key">>{};
     }
     static constexpr auto path(unsigned i) -> ref<str> {
         return i == 0 ? "test.query(value)"_str : "test.query(result)"_str;
@@ -184,17 +198,27 @@ struct ReadId {
     static constexpr auto describe(UserId *) { return NativeConversion<u16, &user, nullptr>{}; }
 };
 struct WriteId {
-    static constexpr auto describe(UserId *) { return NativeConversion<u16, nullptr, &number_from_id>{}; }
+    static constexpr auto describe(UserId *) {
+        return NativeConversion<u16, nullptr, &number_from_id>{};
+    }
 };
 
-struct Ids { Vec<u16> items; };
-struct Batch { Vec<Option<Ids>> groups; };
+struct Ids {
+    Vec<u16> items;
+};
+struct Batch {
+    Vec<Option<Ids>> groups;
+};
 auto read_ids(Vec<u16> items) -> Ids { return {rstd::move(items)}; }
 auto write_ids(Ids ids) -> Vec<u16> { return rstd::move(ids.items); }
 auto batch(Batch input) -> Batch { return input; }
 struct BatchTypes {
-    static constexpr auto describe(Ids *) { return NativeConversion<Vec<u16>, &read_ids, &write_ids>{}; }
-    static constexpr auto describe(Batch *) { return NativeRecord<NativeMember<&Batch::groups, "groups">>{}; }
+    static constexpr auto describe(Ids *) {
+        return NativeConversion<Vec<u16>, &read_ids, &write_ids>{};
+    }
+    static constexpr auto describe(Batch *) {
+        return NativeRecord<NativeMember<&Batch::groups, "groups">>{};
+    }
 };
 
 TEST(VecjsNative, CustomConversionsAndNumberBounds) {
@@ -272,7 +296,8 @@ TEST(VecjsNative, DecodeOutsideHostFunction) {
     Runtime runtime;
     auto collect = collector(runtime).unwrap();
     Value args[]{collect.value()};
-    auto make = runtime.run(parse_script(R"(
+    auto make = runtime
+                    .run(parse_script(R"(
         (function(collect) {
             let reads = 0;
             return {
@@ -286,17 +311,22 @@ TEST(VecjsNative, DecodeOutsideHostFunction) {
                 get count() {return reads}
             }
         })
-    )"_str).unwrap()).unwrap();
-    auto object = runtime.call(*make.completion().value(), {}, slice<Value>::from_array(args)).unwrap();
+    )"_str)
+                             .unwrap())
+                    .unwrap();
+    auto object =
+        runtime.call(*make.completion().value(), {}, slice<Value>::from_array(args)).unwrap();
     auto props = *object.completion().value();
     auto data = runtime.get(props, JsString::from_utf8("data"_str)).unwrap();
-    auto node = host::decode_native<Tree, Types>(runtime, *data.completion().value(), "item.data"_str);
+    auto node =
+        host::decode_native<Tree, Types>(runtime, *data.completion().value(), "item.data"_str);
     ASSERT_TRUE(node.is_ok() && node->value == i32(2) && node->children.len() == usize(1));
     EXPECT_TRUE(node->children[usize()].value == i32(3));
     auto reads = runtime.get(props, JsString::from_utf8("count"_str)).unwrap();
     EXPECT_EQ(reads.completion().value()->as_Number().value, 1.);
     auto failed = runtime.get(props, JsString::from_utf8("invalid"_str)).unwrap();
-    auto failure = host::decode_native<Tree, Types>(runtime, *failed.completion().value(), "item.invalid"_str);
+    auto failure =
+        host::decode_native<Tree, Types>(runtime, *failed.completion().value(), "item.invalid"_str);
     EXPECT_TRUE(failure.is_err() && failure.unwrap_err().as_str() == "getter failed"_str);
     auto numeric = host::decode_native<UserId, ReadId>(runtime, Value::Number(8), "item.id"_str);
     EXPECT_TRUE(numeric.is_ok() && numeric->value == u16(8));
@@ -326,8 +356,9 @@ constexpr auto rstd_serde_definition(Tree *) {
 }
 
 TEST(VecjsNative, SerdeUsesModelDefinitions) {
-    const host::NativeFunction functions[]{host::NativeFunction::typed<&echo, host::Serde>("echo"_str),
-                                           host::NativeFunction::typed<&tree, host::Serde>("tree"_str)};
+    const host::NativeFunction functions[]{
+        host::NativeFunction::typed<&echo, host::Serde>("echo"_str),
+        host::NativeFunction::typed<&tree, host::Serde>("tree"_str)};
     calls = 0;
     check_module(slice<host::NativeFunction>::from_array(functions), R"(
         import { echo, tree } from "app/test"
@@ -365,8 +396,10 @@ TEST(VecjsNative, SerdeUsesModelDefinitions) {
 #endif
 
 TEST(VecjsNative, InstallAndValidatePerRuntime) {
-    static const host::NativeFunction functions[]{host::NativeFunction::typed<&repeat>("repeat"_str)};
-    const host::NativeModule module{"app/test"_str, slice<host::NativeFunction>::from_array(functions)};
+    static const host::NativeFunction functions[]{
+        host::NativeFunction::typed<&repeat>("repeat"_str)};
+    const host::NativeModule module{"app/test"_str,
+                                    slice<host::NativeFunction>::from_array(functions)};
     calls = 0;
     for (int i = 0; i < 2; ++i) {
         Runtime runtime;
@@ -387,13 +420,14 @@ TEST(VecjsNative, InstallAndValidatePerRuntime) {
             }
         )"_str);
         ASSERT_TRUE(script.is_ok());
-        auto entry = loader.load(host::FileModuleLoader::inline_path(root), script.unwrap()).unwrap();
+        auto entry =
+            loader.load(host::FileModuleLoader::inline_path(root), script.unwrap()).unwrap();
         auto graph = runtime.link_module_graph(loader.graph(), entry).unwrap();
         ASSERT_TRUE(!runtime.evaluate_module_graph(graph).unwrap().completion().abrupt());
         EXPECT_EQ(calls, i + 1);
     }
 }
-}
+} // namespace
 
 int main(int argc, char **argv) {
     rstd::env::args_init(argc, argv);

@@ -921,17 +921,16 @@ class Runtime {
             auto current_root = heap_.root(Value::Object(object)).unwrap();
             DepthGuard depth(*this);
             OperationContext context{*this};
-            auto result = rstd_try(proxy_operations::get(
-                context, lookup.as_Proxy().snapshot, key, receiver, span));
+            auto result = rstd_try(
+                proxy_operations::get(context, lookup.as_Proxy().snapshot, key, receiver, span));
             return Ok(ValueResult::from_completion(rstd::move(result)));
         }
         case PropertyLookup::Tag::ModuleNamespace: {
             auto current_root = heap_.root(Value::Object(object)).unwrap();
             auto receiver_root = heap_.root_if_traced(receiver).unwrap();
             auto entry = heap_.module_namespace_export(object, key).unwrap();
-            return Ok(entry.is_some()
-                          ? ValueResult::from_completion(namespace_export_value(*entry))
-                          : ValueResult::normal(Value{}));
+            return Ok(entry.is_some() ? ValueResult::from_completion(namespace_export_value(*entry))
+                                      : ValueResult::normal(Value{}));
         }
         case PropertyLookup::Tag::Prototype:
         case PropertyLookup::Tag::Presence:
@@ -1035,8 +1034,7 @@ class Runtime {
     }
 
     auto get_primitive_property(const Value &base, const PropertyKey &key, const Value &receiver,
-                                Span span)
-        -> Result<ValueResult, Diagnostic> {
+                                Span span) -> Result<ValueResult, Diagnostic> {
         rstd_try(tick(span));
         if (base.is_String()) {
             auto own = Heap::primitive_string_property(base.as_String().value, key);
@@ -1046,8 +1044,7 @@ class Runtime {
         return read_property(realm().primitive_prototype(base.tag()), key, receiver, span);
     }
     auto get_value_property(const Value &base, const PropertyKey &key, const Value &receiver,
-                            Span span)
-        -> Result<ValueResult, Diagnostic> {
+                            Span span) -> Result<ValueResult, Diagnostic> {
         if (base.is_Object())
             return read_property(base.as_Object().id, key, receiver, span);
         if (base.is_Null() || base.is_Undefined()) {
@@ -1073,9 +1070,8 @@ class Runtime {
         return abrupt;
     }
     template <class Store>
-    auto lookup_named_property(Heap::NamedPropertyRead &path, const PropertyKey &key,
-                               Value &base, Span span, Store store)
-        -> Result<bool, Diagnostic> {
+    auto lookup_named_property(Heap::NamedPropertyRead &path, const PropertyKey &key, Value &base,
+                               Span span, Store store) -> Result<bool, Diagnostic> {
         for (;;) {
             rstd_try(tick(span));
             auto lookup = heap_.load_named_property(path, store).unwrap();
@@ -1107,8 +1103,7 @@ class Runtime {
         return &prototype;
     }
     auto read_named_property(Value &base, const bytecode::NamedProperty &property, Value *receiver,
-                             Heap::NamedPropertyLink &link)
-        -> Result<bool, Diagnostic> {
+                             Heap::NamedPropertyLink &link) -> Result<bool, Diagnostic> {
         const auto &key = link.key();
         const auto span = property.access_span;
         auto store = property_destination(base, receiver);
@@ -1121,8 +1116,8 @@ class Runtime {
                 auto result = rstd_try(get_value_property(base, key, base, span));
                 return Ok(finish_property_load(base, rstd::move(result), store));
             }
-            auto own = Heap::primitive_string_property(base.as_String().value, key,
-                                                      property.string_kind);
+            auto own =
+                Heap::primitive_string_property(base.as_String().value, key, property.string_kind);
             if (own.is_some()) {
                 store(rstd::move(*own));
                 return Ok(false);
@@ -1155,8 +1150,8 @@ class Runtime {
                 auto error = access.unwrap_err();
                 rstd_assert(error == HeapError::MissingPrivateElement ||
                             error == HeapError::MissingPrivateGetter);
-                return Ok(ValueResult::from_completion(
-                    type_error("private element cannot be read"_str)));
+                return Ok(
+                    ValueResult::from_completion(type_error("private element cannot be read"_str)));
             }
             return finish_property_read(access.unwrap(), member.base, span);
         }
@@ -1240,8 +1235,8 @@ class Runtime {
         }
         auto get(Value object, const PropertyKey &key, Value receiver, Span span)
             -> Result<Completion, Diagnostic> {
-            auto result = rstd_try(runtime.read_property(object.as_Object().id, key,
-                                                        rstd::move(receiver), span));
+            auto result = rstd_try(
+                runtime.read_property(object.as_Object().id, key, rstd::move(receiver), span));
             return Ok(rstd::move(result).into_completion());
         }
         auto set(Value object, const PropertyKey &key, Value value, Value receiver, Span span)
@@ -2161,7 +2156,8 @@ class Runtime {
             rstd_try(tick());
             rstd_try(retain(value));
             OperationContext context{runtime};
-            return completed(builtins::object::enumerate(context, NativeFunction::ObjectKeys, value, span));
+            return completed(
+                builtins::object::enumerate(context, NativeFunction::ObjectKeys, value, span));
         }
         auto define(Value object, PropertyKey key, const PropertyDescriptor &descriptor)
             -> Result<Completion, Diagnostic> {
@@ -2228,8 +2224,9 @@ class Runtime {
             auto bytes = runtime.heap_.copy_bytes(value.as_Object().id, maximum);
             if (bytes.is_err()) {
                 auto limited = bytes.unwrap_err() == HeapError::ByteLimit;
-                return Err(Diagnostic{limited ? DiagnosticKind::ResourceLimit : DiagnosticKind::HostError,
-                                      span, limited ? "host byte limit exceeded"_str : "invalid host byte view"_str});
+                return Err(Diagnostic{
+                    limited ? DiagnosticKind::ResourceLimit : DiagnosticKind::HostError, span,
+                    limited ? "host byte limit exceeded"_str : "invalid host byte view"_str});
             }
             return Ok(bytes.unwrap());
         }
@@ -2433,7 +2430,8 @@ class Runtime {
             return builtins::invoke_primitive_into(callee, function, receiver, arguments, span,
                                                    enter, fallback, [] { return false; });
         }
-        [[gnu::always_inline]] auto native(NativeFunction function, const Option<RealmId> &created_in,
+        [[gnu::always_inline]] auto native(NativeFunction function,
+                                           const Option<RealmId> &created_in,
                                            const Option<NumericBuiltin> &numeric)
             -> Result<bool, Diagnostic> {
             if (numeric.is_some()) {
@@ -2761,7 +2759,7 @@ class Runtime {
         return enter_prepared_context(code, target_realm, frame);
     }
     [[gnu::noinline]] auto call_unprepared_function(const FunctionCode &code,
-                                                  const BytecodeCall &window)
+                                                    const BytecodeCall &window)
         -> Result<bool, Diagnostic> {
         auto target = CallTarget::Other(Callable::ECMAScript(FunctionCode(code)));
         return call_bytecode_fallback(window.callee, window.receiver, window.arguments, window.span,
@@ -2788,9 +2786,8 @@ class Runtime {
     auto call_bytecode_function(const FunctionCode &code, const BytecodeCall &window,
                                 const Heap::FunctionLink &target) -> Result<bool, Diagnostic> {
         if (options_.bytecode && code.bytecode) {
-            const auto call = code.bytecode->retained_call(code.script, code.function,
-                                                           options_.optimize_bytecode,
-                                                           window.receiver);
+            const auto call = code.bytecode->retained_call(
+                code.script, code.function, options_.optimize_bytecode, window.receiver);
             if (call.body && (!call.body->needs_function_environment() ||
                               code.constructor_kind == ConstructorKind::Base)) {
                 PreparedFrame frame{call, window, target};
@@ -2934,8 +2931,8 @@ class Runtime {
         if (!owns_realm(caller_realm))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "call Realm does not belong to this Runtime"_str});
-        auto call_target = prepared_target ? rstd::move(*prepared_target)
-                                           : heap_.call_target(callee).unwrap();
+        auto call_target =
+            prepared_target ? rstd::move(*prepared_target) : heap_.call_target(callee).unwrap();
         if (call_target.is_Native() && call_target.as_Native().numeric.is_some()) {
             const auto &native = call_target.as_Native();
             auto realm = native.realm.is_some() ? *native.realm : caller_realm;
@@ -3034,8 +3031,8 @@ class Runtime {
                 return Ok(Completion::normal(Value{}));
             }
             if (native_closure.is_AsyncFromSyncUnwrap() || native_closure.is_AsyncFromSyncClose())
-                return builtins::async_iterator::resume(
-                    context, native_closure, argument_at(arguments, {}), span);
+                return builtins::async_iterator::resume(context, native_closure,
+                                                        argument_at(arguments, {}), span);
             return builtins::promise::invoke_closure(context, native_closure, arguments, span);
         }
         rstd::unreachable();
@@ -3171,7 +3168,7 @@ class Runtime {
                 return heap_.make_generator(make_body(), prototype);
             });
         auto result = rstd_try(prepared.is_some() ? run_bytecode(**prepared, {}, nullptr, &transfer)
-                                                 : drive_interpreter(make_body(), &transfer));
+                                                  : drive_interpreter(make_body(), &transfer));
         if (transfer.is_some()) {
             if (derived)
                 derived_environment = Some(rstd::move(function_environment));
@@ -3234,15 +3231,16 @@ class Runtime {
             ++bytecode_stats_.compiled;
         if (recent_bytecode_.len() == usize(64))
             (void)recent_bytecode_.remove(usize());
-        recent_bytecode_.push(BytecodeEntry{
-            script, function, body.retain_code(), retain_table ? table : Rc<ScriptBytecode>()});
+        recent_bytecode_.push(BytecodeEntry{script, function, body.retain_code(),
+                                            retain_table ? table : Rc<ScriptBytecode>()});
         return Ok(body.retain_code());
     }
     auto prepare_bytecode(const FunctionCode &code)
         -> Result<Option<Rc<bytecode::Code>>, Diagnostic> {
         if (code.bytecode && code.bytecode->script().same_identity(code.script))
             return prepare_bytecode(code.bytecode, Some(FunctionId(code.function)));
-        return prepare_bytecode(script_bytecode(code.script), Some(FunctionId(code.function)), true);
+        return prepare_bytecode(script_bytecode(code.script), Some(FunctionId(code.function)),
+                                true);
     }
     auto prepare_bytecode(const Script &script, Option<FunctionId> function)
         -> Result<Option<Rc<bytecode::Code>>, Diagnostic> {
@@ -3289,7 +3287,7 @@ class Runtime {
     auto finish_async_iterator_close(Completion result, Completion pending) -> Completion {
         OperationContext context{*this};
         return builtins::async_iterator::finish_close(context, rstd::move(result),
-                                                     rstd::move(pending));
+                                                      rstd::move(pending));
     }
 
     auto delegate(IteratorRecordData &record, Completion received, Span span)
@@ -3524,8 +3522,8 @@ class Runtime {
             return true;
         }
         auto enter_scope(const Script &script, ScopeId scope, bool head) -> EnvironmentId {
-            auto entered = runtime.enter_lexical_scope(script, scope,
-                                                       head ? LexicalEntry::Head : LexicalEntry::Hoisted);
+            auto entered = runtime.enter_lexical_scope(
+                script, scope, head ? LexicalEntry::Head : LexicalEntry::Hoisted);
             set_binding_start(entered);
             return entered;
         }
@@ -3609,7 +3607,8 @@ class Runtime {
             return linked_environment->try_prepare_and_load_in_scope(*this, linked_scope, site,
                                                                      destination);
         }
-        inline auto try_prepare_binding(const bytecode::Code &code, usize index) -> Option<BindingTarget> {
+        inline auto try_prepare_binding(const bytecode::Code &code, usize index)
+            -> Option<BindingTarget> {
             const auto &site = bytecode_links(code).binding(index);
             return linked_environment->try_prepare_in_scope(*this, linked_scope, site);
         }
@@ -3944,18 +3943,18 @@ class Runtime {
                                             bytecode_links(code).field(field), destination,
                                             receiver, 0);
         }
-        [[gnu::always_inline]] auto try_load_binding(
-            const bytecode::Code &code, usize binding, Value &destination, Value *receiver,
-            const usize *field) -> bytecode::BindingLoad {
+        [[gnu::always_inline]] auto try_load_binding(const bytecode::Code &code, usize binding,
+                                                     Value &destination, Value *receiver,
+                                                     const usize *field) -> bytecode::BindingLoad {
             using bytecode::BindingLoad;
             auto &sites = bytecode_links(code);
             const auto &site = sites.binding(binding);
             const auto linked = linked_environment->borrow_in_scope(linked_scope, site);
             if (!linked.value)
                 return BindingLoad::Miss;
-            if (field && try_load_linked_property(*linked.value, code.named_property(*field),
-                                                  sites.field(*field), destination, receiver,
-                                                  linked.steps))
+            if (field &&
+                try_load_linked_property(*linked.value, code.named_property(*field),
+                                         sites.field(*field), destination, receiver, linked.steps))
                 return BindingLoad::Property;
             if (!try_charge_fused_steps(linked.steps))
                 return BindingLoad::Miss;
@@ -4087,10 +4086,10 @@ class Runtime {
         }
         auto call_eval(Value &callee, const Value &receiver, slice<Value> arguments, Span span)
             -> Result<bool, Diagnostic> {
-            auto completion = rstd_try(
-                runtime.is_realm_eval(callee)
-                    ? runtime.perform_eval(argument_at(arguments, {}), true, span)
-                    : runtime.invoke(callee, receiver, arguments, span));
+            auto completion =
+                rstd_try(runtime.is_realm_eval(callee)
+                             ? runtime.perform_eval(argument_at(arguments, {}), true, span)
+                             : runtime.invoke(callee, receiver, arguments, span));
             return Ok(finish_bytecode_call(callee, rstd::move(completion)));
         }
         void make_array(Value &slot, slice<Value> elements) {
@@ -4215,7 +4214,7 @@ class Runtime {
             return runtime.try_charge_steps(count);
         }
         [[gnu::always_inline]] auto try_charge_instructions(rstd::uint64_t count,
-                                                           rstd::uint64_t folded = 0) -> bool {
+                                                            rstd::uint64_t folded = 0) -> bool {
             return runtime.try_charge_steps(folded, count);
         }
         auto uninitialized_local(const JsString &name) -> Completion {
@@ -4350,8 +4349,8 @@ class Runtime {
                 auto bound = rstd_try(drive_bindings(frame.take_binding()));
                 frame.resume_binding(rstd::move(bound));
             } else if (frame.has_class()) {
-                auto value = rstd_try(drive_interpreter(
-                    InterpreterExecution(ClassExecution(frame.take_class()))));
+                auto value = rstd_try(
+                    drive_interpreter(InterpreterExecution(ClassExecution(frame.take_class()))));
                 frame.resume_class(rstd::move(value));
             } else
                 return Ok(rstd::move(result));
@@ -4824,8 +4823,8 @@ class Runtime {
             if (count > remaining_steps_) {
                 non_instruction_steps_ += remaining_steps_;
                 remaining_steps_ = 0;
-                return Err(
-                    Diagnostic{DiagnosticKind::ResourceLimit, span, "execution limit exceeded"_str});
+                return Err(Diagnostic{DiagnosticKind::ResourceLimit, span,
+                                      "execution limit exceeded"_str});
             }
             remaining_steps_ -= count;
             non_instruction_steps_ += count;
@@ -6086,33 +6085,35 @@ class Runtime {
         if (reset_limits)
             initialize_limits(options);
         HostAdapter context{*this, {}, {}, None()};
-        auto result = rstd_try(context.completed(callback(rstd::dyn<HostServices>::from_ref(context))));
+        auto result =
+            rstd_try(context.completed(callback(rstd::dyn<HostServices>::from_ref(context))));
         auto root = heap_.root(*result.value());
         if (root.is_err())
             return Err(context.fail("invalid host result"_str));
         return Ok(Execution(root.unwrap(), rstd::move(result)));
     }
 
-    auto get(Value object, PropertyKey key, RunOptions options = {}) -> Result<Execution, Diagnostic> {
-        return with_host_context([&](HostContext host) {
-            return host->get(rstd::move(object), rstd::move(key));
-        }, options);
+    auto get(Value object, PropertyKey key, RunOptions options = {})
+        -> Result<Execution, Diagnostic> {
+        return with_host_context(
+            [&](HostContext host) { return host->get(rstd::move(object), rstd::move(key)); },
+            options);
     }
 
     // These methods run on the Runtime thread; I/O workers carry only HostTaskId and owned data.
     auto start_host_task(Value resolve, Value reject) -> Result<HostTaskId, Diagnostic> {
         if (host_tasks_.len() >= agent_.max_host_tasks ||
             next_host_task_ == static_cast<rstd::uint64_t>(-1))
-            return Err(Diagnostic{DiagnosticKind::ResourceLimit, {},
-                                  "host task limit exceeded"_str});
+            return Err(
+                Diagnostic{DiagnosticKind::ResourceLimit, {}, "host task limit exceeded"_str});
         auto first = heap_.root(resolve);
         auto second = heap_.root(reject);
         if (first.is_err() || second.is_err())
-            return Err(Diagnostic{DiagnosticKind::HostError, {},
-                                  "host task callback belongs to another heap"_str});
+            return Err(Diagnostic{
+                DiagnosticKind::HostError, {}, "host task callback belongs to another heap"_str});
         if (!heap_.is_callable(resolve).unwrap() || !heap_.is_callable(reject).unwrap())
-            return Err(Diagnostic{DiagnosticKind::HostError, {},
-                                  "host task callbacks must be callable"_str});
+            return Err(Diagnostic{
+                DiagnosticKind::HostError, {}, "host task callbacks must be callable"_str});
         auto id = HostTaskId{global_object().as_Object().id.heap, ++next_host_task_};
         host_tasks_.push(HostTask{id, first.unwrap(), second.unwrap()});
         return Ok(id);
@@ -6120,7 +6121,7 @@ class Runtime {
     auto has_host_tasks() const -> bool { return !host_tasks_.is_empty(); }
     auto make_host_bytes(slice<u8> bytes) -> Result<Root, HeapError> {
         auto buffer = rstd_try(heap_.make_array_buffer(bytes.len(), None<usize>(),
-            Some(id(realm().array_buffer_prototype()))));
+                                                       Some(id(realm().array_buffer_prototype()))));
         for (usize i{}; i < bytes.len(); ++i)
             heap_.write_array_buffer(buffer.value().as_Object().id, i, bytes[i]).unwrap();
         return Ok(rstd::move(buffer));
@@ -6138,20 +6139,20 @@ class Runtime {
         return false;
     }
     auto complete_host_task(HostTaskId id, Value value, bool reject = false,
-                            RunOptions options = {})
-        -> Result<Option<Execution>, InvocationError> {
+                            RunOptions options = {}) -> Result<Option<Execution>, InvocationError> {
         if (active_entries_ != 0 || running_checkpoint_)
             return Err(InvocationError::Diagnostic(
-                Diagnostic{DiagnosticKind::HostError, {},
-                            "host task completion cannot reenter JavaScript"_str}));
+                Diagnostic{DiagnosticKind::HostError,
+                           {},
+                           "host task completion cannot reenter JavaScript"_str}));
         for (usize i{}; i < host_tasks_.len(); ++i) {
             if (host_tasks_[i].id != id)
                 continue;
             auto task = host_tasks_.remove(i);
             Value arguments[]{value};
-            auto result = rstd_try(call(reject ? task.reject.value() : task.resolve.value(),
-                                       Value{}, slice<Value>::from_raw_parts(arguments, usize(1)),
-                                       options));
+            auto result =
+                rstd_try(call(reject ? task.reject.value() : task.resolve.value(), Value{},
+                              slice<Value>::from_raw_parts(arguments, usize(1)), options));
             return Ok(Some(rstd::move(result)));
         }
         return Ok(None<Execution>());
@@ -6243,7 +6244,8 @@ class Runtime {
                 for (const auto &entry : rstd_try(graph.host_exports(id))) {
                     auto rooted = heap_.root(entry.value.value());
                     if (rooted.is_err())
-                        return Err(Diagnostic{DiagnosticKind::HostError, {},
+                        return Err(Diagnostic{DiagnosticKind::HostError,
+                                              {},
                                               "host module export belongs to another heap"_str});
                     heap_.create_binding(lexical.value(), JsString(entry.name), true).unwrap();
                     heap_.initialize_binding(lexical.value(), entry.name, Value{}).unwrap();
@@ -6251,7 +6253,8 @@ class Runtime {
                 }
                 linked.records().push(LinkedModuleGraph::Record{
                     ModuleInstance(rstd::move(exports), rstd::move(lexical),
-                                   rstd::move(namespace_object), realm().identity()), {}});
+                                   rstd::move(namespace_object), realm().identity()),
+                    {}});
             } else if (rstd_try(graph.is_json(id))) {
                 OperationContext context{*this};
                 const auto *document = rstd_try(graph.json_document(id));
@@ -6380,8 +6383,10 @@ class Runtime {
         if (module.is_host()) {
             if (!module.evaluated_) {
                 for (const auto &entry : module.host_values_)
-                    heap_.set_binding(module.environment_.value(), entry.name,
-                                      entry.value.value(), true).unwrap();
+                    heap_
+                        .set_binding(module.environment_.value(), entry.name, entry.value.value(),
+                                     true)
+                        .unwrap();
                 module.evaluated_ = true;
             }
             return Ok(Execution(heap_.root(Value{}).unwrap(), Completion::normal(Value{})));
@@ -6787,7 +6792,8 @@ class Runtime {
         for (usize i{}; i < graph.ids().len(); ++i)
             if (graph.ids()[i] == module)
                 return read_module_export(graph.records()[i].instance, name);
-        return Err(Diagnostic{DiagnosticKind::HostError, {}, "module is not linked in this graph"_str});
+        return Err(
+            Diagnostic{DiagnosticKind::HostError, {}, "module is not linked in this graph"_str});
     }
     auto module_graph_namespace(const LinkedModuleGraph &graph) -> Result<Execution, Diagnostic> {
         const auto &record = graph.records()[graph.root()];

@@ -515,8 +515,7 @@ auto operator_name(Operand kind, usize operand) -> Option<ref<str>> {
 
 auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> constants,
                       usize named_properties, usize binding_names, usize instructions,
-                      usize iterator_slots,
-                      const Script *script) -> bool {
+                      usize iterator_slots, const Script *script) -> bool {
     auto info = instruction_info[static_cast<unsigned>(instruction.op)];
     auto operand = instruction.operand;
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
@@ -1694,8 +1693,8 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, sli
                 continue;
             auto &base = instructions[pc - usize(1)];
             if (base.op == Op::LoadBinding)
-                base.op = op == Op::LoadNamedProperty ? Op::LoadBindingProperty
-                                                      : Op::LoadBindingMethod;
+                base.op =
+                    op == Op::LoadNamedProperty ? Op::LoadBindingProperty : Op::LoadBindingMethod;
             else if (base.op == Op::LoadSlot)
                 base.op = op == Op::LoadNamedProperty ? Op::LoadSlotProperty : Op::LoadSlotMethod;
             else if (base.op == Op::Call && !base.flags && op == Op::LoadNamedProperty)
@@ -2525,8 +2524,8 @@ class Code {
          Vec<Slot> slots, FrameLayout layout, bool needs_function_environment,
          HandlerTable handler_table, SuspensionMode suspension, usize iterator_slots,
          Option<Script> script, Vec<NamedProperty> named_properties, Vec<JsString> binding_names)
-        : source_(rstd::move(source)),
-          constants_(rstd::move(constants)), named_properties_(rstd::move(named_properties)),
+        : source_(rstd::move(source)), constants_(rstd::move(constants)),
+          named_properties_(rstd::move(named_properties)),
           binding_names_(rstd::move(binding_names)), slots_(rstd::move(slots)), layout_(layout),
           needs_function_environment_(needs_function_environment),
           handler_table_(rstd::move(handler_table)), suspension_(suspension),
@@ -2551,15 +2550,13 @@ class Code {
                        bool needs_function_environment = false, Vec<ExceptionHandler> handlers = {},
                        SuspensionMode suspension = SuspensionMode::None, usize iterator_slots = {},
                        Option<Script> script = None(), Vec<NamedProperty> named_properties = {},
-                       Vec<JsString> binding_names = {})
-        -> Result<Rc<Code>, Diagnostic> {
+                       Vec<JsString> binding_names = {}) -> Result<Rc<Code>, Diagnostic> {
         auto handler_table =
             rstd_try(build_handlers(source, instructions.as_slice(), rstd::move(handlers)));
         const auto *parsed = script.is_some() ? &*script : nullptr;
-        auto layout =
-            rstd_try(verify(source, instructions.as_slice(), constants.as_slice(), slots.as_slice(),
-                            handler_table, suspension, iterator_slots, parsed,
-                            named_properties.as_slice(), binding_names.len()));
+        auto layout = rstd_try(verify(source, instructions.as_slice(), constants.as_slice(),
+                                      slots.as_slice(), handler_table, suspension, iterator_slots,
+                                      parsed, named_properties.as_slice(), binding_names.len()));
         // Compaction does not yet remap protection or scope boundaries.
         if (optimize && handler_table.entries.is_empty() && !parsed) {
             instructions = optimize_instructions(rstd::move(instructions), constants.as_slice());
@@ -2928,15 +2925,18 @@ class Code {
     }
     auto instruction_at(usize pc) const -> Instruction {
         const auto &operation = operations_[pc];
-        return {operation.op, operation.operand, operation.span, operation.flags, scope_depth_at(pc)};
+        return {operation.op, operation.operand, operation.span, operation.flags,
+                scope_depth_at(pc)};
     }
     auto instructions() const -> slice<Instruction> {
-        return inspection_.get_or_init([&] {
-            auto result = Vec<Instruction>::with_capacity(operations_.len());
-            for (usize pc{}; pc < operations_.len(); ++pc)
-                result.push(instruction_at(pc));
-            return result;
-        })->as_slice();
+        return inspection_
+            .get_or_init([&] {
+                auto result = Vec<Instruction>::with_capacity(operations_.len());
+                for (usize pc{}; pc < operations_.len(); ++pc)
+                    result.push(instruction_at(pc));
+                return result;
+            })
+            ->as_slice();
     }
     inline auto constants() const -> slice<Value> { return constants_.as_slice(); }
     auto named_property_count() const -> usize { return named_properties_.len(); }
@@ -2974,7 +2974,9 @@ class Code {
         return capture_.is_some() ? &**capture_ : nullptr;
     }
     auto suspension_mode() const -> SuspensionMode { return suspension_; }
-    inline auto handlers() const -> slice<ExceptionHandler> { return handler_table_.entries.as_slice(); }
+    inline auto handlers() const -> slice<ExceptionHandler> {
+        return handler_table_.entries.as_slice();
+    }
     auto handler_at(usize pc) const -> Option<usize> {
         auto index = handler_table_.covering(pc);
         if (index.is_none())
@@ -3102,11 +3104,10 @@ auto disassemble(const Code &code) -> String {
         }
         case Operand::NamedProperty: {
             const auto &property = code.named_property(instruction.operand);
-            output.push_str(
-                rstd::format(" {} ({}) access={}:{}", instruction.operand,
-                             property.key.string().to_utf8_lossy().as_str(),
-                             property.access_span.begin, property.access_span.end)
-                    .as_str());
+            output.push_str(rstd::format(" {} ({}) access={}:{}", instruction.operand,
+                                         property.key.string().to_utf8_lossy().as_str(),
+                                         property.access_span.begin, property.access_span.end)
+                                .as_str());
             break;
         }
         case Operand::ArgumentCount:

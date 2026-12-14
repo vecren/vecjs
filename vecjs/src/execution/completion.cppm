@@ -59,9 +59,7 @@ class ValueResult {
     ValueResult(Value &&value, bool thrown) : value_(rstd::move(value)), thrown_(thrown) {}
 
   public:
-    static auto normal(Value value) -> ValueResult {
-        return {rstd::move(value), false};
-    }
+    static auto normal(Value value) -> ValueResult { return {rstd::move(value), false}; }
     static auto from_completion(Completion &&completion) -> ValueResult {
         const bool thrown = completion.kind() == CompletionKind::Throw;
         rstd_assert(thrown || completion.kind() == CompletionKind::Normal);

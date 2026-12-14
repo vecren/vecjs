@@ -25,12 +25,12 @@ import :execution.bytecode.code;
 import :execution.context.data;
 import :core.heap.symbols;
 
+using ::alloc::boxed::Box;
+using rstd::collections::HashMap;
 using rstd::mtp::same_as;
 using rstd::rc::make_rc;
 using rstd::rc::Rc;
 using rstd::time::Duration;
-using ::alloc::boxed::Box;
-using rstd::collections::HashMap;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
@@ -45,7 +45,8 @@ struct ProxySnapshot {
 };
 class CallTarget {
     RSTD_ENUM(CallTarget, (NotCallable), (Proxy, (ProxySnapshot snapshot;)),
-              (Native, (NativeFunction function; Option<RealmId> realm; Option<NumericBuiltin> numeric;)),
+              (Native,
+               (NativeFunction function; Option<RealmId> realm; Option<NumericBuiltin> numeric;)),
               (Other, (Callable callable;)))
 };
 class RegExpSearchError {
@@ -263,10 +264,9 @@ export struct ModuleNamespaceExport {
 };
 enum class PropertyQuery { Read, ReadNamed, Has };
 class PropertyLookup {
-    RSTD_ENUM(PropertyLookup, (Value, (vecjs::Value value;)),
-              (Getter, (vecjs::Value function;)), (Presence, (bool found;)),
-              (Prototype, (Option<ObjectId> object;)), (Proxy, (ProxySnapshot snapshot;)),
-              (ModuleNamespace))
+    RSTD_ENUM(PropertyLookup, (Value, (vecjs::Value value;)), (Getter, (vecjs::Value function;)),
+              (Presence, (bool found;)), (Prototype, (Option<ObjectId> object;)),
+              (Proxy, (ProxySnapshot snapshot;)), (ModuleNamespace))
 };
 class ArrayElements {
     RSTD_ENUM(ArrayElements, (Packed, (Vec<Value> values;)), (Table, (usize dense_prefix;)))
@@ -484,7 +484,8 @@ class ObjectProperties {
             if (!entry.deleted)
                 visit(entry.property);
     }
-    template <class Symbol, class Value> void visit_symbol_ownership(Symbol &symbol, Value &value) const {
+    template <class Symbol, class Value>
+    void visit_symbol_ownership(Symbol &symbol, Value &value) const {
         for_each([&](const Property &property) {
             if (!property.key.is_string()) {
                 symbol(property.key.symbol());
@@ -1512,8 +1513,7 @@ class ActiveRoots {
     ActiveRootSource source_;
 
     template <class State>
-    ActiveRoots(Rc<HeapStorage> storage, const State &state)
-        : storage_(rstd::move(storage)) {
+    ActiveRoots(Rc<HeapStorage> storage, const State &state) : storage_(rstd::move(storage)) {
         auto trace = [](const void *pointer, MarkQueue &work) {
             auto value = [&](const Value &edge) { work.mark(edge); };
             auto environment = [&](EnvironmentId id) { work.mark(id); };
@@ -1586,8 +1586,8 @@ class Heap {
         const auto &argument = object.arguments[*mapping];
         return get_binding(argument.environment, argument.name).unwrap();
     }
-    auto ordinary_own_property(const Object &object, const PropertyKey &key, Option<usize> index) const
-        -> Option<Property> {
+    auto ordinary_own_property(const Object &object, const PropertyKey &key,
+                               Option<usize> index) const -> Option<Property> {
         if (index.is_none())
             return string_property(object, key);
         auto property = object.properties()[*index];
@@ -2391,9 +2391,8 @@ class Heap {
             slot.linked = true;
         const auto &declarative = record.as_Declarative().record;
         const auto version = slot.linked ? storage.binding_layout_version : 0;
-        auto binding = declarative.find_binding(name).map([id, version](auto position) {
-            return DeclarativeBindingSlot(id, position, version);
-        });
+        auto binding = declarative.find_binding(name).map(
+            [id, version](auto position) { return DeclarativeBindingSlot(id, position, version); });
         return Ok(EnvironmentBindingLookup{declarative.outer(), None(), false, binding});
     }
     auto function_environment(EnvironmentId id) const -> Result<Option<EnvironmentId>, HeapError> {
@@ -2534,6 +2533,7 @@ class Heap {
             return EnvironmentError::Binding(e);
         });
     }
+
   private:
     auto read_binding(EnvironmentId id, const JsString &name,
                       Option<DeclarativeBindingPosition> position) const
@@ -2544,11 +2544,10 @@ class Heap {
         for (;;) {
             auto *record = rstd_try(declarative_environment(id).map_err(
                 [](HeapError e) { return EnvironmentError::Storage(e); }));
-            auto binding = rstd_try((position.is_some() ? record->get(*position, *current_name)
-                                                       : record->get(*current_name))
-                                        .map_err([](BindingError e) {
-                                            return EnvironmentError::Binding(e);
-                                        }));
+            auto binding =
+                rstd_try((position.is_some() ? record->get(*position, *current_name)
+                                             : record->get(*current_name))
+                             .map_err([](BindingError e) { return EnvironmentError::Binding(e); }));
             if (binding.is_Direct())
                 return Ok(rstd::move(binding.as_Direct().value));
             for (const auto &entry : visited)
@@ -2628,8 +2627,8 @@ class Heap {
     static inline auto data_property(ObjectProperties &table, const OrdinaryDataSlot &slot)
         -> Property * {
         // Only a mutable table can redeem a slot issued by a const lookup for writing.
-        return const_cast<Property *>(data_property(static_cast<const ObjectProperties &>(table),
-                                                    slot));
+        return const_cast<Property *>(
+            data_property(static_cast<const ObjectProperties &>(table), slot));
     }
     static inline auto borrow_data(const ObjectProperties &table, const OrdinaryDataSlot &slot)
         -> const Value * {
@@ -2778,7 +2777,8 @@ class Heap {
     }
     auto set_binding(DeclarativeBindingSlot slot, const JsString &name, Value value, bool strict)
         -> Result<rstd::empty, EnvironmentError> {
-        return set_binding(slot.environment_, Some(slot.position_), name, rstd::move(value), strict);
+        return set_binding(slot.environment_, Some(slot.position_), name, rstd::move(value),
+                           strict);
     }
 
   private:
@@ -2794,10 +2794,9 @@ class Heap {
                                          : record->set(name, rstd::move(value), strict);
         if (record->binding_count() != count)
             storage_.get()->binding_layout_changed(id);
-        return result.map_err([](BindingError e) {
-            return EnvironmentError::Binding(e);
-        });
+        return result.map_err([](BindingError e) { return EnvironmentError::Binding(e); });
     }
+
   public:
     auto delete_binding(EnvironmentId id, const JsString &name) -> Result<bool, HeapError> {
         auto *record = rstd_try(declarative_environment(id));
@@ -2843,6 +2842,7 @@ class Heap {
         return Ok(Some(DataProperty{property->key, property->value, property->writable,
                                     property->enumerable, property->configurable}));
     }
+
   private:
     auto find_own_ordinary_data(ObjectId id, const Object &object, const JsString &name,
                                 Option<OrdinaryDataSlot> &slot) const -> const Property * {
@@ -2883,7 +2883,8 @@ class Heap {
         return Ok(value ? Some(Value(*value)) : None<Value>());
     }
     auto borrow_own_ordinary_data_value(ObjectId id, const JsString &name,
-                                        Option<OrdinaryDataSlot> &slot, DataRead *read = nullptr) const
+                                        Option<OrdinaryDataSlot> &slot,
+                                        DataRead *read = nullptr) const
         -> Result<const Value *, HeapError> {
         const auto *object = rstd_try(storage_->resolve(id));
         const auto *property = find_own_ordinary_data(id, *object, name, slot);
@@ -4295,12 +4296,11 @@ class Heap {
         auto id = root.value().as_Object().id;
         auto length = string_length_value(value);
         rstd_try(storage_.get()->resolve(id))->data = ObjectData::String(rstd::move(value));
-        (void)rstd_try(ordinary_define(
-            id, JsString::from_utf8("length"_str),
-            {.value = Some(rstd::move(length)),
-             .writable = Some(false),
-             .enumerable = Some(false),
-             .configurable = Some(false)}));
+        (void)rstd_try(ordinary_define(id, JsString::from_utf8("length"_str),
+                                       {.value = Some(rstd::move(length)),
+                                        .writable = Some(false),
+                                        .enumerable = Some(false),
+                                        .configurable = Some(false)}));
         return Ok(rstd::move(root));
     }
     auto make_symbol(JsSymbol value, Option<ObjectId> prototype = None())
@@ -5145,12 +5145,12 @@ class Heap {
   public:
     auto lookup_property(ObjectId id, const PropertyKey &key, PropertyQuery query) const
         -> Result<PropertyLookup, HeapError> {
-        return inspect_property(id, key, query,
-                                [](auto &&value) {
-                                    return PropertyLookup::Value(
-                                        rstd::forward<decltype(value)>(value));
-                                },
-                                [](PropertyLookup lookup) { return lookup; });
+        return inspect_property(
+            id, key, query,
+            [](auto &&value) {
+                return PropertyLookup::Value(rstd::forward<decltype(value)>(value));
+            },
+            [](PropertyLookup lookup) { return lookup; });
     }
 
   private:
@@ -5159,15 +5159,13 @@ class Heap {
     auto load_named_property(ObjectId id, const PropertyKey &key, Write &write,
                              NamedPropertyRead *path) const
         -> Result<Option<PropertyLookup>, HeapError> {
-        return inspect_property(id, key, PropertyQuery::ReadNamed,
-                                [&](auto &&value) -> Option<PropertyLookup> {
-                                    write(rstd::forward<decltype(value)>(value));
-                                    return None();
-                                },
-                                [](PropertyLookup lookup) {
-                                    return Some(rstd::move(lookup));
-                                },
-                                path);
+        return inspect_property(
+            id, key, PropertyQuery::ReadNamed,
+            [&](auto &&value) -> Option<PropertyLookup> {
+                write(rstd::forward<decltype(value)>(value));
+                return None();
+            },
+            [](PropertyLookup lookup) { return Some(rstd::move(lookup)); }, path);
     }
 
   public:
@@ -5464,7 +5462,9 @@ class Heap {
     }
 
     inline auto identity() const -> rstd::uint64_t { return storage_->id; }
-    inline auto collection_due() const -> bool { return storage_->bytes_until_collection == usize(); }
+    inline auto collection_due() const -> bool {
+        return storage_->bytes_until_collection == usize();
+    }
 
     void collect_if_needed() {
         if (collection_due())

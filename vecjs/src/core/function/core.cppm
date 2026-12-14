@@ -117,8 +117,7 @@ struct FunctionCode {
                  ConstructorKind constructor_kind = ConstructorKind::Base,
                  Option<Span> class_source = None(), JsString field_initializer_name = {},
                  PrivateEnvironment private_environment = {}, Option<RealmId> realm = None(),
-                 Option<ScriptOrModule> script_or_module = None(),
-                 Rc<ScriptBytecode> bytecode = {})
+                 Option<ScriptOrModule> script_or_module = None(), Rc<ScriptBytecode> bytecode = {})
         : script(rstd::move(script)), function(function), environment(environment),
           constructible(constructible), home_object(home_object),
           constructor_kind(constructor_kind), class_source(class_source),

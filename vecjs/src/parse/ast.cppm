@@ -335,7 +335,9 @@ class Script {
     auto expression(ExpressionId id) const -> const Expression & {
         return data_->expressions[id.index];
     }
-    auto has_expression(ExpressionId id) const -> bool { return id.index < data_->expressions.len(); }
+    auto has_expression(ExpressionId id) const -> bool {
+        return id.index < data_->expressions.len();
+    }
     auto identifier_name(ExpressionId id) const -> const JsString * {
         const auto &data = expression(id).data;
         return data.is_Identifier() ? &data.as_Identifier().name : nullptr;

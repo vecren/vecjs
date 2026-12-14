@@ -23,8 +23,7 @@ auto clz32(double value) -> double {
 }
 
 auto imul(double left, double right) -> double {
-    const auto product =
-        u32(number::to_uint32(left)).wrapping_mul(u32(number::to_uint32(right)));
+    const auto product = u32(number::to_uint32(left)).wrapping_mul(u32(number::to_uint32(right)));
     return number::int32_from_bits(product.to_primitive());
 }
 

@@ -88,8 +88,9 @@ class GlobalEnvironment {
     auto indexed_global_data(const JsString &name, Heap::DataRead &link) -> const Value * {
         if (const auto *value = object_.borrow(link))
             return value;
-        return heap_.borrow_own_ordinary_data_value(object_id(), name, global_data_slot(name),
-                                                    &link).unwrap();
+        return heap_
+            .borrow_own_ordinary_data_value(object_id(), name, global_data_slot(name), &link)
+            .unwrap();
     }
 
     auto has_var(const JsString &name) const -> bool {
@@ -147,16 +148,15 @@ class GlobalEnvironment {
             auto id = *current;
             if (scan)
                 ++scan->steps;
-            auto environment = heap_.lookup_environment_binding(id, name, scan && scan->linkable)
-                                   .unwrap();
+            auto environment =
+                heap_.lookup_environment_binding(id, name, scan && scan->linkable).unwrap();
             current = environment.outer;
             if (environment.object.is_none()) {
                 if (environment.binding.is_some()) {
                     if (scan)
                         scan->binding = environment.binding;
-                    return Ok(Some(ReferenceResult::Reference(
-                        Reference{ReferenceBase::Declarative(id, environment.binding), name,
-                                  strict})));
+                    return Ok(Some(ReferenceResult::Reference(Reference{
+                        ReferenceBase::Declarative(id, environment.binding), name, strict})));
                 }
                 continue;
             }
@@ -217,10 +217,9 @@ class GlobalEnvironment {
     }
 
     template <class Context, class Linked, class Resolved, class Global>
-    auto with_name_binding(Context &context, EnvironmentId start, const JsString &name,
-                           bool strict, Span span, Linked linked, Resolved resolved, Global global,
-                           EnvironmentLink *local = nullptr)
-        -> decltype(global()) {
+    auto with_name_binding(Context &context, EnvironmentId start, const JsString &name, bool strict,
+                           Span span, Linked linked, Resolved resolved, Global global,
+                           EnvironmentLink *local = nullptr) -> decltype(global()) {
         const auto scope = binding_scope(start);
         auto version = heap_.binding_layout_version();
         if (local && local->matches(scope)) {
@@ -231,8 +230,7 @@ class GlobalEnvironment {
         auto index = ((reinterpret_cast<rstd::size_t>(identity) >> 4) ^ start.slot.to_primitive()) %
                      binding_link_count;
         auto &link = binding_links_[index];
-        if (link.environment.matches(scope) &&
-            link.name.storage_identity() == identity) {
+        if (link.environment.matches(scope) && link.name.storage_identity() == identity) {
             if (local)
                 *local = link.environment;
             rstd_try(charge_lookup(context, span, link.environment.steps));
@@ -306,8 +304,8 @@ class GlobalEnvironment {
           lexical_(heap.make_environment().unwrap()) {}
     auto lexical() const -> EnvironmentId { return lexical_.value(); }
     template <class Update>
-    auto try_update_number(const EnvironmentId &start, const IndexedBinding &binding,
-                           Update update) -> bool {
+    auto try_update_number(const EnvironmentId &start, const IndexedBinding &binding, Update update)
+        -> bool {
         return try_update_in_scope(binding_scope(start), binding, update);
     }
 
@@ -408,16 +406,19 @@ class GlobalEnvironment {
     auto try_store_prepared(Context &context, const BindingTarget &target, const Value &value)
         -> bool {
         if (target.is_Declarative())
-            return heap_.write_direct_binding(target.as_Declarative().slot, value,
-                                              [] { return true; }).unwrap();
-        return heap_.write_direct_binding(Heap::GlobalBinding{object_, target.as_Global().slot},
-                                          value, [&] { return context.try_charge_fused_steps(2); })
+            return heap_
+                .write_direct_binding(target.as_Declarative().slot, value, [] { return true; })
+                .unwrap();
+        return heap_
+            .write_direct_binding(Heap::GlobalBinding{object_, target.as_Global().slot}, value,
+                                  [&] { return context.try_charge_fused_steps(2); })
             .unwrap();
     }
 
     template <class Context>
     auto resolve(Context &context, EnvironmentId start, const JsString &name, bool strict,
-                 Span span, IndexedBinding *indexed = nullptr) -> Result<ReferenceResult, Diagnostic> {
+                 Span span, IndexedBinding *indexed = nullptr)
+        -> Result<ReferenceResult, Diagnostic> {
         return with_name_binding(
             context, start, name, strict, span,
             [&](DeclarativeBindingSlot slot) -> Result<ReferenceResult, Diagnostic> {
@@ -439,9 +440,8 @@ class GlobalEnvironment {
                 }
                 if (slot.is_some()) {
                     rstd_try(context.tick(span));
-                    return Ok(ReferenceResult::Reference(
-                        Reference{ReferenceBase::ObjectEnvironment(object_id(), false, slot), name,
-                                  strict}));
+                    return Ok(ReferenceResult::Reference(Reference{
+                        ReferenceBase::ObjectEnvironment(object_id(), false, slot), name, strict}));
                 }
                 auto root = heap_.root(start).unwrap();
                 return resolve_global(context, name, strict, span);
@@ -463,8 +463,9 @@ class GlobalEnvironment {
             return Ok(heap_.get_access(object, reference.name).unwrap());
         }
         const auto &binding = reference.base.as_Declarative();
-        auto result = binding.slot.is_some() ? heap_.get_binding(*binding.slot, reference.name)
-                                             : heap_.get_binding(binding.environment, reference.name);
+        auto result = binding.slot.is_some()
+                          ? heap_.get_binding(*binding.slot, reference.name)
+                          : heap_.get_binding(binding.environment, reference.name);
         return rstd::move(result)
             .map([](Value value) { return PropertyRead::Value(rstd::move(value)); })
             .map_err([&](const EnvironmentError &error) { return failure(error, reference.name); });
@@ -560,7 +561,10 @@ class GlobalEnvironment {
             [&](ReferenceResult &result) {
                 return read_resolution(context, result, allow_unresolvable, receiver, span);
             },
-            [&] { return load_global(context, start, name, strict, allow_unresolvable, receiver, span); });
+            [&] {
+                return load_global(context, start, name, strict, allow_unresolvable, receiver,
+                                   span);
+            });
     }
 
     struct BorrowedBinding {
@@ -600,8 +604,8 @@ class GlobalEnvironment {
   public:
     template <class Context>
     auto load_binding(Context &context, EnvironmentId start, IndexedBinding &binding,
-                      const JsString &name, bool strict, bool allow_unresolvable, Value &destination,
-                      Value *receiver, Span span) -> Result<bool, Diagnostic> {
+                      const JsString &name, bool strict, bool allow_unresolvable,
+                      Value &destination, Value *receiver, Span span) -> Result<bool, Diagnostic> {
         auto write_outcome = [&](ValueResult result) {
             const bool abrupt = result.abrupt();
             destination = rstd::move(result).take_value();
@@ -612,7 +616,8 @@ class GlobalEnvironment {
             [&](DeclarativeBindingSlot slot) -> Result<bool, Diagnostic> {
                 auto result = heap_.get_binding(slot, name);
                 if (result.is_err()) {
-                    destination = context.binding_error(failure(result.unwrap_err(), name)).take_value();
+                    destination =
+                        context.binding_error(failure(result.unwrap_err(), name)).take_value();
                     return Ok(true);
                 }
                 if (receiver)
@@ -621,8 +626,8 @@ class GlobalEnvironment {
                 return Ok(false);
             },
             [&](ReferenceResult &resolved) -> Result<bool, Diagnostic> {
-                return Ok(write_outcome(
-                    rstd_try(read_resolution(context, resolved, allow_unresolvable, receiver, span))));
+                return Ok(write_outcome(rstd_try(
+                    read_resolution(context, resolved, allow_unresolvable, receiver, span))));
             },
             [&]() -> Result<bool, Diagnostic> {
                 if (const auto *value = indexed_global_data(name, binding.global_)) {
@@ -634,22 +639,24 @@ class GlobalEnvironment {
                 }
                 auto root = heap_.root(start).unwrap();
                 auto resolved = rstd_try(resolve_global(context, name, strict, span));
-                return Ok(write_outcome(
-                    rstd_try(read_resolution(context, resolved, allow_unresolvable, receiver, span))));
+                return Ok(write_outcome(rstd_try(
+                    read_resolution(context, resolved, allow_unresolvable, receiver, span))));
             },
             &binding.environment_);
     }
     template <class Context>
     auto load(Context &context, EnvironmentId start, const JsString &name, bool strict,
-              bool allow_unresolvable, Value *receiver, Span span) -> Result<Completion, Diagnostic> {
-        auto result = rstd_try(load_value(context, start, name, strict, allow_unresolvable, receiver, span));
+              bool allow_unresolvable, Value *receiver, Span span)
+        -> Result<Completion, Diagnostic> {
+        auto result =
+            rstd_try(load_value(context, start, name, strict, allow_unresolvable, receiver, span));
         return Ok(rstd::move(result).into_completion());
     }
+
   private:
     template <class Context, class Stored>
-    auto write_reference(Context &context, const Reference &reference, const Value &value, Span span,
-                         Stored finish)
-        -> Result<Completion, Diagnostic> {
+    auto write_reference(Context &context, const Reference &reference, const Value &value,
+                         Span span, Stored finish) -> Result<Completion, Diagnostic> {
         if (reference.base.is_Declarative() ||
             (reference.base.is_Unresolvable() && reference.strict)) {
             auto result = put(reference, value);
@@ -685,7 +692,8 @@ class GlobalEnvironment {
                 return Ok(context.binding_error(
                     {BindingFailureKind::ReferenceError, reference.name, "is not defined"_str}));
         }
-        auto result = rstd_try(context.set(object, PropertyKey(reference.name), value, object, span));
+        auto result =
+            rstd_try(context.set(object, PropertyKey(reference.name), value, object, span));
         if (result.abrupt())
             return Ok(rstd::move(result));
         return Ok(finish(result.value()->as_Boolean().value));
@@ -695,8 +703,9 @@ class GlobalEnvironment {
     template <class Context>
     auto put(Context &context, const Reference &reference, Value value, Span span)
         -> Result<Completion, Diagnostic> {
-        return write_reference(context, reference, value, span,
-                               [](bool stored) { return Completion::normal(Value::Boolean(stored)); });
+        return write_reference(context, reference, value, span, [](bool stored) {
+            return Completion::normal(Value::Boolean(stored));
+        });
     }
     template <class Context>
     auto store(Context &context, const Reference &reference, const Value &value, Span span)

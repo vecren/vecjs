@@ -162,8 +162,8 @@ class Frame {
         auto &saved = reference();
         if (saved.is_Binding()) {
             const auto &binding = saved.as_Binding();
-            saved = SavedReference::Full(context.materialize_binding(
-                binding.target, code_->binding_names()[binding.index]));
+            saved = SavedReference::Full(
+                context.materialize_binding(binding.target, code_->binding_names()[binding.index]));
         } else if (saved.is_Named()) {
             const auto &named = saved.as_Named();
             saved = SavedReference::Full(context.property_reference(
@@ -315,7 +315,8 @@ class Frame {
     void await_iterator(IteratorAwait action, Value value) {
         auto &state = continuation();
         state.iterator_await = Some(rstd::move(action));
-        state.suspension = Some(ExecutionSuspension{rstd::move(value), false, SuspensionKind::Await});
+        state.suspension =
+            Some(ExecutionSuspension{rstd::move(value), false, SuspensionKind::Await});
     }
 
     template <class Context>
@@ -397,8 +398,8 @@ class Frame {
         const bool prefix = (instruction.flags & 2u) != 0;
         auto &current = value_slot(stack_top_ - usize(1));
         if (current.is_Number()) {
-            auto next = Value::Number(operators::update_number(current.as_Number().value,
-                                                               increment));
+            auto next =
+                Value::Number(operators::update_number(current.as_Number().value, increment));
             auto stored = rstd_try(store_reference(context, next, span));
             if (stored.abrupt())
                 return Ok(rstd::move(stored));
@@ -1602,7 +1603,8 @@ class Frame {
                 }
                 if (instruction.op == Op::ResolveBindingUpdateDrop) {
                     const bool increment = (instructions[pc_].flags & 1u) != 0;
-                    auto update = [&context, increment](double &number, rstd::uint64_t lookup_steps) {
+                    auto update = [&context, increment](double &number,
+                                                        rstd::uint64_t lookup_steps) {
                         if (!context.try_charge_fused_steps(lookup_steps + 2))
                             return false;
                         number = operators::update_number(number, increment);
@@ -1847,8 +1849,8 @@ class Frame {
                     }
                 } else if (instruction.op == Op::LoadBindingNumber)
                     apply_number_constants(destination, cursor + 1);
-                stack_top_ += for_call && (!property || loaded == BindingLoad::Property)
-                                  ? usize(2) : usize(1);
+                stack_top_ += for_call && (!property || loaded == BindingLoad::Property) ? usize(2)
+                                                                                         : usize(1);
                 break;
             }
             case Op::ResolveProperty: {
@@ -1876,9 +1878,9 @@ class Frame {
             case Op::LoadProperty:
             case Op::LoadPropertyForCall: {
                 const bool for_call = instruction.op == Op::LoadPropertyForCall;
-                const bool thrown = rstd_try(context.load_property(
-                    value_slot(stack_top_ - usize(2)), value_slot(stack_top_ - usize(1)),
-                    span, for_call));
+                const bool thrown = rstd_try(
+                    context.load_property(value_slot(stack_top_ - usize(2)),
+                                          value_slot(stack_top_ - usize(1)), span, for_call));
                 if (!for_call || thrown)
                     drop();
                 if (thrown)
@@ -1888,9 +1890,9 @@ class Frame {
             case Op::LoadNamedProperty:
             case Op::LoadNamedPropertyForCall: {
                 const auto for_call = instruction.op == Op::LoadNamedPropertyForCall;
-                const bool thrown = rstd_try(context.load_named_property(
-                    value_slot(stack_top_ - usize(1)), *code_, argument,
-                    for_call ? &value_slot(stack_top_) : nullptr));
+                const bool thrown = rstd_try(
+                    context.load_named_property(value_slot(stack_top_ - usize(1)), *code_, argument,
+                                                for_call ? &value_slot(stack_top_) : nullptr));
                 if (thrown)
                     return Ok(Completion::throw_(pop()));
                 if (for_call)
@@ -2047,7 +2049,8 @@ class Frame {
                         const auto header = cursor[2].operand;
                         const auto *test = &instructions[header];
                         const auto *right = read_input(test[1]);
-                        // Count the jump, both loads and comparison. Drop and branch only cost steps.
+                        // Count the jump, both loads and comparison. Drop and branch only cost
+                        // steps.
                         if (right && right->is_Number() && context.try_charge_instructions(4, 2)) {
                             slot = next;
                             jump(context, header);

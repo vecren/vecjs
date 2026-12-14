@@ -14,8 +14,8 @@ export namespace vecjs {
 class ReferenceBase {
     RSTD_ENUM(ReferenceBase, (Unresolvable),
               (Declarative, (EnvironmentId environment; Option<DeclarativeBindingSlot> slot;)),
-              (ObjectEnvironment, (ObjectId object; bool with_environment{};
-                                   Option<OrdinaryDataSlot> slot;)),
+              (ObjectEnvironment,
+               (ObjectId object; bool with_environment{}; Option<OrdinaryDataSlot> slot;)),
               (Private, (Value base; PrivateName name;)),
               (Property, (Value base; Value key; bool super_reference{}; Value this_value;)))
 };

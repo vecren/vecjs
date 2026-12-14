@@ -99,9 +99,9 @@ class RootedExecutionContext {
     auto matches_ordinary_call(EnvironmentId lexical, RealmId realm, bool strict,
                                const PrivateEnvironment &private_environment,
                                const Option<ScriptOrModule> &script) const -> bool {
-        return realm_.is_some() && *realm_ == realm && strict_ == strict &&
-               variable_.is_none() && generator_kind_ == GeneratorKind::None &&
-               lexical_.value() == lexical && private_.same_identity(private_environment) &&
+        return realm_.is_some() && *realm_ == realm && strict_ == strict && variable_.is_none() &&
+               generator_kind_ == GeneratorKind::None && lexical_.value() == lexical &&
+               private_.same_identity(private_environment) &&
                active_script_.is_some() == script.is_some() &&
                (script.is_none() || active_script_->same_identity(*script));
     }

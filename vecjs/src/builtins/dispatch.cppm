@@ -59,11 +59,12 @@ inline auto accepts_primitive_constructor(NativeFunction function, const Value *
            (!first->is_Symbol() || (function == NativeFunction::String && !constructing));
 }
 
-inline void write_primitive_constructor(Value &result, NativeFunction function, const Value *first) {
+inline void write_primitive_constructor(Value &result, NativeFunction function,
+                                        const Value *first) {
     if (function == NativeFunction::Boolean) {
         result.replace_Boolean(first && first->to_boolean());
     } else if (function == NativeFunction::Number) {
-        result.replace_Number(!first ? 0.0
+        result.replace_Number(!first               ? 0.0
                               : first->is_BigInt() ? first->as_BigInt().value.to_double()
                                                    : coercion::primitive_number(*first));
     } else if (!first) {
@@ -558,7 +559,7 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
     if (function == NativeFunction::Boolean || function == NativeFunction::Number ||
         function == NativeFunction::String) {
         Value primitive;
-        const auto fallback = function == NativeFunction::Boolean ? PrototypeIntrinsic::Boolean
+        const auto fallback = function == NativeFunction::Boolean  ? PrototypeIntrinsic::Boolean
                               : function == NativeFunction::Number ? PrototypeIntrinsic::Number
                                                                    : PrototypeIntrinsic::String;
         auto *argument = args.is_empty() ? nullptr : &first;

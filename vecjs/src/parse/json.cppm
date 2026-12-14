@@ -48,8 +48,7 @@ class Parser {
     auto error(ErrorKind kind = ErrorKind::Invalid) const -> Error {
         return {kind, reader_.position()};
     }
-    template<class T>
-    auto read(Result<T, rstd::json::Error> result) -> Result<T, Error> {
+    template <class T> auto read(Result<T, rstd::json::Error> result) -> Result<T, Error> {
         return rstd::move(result).map_err([](rstd::json::Error failure) {
             return Error{failure.is_limit() ? ErrorKind::Limit : ErrorKind::Invalid,
                          failure.offset()};
@@ -98,7 +97,8 @@ class Parser {
             bool first = true;
             for (;;) {
                 auto key = rstd_try(read(reader_.next_object_key_units(first)));
-                if (key.is_none()) break;
+                if (key.is_none())
+                    break;
                 auto name = JsString::from_units(rstd::move(key).unwrap());
                 auto entry = rstd_try(value());
                 node.members.push(Member{rstd::move(name), entry});
@@ -109,7 +109,8 @@ class Parser {
         rstd::unreachable();
     }
     auto value() -> Result<usize, Error> {
-        if (depth_ >= 1024) return Err(error(ErrorKind::Limit));
+        if (depth_ >= 1024)
+            return Err(error(ErrorKind::Limit));
         ++depth_;
         auto result = read_value();
         --depth_;
@@ -117,8 +118,7 @@ class Parser {
     }
 
   public:
-    explicit Parser(const JsString &source)
-        : reader_(source.units(), {.max_depth = usize(1025)}) {}
+    explicit Parser(const JsString &source) : reader_(source.units(), {.max_depth = usize(1025)}) {}
     auto parse() -> Result<Document, Error> {
         auto root = rstd_try(value());
         rstd_try(read(reader_.finish()));

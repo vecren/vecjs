@@ -30,14 +30,35 @@ class Value {
   public:
     using Self = Value;
     static constexpr rstd::size_t rstd_enum_variant_count = 8;
-    enum class Tag : rstd::uint8_t { Undefined, Null, Boolean, Number, BigInt, String, Symbol, Object };
+    enum class Tag : rstd::uint8_t {
+        Undefined,
+        Null,
+        Boolean,
+        Number,
+        BigInt,
+        String,
+        Symbol,
+        Object
+    };
 
-    struct Boolean_payload { bool value; };
-    struct Number_payload { double value; };
-    struct BigInt_payload { JsBigInt value; };
-    struct String_payload { JsString value; };
-    struct Symbol_payload { JsSymbol value; };
-    struct Object_payload { ObjectId id; };
+    struct Boolean_payload {
+        bool value;
+    };
+    struct Number_payload {
+        double value;
+    };
+    struct BigInt_payload {
+        JsBigInt value;
+    };
+    struct String_payload {
+        JsString value;
+    };
+    struct Symbol_payload {
+        JsSymbol value;
+    };
+    struct Object_payload {
+        ObjectId id;
+    };
 
   private:
     union Immediate {
@@ -98,8 +119,7 @@ class Value {
         tag_ = other.tag_;
     }
 
-    template <class Other>
-    [[gnu::noinline]] constexpr void assign_with_ownership(Other &&other) {
+    template <class Other> [[gnu::noinline]] constexpr void assign_with_ownership(Other &&other) {
         if (this == &other)
             return;
         switch (other.tag()) {
@@ -129,11 +149,14 @@ class Value {
     }
 
     // Use Choice to express the public visitor constraints.
-    using ChoiceShape = rstd::Choice<
-        rstd::choice_case<Tag::Undefined, void>, rstd::choice_case<Tag::Null, void>,
-        rstd::choice_case<Tag::Boolean, Boolean_payload>, rstd::choice_case<Tag::Number, Number_payload>,
-        rstd::choice_case<Tag::BigInt, BigInt_payload>, rstd::choice_case<Tag::String, String_payload>,
-        rstd::choice_case<Tag::Symbol, Symbol_payload>, rstd::choice_case<Tag::Object, Object_payload>>;
+    using ChoiceShape =
+        rstd::Choice<rstd::choice_case<Tag::Undefined, void>, rstd::choice_case<Tag::Null, void>,
+                     rstd::choice_case<Tag::Boolean, Boolean_payload>,
+                     rstd::choice_case<Tag::Number, Number_payload>,
+                     rstd::choice_case<Tag::BigInt, BigInt_payload>,
+                     rstd::choice_case<Tag::String, String_payload>,
+                     rstd::choice_case<Tag::Symbol, Symbol_payload>,
+                     rstd::choice_case<Tag::Object, Object_payload>>;
 
     template <class Receiver, class Visitor>
     static constexpr decltype(auto) visit_payload(Receiver &&self, Visitor &&visitor) {
@@ -199,75 +222,74 @@ class Value {
         return static_cast<rstd::size_t>(tag());
     }
 
-#define VECJS_EMPTY_VALUE(Name)                                                                  \
-    [[nodiscard]] static constexpr auto Name() noexcept -> Value {                               \
-        Value result;                                                                            \
-        result.tag_ = encode(Tag::Name);                                                         \
-        return result;                                                                           \
-    }                                                                                            \
-    constexpr void replace_##Name() noexcept {                                                   \
-        release_owned_payload();                                                                 \
-        tag_ = encode(Tag::Name);                                                                \
-    }                                                                                            \
-    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool {                            \
-        return tag_ == encode(Tag::Name);                                                        \
-    }                                                                                            \
-    struct Name##_variant {                                                                      \
-        using payload_type = void;                                                               \
-        static constexpr char name[] = #Name;                                                    \
-        static constexpr auto matches(const Value &value) noexcept -> bool {                     \
-            return value.is_##Name();                                                            \
-        }                                                                                        \
-        static constexpr auto make() noexcept -> Value { return Value::Name(); }                 \
+#define VECJS_EMPTY_VALUE(Name)                                                                    \
+    [[nodiscard]] static constexpr auto Name() noexcept -> Value {                                 \
+        Value result;                                                                              \
+        result.tag_ = encode(Tag::Name);                                                           \
+        return result;                                                                             \
+    }                                                                                              \
+    constexpr void replace_##Name() noexcept {                                                     \
+        release_owned_payload();                                                                   \
+        tag_ = encode(Tag::Name);                                                                  \
+    }                                                                                              \
+    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool {                              \
+        return tag_ == encode(Tag::Name);                                                          \
+    }                                                                                              \
+    struct Name##_variant {                                                                        \
+        using payload_type = void;                                                                 \
+        static constexpr char name[] = #Name;                                                      \
+        static constexpr auto matches(const Value &value) noexcept -> bool {                       \
+            return value.is_##Name();                                                              \
+        }                                                                                          \
+        static constexpr auto make() noexcept -> Value { return Value::Name(); }                   \
     };
 
-#define VECJS_PAYLOAD_VALUE(Name, Member)                                                         \
-    template <class... Args>                                                                     \
-        requires rstd::mtp::init<Name##_payload, Args...>                                         \
-    [[nodiscard]] static constexpr auto Name(Args &&...args)                                      \
-        noexcept(rstd::mtp::noex_init_v<Name##_payload, Args...>) -> Value {                       \
-        Value result;                                                                            \
+#define VECJS_PAYLOAD_VALUE(Name, Member)                                                          \
+    template <class... Args>                                                                       \
+        requires rstd::mtp::init<Name##_payload, Args...>                                          \
+    [[nodiscard]] static constexpr auto Name(Args &&...args) noexcept(                             \
+        rstd::mtp::noex_init_v<Name##_payload, Args...>) -> Value {                                \
+        Value result;                                                                              \
         rstd::construct_at(&result.payload_.Member, rstd::forward<Args>(args)...);                 \
-        result.tag_ = encode(Tag::Name);                                                         \
-        return result;                                                                           \
-    }                                                                                            \
-    template <class... Args>                                                                     \
-        requires rstd::mtp::init<Name##_payload, Args...>                                         \
-    constexpr void replace_##Name(Args &&...args)                                                \
-        noexcept(rstd::mtp::noex_init_v<Name##_payload, Args...>) {                                \
-        replace_payload(&payload_.Member, Tag::Name,                                             \
-                        Name##_payload(rstd::forward<Args>(args)...));                           \
-    }                                                                                            \
-    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool {                            \
-        return tag_ == encode(Tag::Name);                                                        \
-    }                                                                                            \
-    [[nodiscard]] constexpr auto as_##Name() & noexcept -> Name##_payload & {                    \
-        rstd_assert(is_##Name());                                                                \
-        return payload_.Member;                                                                  \
-    }                                                                                            \
-    [[nodiscard]] constexpr auto as_##Name() const & noexcept -> const Name##_payload & {        \
-        rstd_assert(is_##Name());                                                                \
-        return payload_.Member;                                                                  \
-    }                                                                                            \
-    [[nodiscard]] constexpr auto as_##Name() && noexcept -> Name##_payload && {                  \
-        return rstd::move(as_##Name());                                                           \
-    }                                                                                            \
-    [[nodiscard]] constexpr auto as_##Name() const && noexcept -> const Name##_payload && {      \
-        return static_cast<const Name##_payload &&>(as_##Name());                                 \
-    }                                                                                            \
-    struct Name##_variant {                                                                      \
-        using payload_type = Name##_payload;                                                      \
-        static constexpr char name[] = #Name;                                                    \
-        static constexpr auto matches(const Value &value) noexcept -> bool {                     \
-            return value.is_##Name();                                                            \
-        }                                                                                        \
-        template <class... Args>                                                                  \
-        static constexpr auto make(Args &&...args) -> Value {                                     \
+        result.tag_ = encode(Tag::Name);                                                           \
+        return result;                                                                             \
+    }                                                                                              \
+    template <class... Args>                                                                       \
+        requires rstd::mtp::init<Name##_payload, Args...>                                          \
+    constexpr void replace_##Name(Args &&...args) noexcept(                                        \
+        rstd::mtp::noex_init_v<Name##_payload, Args...>) {                                         \
+        replace_payload(&payload_.Member, Tag::Name,                                               \
+                        Name##_payload(rstd::forward<Args>(args)...));                             \
+    }                                                                                              \
+    [[nodiscard]] constexpr auto is_##Name() const noexcept -> bool {                              \
+        return tag_ == encode(Tag::Name);                                                          \
+    }                                                                                              \
+    [[nodiscard]] constexpr auto as_##Name() & noexcept -> Name##_payload & {                      \
+        rstd_assert(is_##Name());                                                                  \
+        return payload_.Member;                                                                    \
+    }                                                                                              \
+    [[nodiscard]] constexpr auto as_##Name() const & noexcept -> const Name##_payload & {          \
+        rstd_assert(is_##Name());                                                                  \
+        return payload_.Member;                                                                    \
+    }                                                                                              \
+    [[nodiscard]] constexpr auto as_##Name() && noexcept -> Name##_payload && {                    \
+        return rstd::move(as_##Name());                                                            \
+    }                                                                                              \
+    [[nodiscard]] constexpr auto as_##Name() const && noexcept -> const Name##_payload && {        \
+        return static_cast<const Name##_payload &&>(as_##Name());                                  \
+    }                                                                                              \
+    struct Name##_variant {                                                                        \
+        using payload_type = Name##_payload;                                                       \
+        static constexpr char name[] = #Name;                                                      \
+        static constexpr auto matches(const Value &value) noexcept -> bool {                       \
+            return value.is_##Name();                                                              \
+        }                                                                                          \
+        template <class... Args> static constexpr auto make(Args &&...args) -> Value {             \
             return Value::Name(rstd::forward<Args>(args)...);                                      \
-        }                                                                                        \
-        static constexpr auto get(const Value &value) -> const payload_type & {                   \
-            return value.as_##Name();                                                            \
-        }                                                                                        \
+        }                                                                                          \
+        static constexpr auto get(const Value &value) -> const payload_type & {                    \
+            return value.as_##Name();                                                              \
+        }                                                                                          \
     };
 
     VECJS_EMPTY_VALUE(Undefined)
@@ -282,17 +304,18 @@ class Value {
 #undef VECJS_EMPTY_VALUE
 #undef VECJS_PAYLOAD_VALUE
 
-    using Variants = rstd::VariantList<Undefined_variant, Null_variant, Boolean_variant, Number_variant,
-                                      BigInt_variant, String_variant, Symbol_variant, Object_variant>;
+    using Variants =
+        rstd::VariantList<Undefined_variant, Null_variant, Boolean_variant, Number_variant,
+                          BigInt_variant, String_variant, Symbol_variant, Object_variant>;
 
-#define VECJS_VALUE_VISIT(Method, Qualifier, Shape, Receiver)                                    \
-    template <class Visitor>                                                                   \
-        requires requires(Shape shape, Visitor &&visitor) {                                    \
-            rstd::forward<Shape>(shape).Method(rstd::forward<Visitor>(visitor));                  \
-        }                                                                                      \
-    constexpr decltype(auto) Method(Visitor &&visitor) Qualifier noexcept(                      \
-        noexcept(rstd::mtp::declval<Shape>().Method(rstd::forward<Visitor>(visitor)))) {          \
-        return visit_payload(Receiver, rstd::forward<Visitor>(visitor));                        \
+#define VECJS_VALUE_VISIT(Method, Qualifier, Shape, Receiver)                                      \
+    template <class Visitor>                                                                       \
+        requires requires(Shape shape, Visitor &&visitor) {                                        \
+            rstd::forward<Shape>(shape).Method(rstd::forward<Visitor>(visitor));                   \
+        }                                                                                          \
+    constexpr decltype(auto) Method(Visitor &&visitor) Qualifier noexcept(                         \
+        noexcept(rstd::mtp::declval<Shape>().Method(rstd::forward<Visitor>(visitor)))) {           \
+        return visit_payload(Receiver, rstd::forward<Visitor>(visitor));                           \
     }
 
     VECJS_VALUE_VISIT(visit, &, ChoiceShape &, *this)

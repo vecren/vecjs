@@ -19,7 +19,8 @@ enum class NormalizationForm { NFC, NFD, NFKC, NFKD };
 class JsString {
     class ShortUnits {
         friend class JsString;
-        static constexpr rstd::size_t capacity = (sizeof(Vec<u16>) - sizeof(unsigned)) / sizeof(u16);
+        static constexpr rstd::size_t capacity =
+            (sizeof(Vec<u16>) - sizeof(unsigned)) / sizeof(u16);
         unsigned length;
         u16 data[capacity];
 
@@ -39,9 +40,7 @@ class JsString {
       public:
         ShortUnits() : length(0) {}
 
-        auto view() const -> slice<u16> {
-            return slice<u16>::from_raw_parts(data, usize(length));
-        }
+        auto view() const -> slice<u16> { return slice<u16>::from_raw_parts(data, usize(length)); }
         void push(u16 unit) {
             rstd_assert(length < capacity);
             data[length++] = unit;
@@ -116,8 +115,8 @@ class JsString {
     }
     static auto from_buffer(Vec<u16> units) -> JsString {
         JsString result;
-        result.units_ = make_rc<Storage, rstd::rc::StoragePolicy::Embed>(
-            Storage::Buffer(rstd::move(units)));
+        result.units_ =
+            make_rc<Storage, rstd::rc::StoragePolicy::Embed>(Storage::Buffer(rstd::move(units)));
         return result;
     }
     static auto concat_units(slice<u16> prefix, slice<u16> suffix) -> JsString {
@@ -213,18 +212,23 @@ class JsString {
         Vec<u16> units;
         usize offset{};
         while (offset < bytes.len()) {
-            auto remaining = slice<u8>::from_raw_parts(bytes.as_raw_ptr() + offset.to_primitive(), bytes.len() - offset);
+            auto remaining = slice<u8>::from_raw_parts(bytes.as_raw_ptr() + offset.to_primitive(),
+                                                       bytes.len() - offset);
             auto parsed = rstd::str_::from_utf8(remaining);
             auto valid = parsed.is_ok() ? remaining.len() : parsed.unwrap_err().valid_up_to();
-            auto prefix = parsed.is_ok() ? parsed.unwrap() : rstd::str_::from_utf8(
-                slice<u8>::from_raw_parts(remaining.as_raw_ptr(), valid)).unwrap();
+            auto prefix = parsed.is_ok() ? parsed.unwrap()
+                                         : rstd::str_::from_utf8(slice<u8>::from_raw_parts(
+                                                                     remaining.as_raw_ptr(), valid))
+                                               .unwrap();
             for (auto cp : prefix.chars())
                 append_code_point(units, cp.to_primitive());
             offset += valid;
-            if (parsed.is_ok()) break;
+            if (parsed.is_ok())
+                break;
             units.push(u16(0xfffd));
             auto length = parsed.unwrap_err().error_len();
-            if (length.is_none()) break;
+            if (length.is_none())
+                break;
             offset += usize(length->to_primitive());
         }
         return from_units(rstd::move(units));
@@ -305,8 +309,8 @@ class JsString {
             points.push(unsigned(cp));
             index += usize(cp > 0xffff ? 2 : 1);
         }
-        auto mapped = liunicode::convert_case(
-                          points.as_slice(), lower ? liunicode::Case::Lower : liunicode::Case::Upper)
+        auto mapped = liunicode::convert_case(points.as_slice(), lower ? liunicode::Case::Lower
+                                                                       : liunicode::Case::Upper)
                           .unwrap();
         Vec<u16> output;
         output.reserve(length());
