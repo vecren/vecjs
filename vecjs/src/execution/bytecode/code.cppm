@@ -127,6 +127,7 @@ enum class Op {
     LoadSlotProperty,
     AdvanceIteration,
     LoadBindingReference,
+    LoadParameterBinding,
 };
 
 struct Instruction {
@@ -146,6 +147,7 @@ struct Operation {
     static constexpr unsigned binding_store_loop = 8;
     static constexpr unsigned accumulation_loop = 4;
     static constexpr unsigned reuse_iteration = 1;
+    static constexpr unsigned advance_binding = 1;
 
     static constexpr unsigned repeated_binary_call = 1;
     static constexpr unsigned unary_call = 2;
@@ -352,9 +354,10 @@ constexpr InstructionInfo instruction_info[] = {
     {"AdvanceIteration"_str, Operand::Scope, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"LoadBindingReference"_str, Operand::Binding, usize(0), usize(1), InstructionInfo::Flow::Next,
      usize(0), usize(1)},
+    {"LoadParameterBinding"_str, Operand::Slot, usize(0), usize(1)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::LoadBindingReference) + 1);
+              static_cast<unsigned>(Op::LoadParameterBinding) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -509,7 +512,8 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     case Operand::ArrayLength:
         return operand <= usize(u32::MAX.to_primitive());
     case Operand::Slot:
-        return operand < slots.len();
+        return operand < slots.len() && (instruction.op != Op::LoadParameterBinding ||
+                                         slots[operand].kind == SlotKind::Parameter);
     case Operand::LexicalSlot:
         return operand < slots.len() && has_lexical_slot(slots[operand].kind);
     case Operand::UpdateSlot:
@@ -777,9 +781,12 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         if (instruction.span.begin > instruction.span.end ||
             instruction.span.end > source.text().length())
             return Err(invalid(source, {}, "invalid bytecode source span"_str));
-        if (static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::ResolveBinding) ||
-            !is_valid_operand(instruction, slots, constants, named_properties.len(),
-                              binding_names, instructions.len(), iterator_slots, script))
+        const bool parameter_load =
+            instruction.op == Op::LoadParameterBinding && suspension == SuspensionMode::Yield;
+        if ((!parameter_load &&
+             static_cast<unsigned>(instruction.op) > static_cast<unsigned>(Op::ResolveBinding)) ||
+            !is_valid_operand(instruction, slots, constants, named_properties.len(), binding_names,
+                              instructions.len(), iterator_slots, script))
             return Err(invalid(source, instruction.span, "invalid bytecode instruction"_str));
         // Only the parameter prefix before the first writable slot may alias caller storage.
         if ((instruction.op == Op::StoreSlot || instruction.op == Op::UpdateSlot) &&
@@ -1205,9 +1212,9 @@ auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script)
     }
 }
 
-auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
-                  slice<Slot> slots, slice<Value> constants,
-                  slice<NamedProperty> properties) -> void {
+auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, slice<Slot> slots,
+                  slice<Value> constants, slice<NamedProperty> properties,
+                  Vec<Rc<LiteralLayout>> &layouts) -> void {
     const auto length = instructions.len();
     auto boundary = branch_targets(instructions.as_slice());
     for (const auto &handler : table.entries) {
@@ -1243,17 +1250,30 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
                 ++first.flags;
             }
             // Bound duplicate checks and preallocation for large literals.
-            if (first.flags > 1 && first.flags <= 8) {
+            if (first.flags > 1 && first.flags <= LiteralLayout::limit) {
+                auto names = Vec<JsString>::with_capacity(usize(first.flags));
                 for (auto key = pc + usize(1); key < pc + usize(4 * first.flags); key += usize(4)) {
                     const auto &name = constants[instructions[key].operand].as_String().value;
-                    auto prior = pc + usize(1);
-                    while (prior < key &&
-                           constants[instructions[prior].operand].as_String().value != name)
-                        prior += usize(4);
-                    if (prior < key)
+                    usize prior{};
+                    while (prior < names.len() && names[prior] != name)
+                        ++prior;
+                    if (prior < names.len())
                         break;
+                    names.emplace_back(name);
                     instructions[key + usize(3)].flags = Operation::initial_field;
                 }
+                if (names.len() == usize(first.flags)) {
+                    layouts.push(make_rc<LiteralLayout>(rstd::move(names)));
+                    instructions[pc + usize(4)].operand = layouts.len();
+                }
+            }
+            if (first.flags && first.flags <= LiteralLayout::limit) {
+                const auto next = pc + usize(1 + 4 * first.flags);
+                if (next < length && adjacent(next) && instructions[next].op == Op::Call &&
+                    !instructions[next].flags &&
+                    (first.flags == 1 ||
+                     instructions[next - usize(1)].flags == Operation::initial_field))
+                    first.operand = instructions[next].operand;
             }
             continue;
         case Op::LoadSlot:
@@ -1351,12 +1371,6 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
                                  instructions[pc - usize(3)].op == Op::LoadBindingMethod);
             if (callee.op == Op::LoadBindingForCall && direct)
                 callee.flags = Operation::unary_call;
-            if (direct && callee.op == Op::Constant && constants[callee.operand].is_Undefined() &&
-                pc >= usize(3) && adjacent(pc - usize(2))) {
-                auto &source = instructions[pc - usize(3)];
-                if (source.op == Op::LoadSlot)
-                    source.op = Op::LoadSlotCall;
-            }
             if (method && (direct || argument == Op::LoadBinding)) {
                 const auto next = pc + usize(1);
                 const bool add =
@@ -1377,19 +1391,21 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
             if (from.is_some() != to.is_some() || (from.is_some() && *from != *to) ||
                 table.cleanup(pc) != table.cleanup(target))
                 continue;
-            if (test.op == Op::LoadBinding && pc - target >= usize(8)) {
+            if (test.op == Op::LoadBinding && pc - target >= usize(7)) {
                 auto &iteration = instructions[pc - usize(4)];
-                const auto &binding = instructions[pc - usize(3)];
+                auto &binding = instructions[pc - usize(3)];
                 const auto &limit = instructions[target + usize(1)];
+                if (binding.op != Op::ResolveBindingUpdateDrop || binding.operand != test.operand ||
+                    test.scope_depth != binding.scope_depth || limit.op != Op::Constant ||
+                    !constants[limit.operand].is_Number() ||
+                    instructions[target + usize(2)].op != Op::CompareJumpIfFalse ||
+                    !adjacent(target + usize(1)) || !adjacent(target + usize(2)))
+                    continue;
                 if (iteration.op == Op::NextIteration &&
-                    iteration.flags == Operation::reuse_iteration &&
-                    binding.op == Op::ResolveBindingUpdateDrop && binding.operand == test.operand &&
-                    test.scope_depth == binding.scope_depth && limit.op == Op::Constant &&
-                    constants[limit.operand].is_Number() &&
-                    instructions[target + usize(2)].op == Op::CompareJumpIfFalse &&
-                    adjacent(pc - usize(3)) && adjacent(target + usize(1)) &&
-                    adjacent(target + usize(2)))
+                    iteration.flags == Operation::reuse_iteration && adjacent(pc - usize(3)))
                     iteration.op = Op::AdvanceIteration;
+                else
+                    binding.flags = Operation::advance_binding;
                 continue;
             }
             if (update.op != Op::UpdateSlotDrop || test.op != Op::CompareSlotJumpIfFalse ||
@@ -1483,16 +1499,31 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table,
         if (!first.flags)
             continue;
         base.op = base.op == Op::LoadSlot ? Op::LoadSlotNumber : Op::LoadBindingNumber;
-        if (base.op != Op::LoadSlotNumber || pc < usize(3) || next >= length ||
-            !adjacent(pc - usize(1)) || !adjacent(pc - usize(2)) || !adjacent(next))
+    }
+    for (usize pc{}; pc + usize(3) < length; ++pc) {
+        auto &callee = instructions[pc];
+        const auto &receiver = instructions[pc + usize(1)];
+        if (callee.op != Op::LoadSlot || receiver.op != Op::Constant ||
+            !constants[receiver.operand].is_Undefined() || !adjacent(pc + usize(1)))
             continue;
-        auto &callee = instructions[pc - usize(3)];
-        const auto &receiver = instructions[pc - usize(2)];
-        const auto &call = instructions[next];
-        if (callee.op == Op::LoadSlot && receiver.op == Op::Constant &&
-            constants[receiver.operand].is_Undefined() && call.op == Op::Call &&
-            call.operand == usize(1) && !call.flags)
-            callee.op = Op::LoadSlotCall;
+        auto next = pc + usize(2);
+        for (unsigned argc = 1; argc <= 2; ++argc) {
+            if (next >= length || !adjacent(next))
+                break;
+            const auto input = instructions[next++].op;
+            if (input == Op::LoadSlotNumber)
+                next += usize(instructions[next].flags);
+            else if (input != Op::LoadSlot && input != Op::Constant)
+                break;
+            if (next >= length || !adjacent(next))
+                break;
+            const auto &call = instructions[next];
+            if (call.op == Op::Call && !call.flags && call.operand == usize(argc)) {
+                callee.op = Op::LoadSlotCall;
+                callee.flags = argc;
+                break;
+            }
+        }
     }
     mark_repeated_calls(instructions, constants, properties, boundary.as_slice());
     for (usize pc(1); pc < length; ++pc) {
@@ -1554,9 +1585,13 @@ class Code {
     Vec<Value> constants_;
     Vec<NamedProperty> named_properties_;
     Vec<JsString> binding_names_;
+    Vec<Rc<LiteralLayout>> literal_layouts_;
     Vec<Slot> slots_;
     FrameLayout layout_;
     bool needs_function_environment_;
+    // A slot layout alone cannot prove the function's scope and receiver are unobservable.
+    friend class BodyCompiler;
+    bool stores_generator_parameters_{};
     HandlerTable handler_table_;
     SuspensionMode suspension_;
     usize iterator_slots_;
@@ -1571,6 +1606,8 @@ class Code {
         Binary,
         BinaryParameters,
         NumberChain,
+        Arithmetic,
+        CallArithmetic,
         Conditional
     };
     struct ReturnPath {
@@ -1659,6 +1696,49 @@ class Code {
         result.source = source.operand;
     }
 
+    void classify_arithmetic(usize first) {
+        const auto &input = operations_[first];
+        auto pc = first + usize(1);
+        auto parameter = [](Op op) { return op == Op::LoadSlot || op == Op::LoadSlotNumber; };
+        if (input.operand >= parameter_count())
+            return;
+        const bool call = input.op == Op::LoadSlotCall && input.flags == 1;
+        if (call) {
+            if (operations_.len() - pc < usize(4) ||
+                operations_[pc + usize(1)].op != Op::LoadSlot ||
+                operations_[pc + usize(1)].operand >= parameter_count() ||
+                operations_[pc + usize(2)].op != Op::Call)
+                return;
+            pc += usize(3);
+        } else if (!parameter(input.op))
+            return;
+        auto next_local = parameter_count();
+        while (pc + usize(1) < operations_.len()) {
+            const auto &source = operations_[pc];
+            const auto &op = operations_[pc + usize(1)];
+            if (source.op == Op::InitSlot && parameter(op.op) && op.operand == source.operand &&
+                op.operand >= next_local && has_lexical_slot(slots_[op.operand].kind)) {
+                // The temporary is initialized once and immediately becomes the accumulator.
+                next_local = op.operand + usize(1);
+            } else {
+                if ((op.op != Op::Binary && op.op != Op::BinaryInt32) || is_comparison(op.operand))
+                    break;
+                if (source.op == Op::BinaryConstant) {
+                    if (!constants_[source.operand].is_Number())
+                        return;
+                } else if (source.op != Op::LoadSlot || source.operand >= parameter_count())
+                    return;
+            }
+            pc += usize(2);
+        }
+        if (pc >= operations_.len() || operations_[pc].op != Op::Return)
+            return;
+        return_path_.kind = call ? ReturnKind::CallArithmetic : ReturnKind::Arithmetic;
+        return_path_.source = first;
+        return_path_.right = pc;
+        return_path_.instructions = pc + usize(1);
+    }
+
     void classify_return() {
         if (suspension_ != SuspensionMode::None || !handlers().is_empty())
             return;
@@ -1680,6 +1760,8 @@ class Code {
         const auto &test = operations_[pc];
         if (test.op != Op::CompareSlotJumpIfFalse) {
             classify_path(return_path_, pc, pc);
+            if (return_path_.kind == ReturnKind::None)
+                classify_arithmetic(pc);
             return;
         }
         if (test.operand >= parameter_count() || operations_.len() - pc < usize(4))
@@ -1757,17 +1839,33 @@ class Code {
         if (optimize && layout.has_iterations &&
             (suspension == SuspensionMode::None || suspension == SuspensionMode::Yield))
             mark_local_iterations(instructions, *parsed);
+        Vec<Rc<LiteralLayout>> layouts;
         if (optimize)
             mark_fusions(instructions, handler_table, slots.as_slice(), constants.as_slice(),
-                         named_properties.as_slice());
+                         named_properties.as_slice(), layouts);
         auto code = make_rc<Code>(Verified{}, rstd::move(source), rstd::move(instructions),
                                   rstd::move(constants), rstd::move(slots), layout,
                                   needs_function_environment, rstd::move(handler_table), suspension,
                                   iterator_slots, rstd::move(script), rstd::move(named_properties),
                                   rstd::move(binding_names));
+        code.get()->literal_layouts_ = rstd::move(layouts);
         if (optimize)
             code.get()->classify_return();
         return Ok(rstd::move(code));
+    }
+
+    template <class Context>
+    auto try_forward_numeric_leaf(Context &context, rstd::uint64_t steps) const -> bool {
+        const auto &path = return_path_;
+        if (path.kind == ReturnKind::Arithmetic)
+            return try_forward_arithmetic(context, path, steps);
+        if (path.kind == ReturnKind::NumberChain &&
+            !is_comparison(operations_[path.instructions - usize(2)].operand))
+            return try_forward_numbers(context, path, steps);
+        if (path.kind == ReturnKind::BinaryParameters &&
+            !is_comparison(usize(static_cast<unsigned>(path.operation))))
+            return try_forward_expression(context, path, steps);
+        return false;
     }
 
     inline auto can_forward_return() const -> bool {
@@ -1785,6 +1883,14 @@ class Code {
     template <class Read> inline auto try_forward_binding(Read read) const -> bool {
         return return_path_.kind == ReturnKind::Binding &&
                read(binding_names_[return_path_.source], return_path_.instructions.to_primitive());
+    }
+
+    template <class Read> auto try_forward_argument_field(usize argument, Read read) const -> bool {
+        if (return_path_.kind != ReturnKind::Field ||
+            operations_[return_path_.source].operand != argument)
+            return false;
+        const auto index = operations_[return_path_.source + usize(1)].operand;
+        return read(named_property(index).key, return_path_.instructions.to_primitive());
     }
 
     template <class Context>
@@ -1833,6 +1939,43 @@ class Code {
     }
 
     template <class Context>
+    [[gnu::noinline]] auto try_forward_arithmetic(Context &context, const ReturnPath &path,
+                                                  rstd::uint64_t steps) const -> bool {
+        const auto args = context.arguments;
+        const auto *input = &operations_[path.source];
+        if (input->operand >= args.len())
+            return false;
+        const auto &left = args[input->operand];
+        const auto *end = &operations_[path.right];
+        const auto *first = input + 1 + (path.kind == ReturnKind::CallArithmetic ? 3 : 0);
+        for (auto *source = first; source < end; source += 2) {
+            if (source->op == Op::LoadSlot &&
+                (source->operand >= args.len() || !args[source->operand].is_Number()))
+                return false;
+        }
+        const auto count = path.instructions.to_primitive();
+        if (path.kind == ReturnKind::CallArithmetic) {
+            if (input[2].operand >= args.len() ||
+                !context.return_call(left, constants_[input[1].operand], args[input[2].operand],
+                                     count, steps))
+                return false;
+        } else {
+            if (!left.is_Number() || !context.charge_return(steps, count))
+                return false;
+            context.callee.replace_Number(left.as_Number().value);
+        }
+        for (auto *source = first; source < end; source += 2) {
+            if (source->op == Op::InitSlot)
+                continue;
+            const auto &right =
+                source->op == Op::LoadSlot ? args[source->operand] : constants_[source->operand];
+            context.return_number_binary(static_cast<Punctuator>(source[1].operand.to_primitive()),
+                                         context.callee.as_Number().value, right.as_Number().value);
+        }
+        return true;
+    }
+
+    template <class Context>
     [[gnu::noinline]] auto try_forward_numbers(Context &context, const ReturnPath &path,
                                                rstd::uint64_t steps) const -> bool {
         const auto slot = operations_[path.source].operand;
@@ -1847,6 +1990,8 @@ class Code {
     template <class Context>
     auto try_forward_expression(Context &context, const ReturnPath &path,
                                 rstd::uint64_t steps) const -> bool {
+        if (path.kind == ReturnKind::Arithmetic || path.kind == ReturnKind::CallArithmetic)
+            return try_forward_arithmetic(context, path, steps);
         if (path.kind == ReturnKind::NumberChain)
             return try_forward_numbers(context, path, steps);
         const auto count = path.instructions.to_primitive();
@@ -1923,6 +2068,7 @@ class Code {
                script_.is_none() && handler_table_.entries.is_empty();
     }
     inline auto parameter_count() const -> usize { return layout_.parameters; }
+    auto stores_generator_parameters() const -> bool { return stores_generator_parameters_; }
     inline auto read_only_parameters() const -> usize { return layout_.read_only_parameters; }
     auto has_lexical_slots() const -> bool { return layout_.lexical_slots; }
     auto max_stack() const -> usize { return layout_.maximum.values; }

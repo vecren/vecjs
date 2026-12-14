@@ -435,7 +435,7 @@ class Frame {
                 }
                 if (instruction.flags == Operation::store_named_constant) {
                     const auto &value = code_->constants()[code_->operations()[pc_].operand];
-                    if (context.try_store_property(id, property.key, value, 2)) {
+                    if (context.try_store_named_property(id, *code_, argument, value, 2)) {
                         const bool discard =
                             code_->operations()[pc_ + usize(1)].op == Op::StoreReferenceDrop;
                         pc_ += usize(2);
@@ -579,28 +579,85 @@ class Frame {
             break;
         }
         case Op::CreateObject: {
+            auto read_field = [&](const Operation &source, rstd::uint64_t &steps) -> const Value * {
+                if (source.op == Op::Constant)
+                    return &code_->constants()[source.operand];
+                if (source.op == Op::LoadSlot)
+                    return slot_input(source.operand,
+                                      initialized_.is_empty() ? nullptr : initialized_.data(),
+                                      values_.data());
+                const auto linked = context.borrow_binding(*code_, source.operand);
+                if (!linked.value || linked.steps > ~rstd::uint64_t(0) - steps)
+                    return nullptr;
+                steps += linked.steps;
+                return linked.value;
+            };
+            if (argument != usize()) {
+                const auto start = stack_top_ - argument - usize(1);
+                const auto count = 4 * instruction.flags + 1;
+                auto project = [&](const JsString &name, rstd::uint64_t &steps) -> const Value * {
+                    const Value *result = nullptr;
+                    const auto *fields = &code_->operations()[pc_];
+                    for (unsigned i = 0; i < instruction.flags; ++i) {
+                        const auto *field = fields + 4 * i;
+                        const auto *value = read_field(field[2], steps);
+                        if (!value)
+                            return nullptr;
+                        if (code_->constants()[field->operand].as_String().value == name)
+                            result = value;
+                    }
+                    return result;
+                };
+                if (context.try_literal_call(value_slot(start), value_slot(start + usize(1)),
+                                             argument - usize(1), count, project)) {
+                    pc_ += usize(count);
+                    truncate_stack(start + usize(1));
+                    break;
+                }
+            }
             auto &object = value_slot(stack_top_++);
+            if (instruction.flags == 1) {
+                const auto *field = &code_->operations()[pc_];
+                rstd::uint64_t steps{};
+                const auto *value = read_field(field[2], steps);
+                if (value && context.try_charge_instructions(4, steps)) {
+                    const auto &name = code_->constants()[field->operand].as_String().value;
+                    context.make_single(object, name, *value);
+                    pc_ += usize(4);
+                } else {
+                    context.make_object(object);
+                }
+                break;
+            }
             context.make_object(object);
+            if (instruction.flags > 1) {
+                const auto layout = code_->operations()[pc_ + usize(3)].operand;
+                if (layout != usize()) {
+                    const Value *values[LiteralLayout::limit];
+                    unsigned count{};
+                    for (; count < instruction.flags; ++count) {
+                        rstd::uint64_t steps{};
+                        const auto &source = code_->operations()[pc_ + usize(2)];
+                        values[count] = read_field(source, steps);
+                        if (!values[count] || !context.try_charge_instructions(4, steps))
+                            break;
+                        pc_ += usize(4);
+                    }
+                    if (count)
+                        context.define_initial_fields(
+                            object, code_->literal_layouts_[layout - usize(1)],
+                            slice<const Value *>::from_raw_parts(values, usize(count)));
+                    break;
+                }
+            }
             for (auto remaining = instruction.flags; remaining; --remaining) {
                 const auto *field = &code_->operations()[pc_];
-                const auto &source = field[2];
-                const Value *value;
                 rstd::uint64_t steps{};
-                if (source.op == Op::Constant) {
-                    value = &code_->constants()[source.operand];
-                } else if (source.op == Op::LoadSlot) {
-                    value = slot_input(source.operand,
-                                       initialized_.is_empty() ? nullptr : initialized_.data(),
-                                       values_.data());
-                } else {
-                    const auto linked = context.borrow_binding(*code_, source.operand);
-                    value = linked.value;
-                    steps = linked.steps;
-                }
+                const auto *value = read_field(field[2], steps);
                 if (!value || !context.try_charge_instructions(4, steps))
                     break;
                 const auto &key = code_->constants()[field->operand];
-                if (instruction.flags == 1 || field[3].flags == Operation::initial_field)
+                if (field[3].flags == Operation::initial_field)
                     context.define_initial_field(object, key.as_String().value, *value,
                                                  instruction.flags);
                 else
@@ -1076,6 +1133,43 @@ class Frame {
             return source.op == Op::Constant ? &constants[source.operand.to_primitive()]
                                              : read_slot(source.operand);
         };
+        auto call_pair = [&] [[gnu::always_inline]] (const Operation *cursor, const Value &callee) {
+            const auto *first = cursor + 2;
+            const auto left_count = first->op == Op::LoadSlotNumber ? first[1].flags : 0;
+            const auto *second = first + 1 + left_count;
+            const auto right_count = second->op == Op::LoadSlotNumber ? second[1].flags : 0;
+            const auto *left = read_input(*first);
+            const auto *right = read_input(*second);
+            const auto count = rstd::uint64_t(3) + left_count + right_count;
+            if (!left || !right || (left_count && !left->is_Number()) ||
+                (right_count && !right->is_Number()) || !context.try_charge_instructions(count))
+                return false;
+            auto materialize = [&](const Value &value, const Operation *source, usize index) {
+                auto &result = output(index);
+                result = value;
+                Code::evaluate_number_constants(result, source + 1, constants);
+                return &result;
+            };
+            if (left_count)
+                left = materialize(*left, first, usize(2));
+            if (right_count)
+                right = materialize(*right, second, usize(3));
+            pc_ += usize(count);
+            const auto &receiver = constants[cursor[1].operand.to_primitive()];
+            output() = callee;
+            if (context.try_binary_call(output(), *left, *right, &receiver, 1)) {
+                ++pc_;
+                ++stack_top_;
+            } else {
+                output(usize(1)) = receiver;
+                if (!left_count)
+                    output(usize(2)) = *left;
+                if (!right_count)
+                    output(usize(3)) = *right;
+                stack_top_ += usize(4);
+            }
+            return true;
+        };
         auto try_unary_method = [&](const Operation *load, const Value *base, Value &result) {
             const auto kind = load[1].flags;
             if (kind != Operation::unary_call && kind != Operation::unary_call_add)
@@ -1152,6 +1246,13 @@ class Frame {
                     }
                 }
                 output() = constants[argument.to_primitive()];
+                ++stack_top_;
+                break;
+            case Op::LoadParameterBinding:
+                // Preserve the strict function's single declarative lookup at this span.
+                if (!context.try_charge_fused_steps(1))
+                    rstd_try(context.tick_fused_step(span));
+                output() = *read_slot(argument);
                 ++stack_top_;
                 break;
             case Op::LoadSlot:
@@ -1243,9 +1344,39 @@ class Frame {
                 }
                 [[fallthrough]];
             }
+            case Op::AdvanceIteration:
+            case Op::ResolveBindingUpdateDrop: {
+                const bool iteration = instruction.op == Op::AdvanceIteration;
+                const bool loop = instruction.op == Op::ResolveBindingUpdateDrop &&
+                                  instruction.flags == Operation::advance_binding;
+                if ((iteration || loop) && context.can_repeat_locally()) {
+                    const auto *binding = iteration ? cursor + 1 : cursor;
+                    const bool increment = (binding[1].flags & 1u) != 0;
+                    double next;
+                    auto advance = [&](double &number, rstd::uint64_t lookup_steps) {
+                        // Jump, both loads and comparison count. Update, drop and branch fold.
+                        // A fused NextIteration also counts the binding resolution.
+                        if (!context.try_charge_instructions(iteration ? 5 : 4, lookup_steps + 3))
+                            return false;
+                        number = next = operators::update_number(number, increment);
+                        return true;
+                    };
+                    if (context.try_advance_binding(*code_, binding->operand, advance)) {
+                        const auto header = binding[3].operand;
+                        const auto *test = &instructions[header];
+                        const auto &right = constants[test[1].operand.to_primitive()];
+                        jump(context, header);
+                        ++pc_;
+                        compare_slot(test, next, right.as_Number().value);
+                        break;
+                    }
+                }
+                if (iteration)
+                    break;
+                [[fallthrough]];
+            }
             case Op::LoadBindingReference:
             case Op::ResolveName:
-            case Op::ResolveBindingUpdateDrop:
             case Op::ResolveBinding: {
                 if (instruction.op == Op::LoadBindingReference) {
                     auto target = context.try_prepare_and_load_binding(*code_, argument, output());
@@ -1344,6 +1475,11 @@ class Frame {
                 const auto *callee = read_slot(argument);
                 if (!callee) [[unlikely]]
                     return Ok(context.uninitialized_local(slots[argument].name));
+                if (instruction.flags == 2) {
+                    if (!call_pair(cursor, *callee))
+                        push(*callee);
+                    break;
+                }
                 const auto *value = read_input(cursor[2]);
                 const auto &receiver = constants[cursor[1].operand.to_primitive()];
                 unsigned remaining = 3;
@@ -1597,28 +1733,6 @@ class Frame {
                 if (result.abrupt())
                     return Ok(rstd::move(result));
                 replace_operands(usize(2), rstd::move(result).take_value());
-                break;
-            }
-            case Op::AdvanceIteration: {
-                if (!context.can_repeat_locally())
-                    break;
-                const bool increment = (cursor[2].flags & 1u) != 0;
-                double next;
-                auto advance = [&](double &number, rstd::uint64_t lookup_steps) {
-                    // Resolve, jump, both loads and comparison count. Update, drop and branch fold.
-                    if (!context.try_charge_instructions(5, lookup_steps + 3))
-                        return false;
-                    number = next = operators::update_number(number, increment);
-                    return true;
-                };
-                if (context.try_advance_binding(*code_, cursor[1].operand, advance)) {
-                    const auto header = cursor[4].operand;
-                    const auto *test = &instructions[header];
-                    const auto &right = constants[test[1].operand.to_primitive()];
-                    jump(context, header);
-                    ++pc_;
-                    compare_slot(test, next, right.as_Number().value);
-                }
                 break;
             }
             case Op::UpdateSlotLoop:
@@ -2028,6 +2142,7 @@ class Execution {
     auto has_class() const -> bool { return frame_.has_class(); }
     auto take_class() -> ClassRequest { return frame_.take_class(); }
     void resume_class(Completion completion) { frame_.resume_class(rstd::move(completion)); }
+    void bind_parameters(slice<Value> arguments) { frame_.bind_parameters(arguments); }
     void set_parameter(usize slot, Value value) { frame_.set_parameter(slot, rstd::move(value)); }
 
     template <class V, class E> void trace(V &value, E &environment) const {

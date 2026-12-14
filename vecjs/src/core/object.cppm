@@ -130,6 +130,16 @@ struct PropertyDescriptor {
     auto is_accessor() const -> bool { return getter.is_some() || setter.is_some(); }
 };
 
+class LiteralLayout {
+    Vec<JsString> names_;
+
+  public:
+    static constexpr unsigned limit = 8;
+    explicit LiteralLayout(Vec<JsString> names) : names_(rstd::move(names)) {}
+    auto size() const -> usize { return names_.len(); }
+    auto name(usize index) const -> const JsString & { return names_[index]; }
+};
+
 struct DataProperty {
     PropertyKey key;
     Value value;

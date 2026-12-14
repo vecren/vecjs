@@ -508,6 +508,7 @@ class PropertyStorage {
     RSTD_ENUM_DEFAULT(PropertyStorage, (Local), (Local, (ObjectProperties table;)),
                       (Shared, (Rc<ObjectProperties> table;)),
                       (Single, (JsString key; Value value; bool observed;)),
+                      (Literal, (Rc<LiteralLayout> layout; Vec<Value> values; unsigned observed;)),
                       (Function,
                        (JsString length_key; JsString name_key; JsString name; usize length;)),
                       (IteratorResult,
@@ -519,6 +520,11 @@ class PropertyStorage {
         if (is_Single()) {
             auto &field = as_Single();
             table.append(DataProperty{rstd::move(field.key), rstd::move(field.value)});
+        } else if (is_Literal()) {
+            auto &literal = as_Literal();
+            for (usize i{}; i < literal.values.len(); ++i)
+                table.append_initial({literal.layout->name(i), rstd::move(literal.values[i])},
+                                     literal.values.len());
         } else if (is_Function()) {
             auto &f = as_Function();
             table.initialize_data_pair<3>(
@@ -545,7 +551,23 @@ class PropertyStorage {
         return materialize();
     }
 
-    auto single_value(const PropertyKey &key, bool observe) -> const Value * {
+    auto initial_value(const PropertyKey &key, bool observe) -> const Value * {
+        if (is_Literal() && key.is_string()) {
+            auto &literal = as_Literal();
+            for (auto i = literal.values.len(); i != usize();) {
+                --i;
+                if (literal.layout->name(i) != key.string())
+                    continue;
+                if (observe) {
+                    const auto bit = 1u << i.to_primitive();
+                    if (literal.observed & bit)
+                        return nullptr;
+                    literal.observed |= bit;
+                }
+                return &literal.values[i];
+            }
+            return nullptr;
+        }
         if (!is_Single() || !key.is_string())
             return nullptr;
         auto &field = as_Single();
@@ -554,9 +576,21 @@ class PropertyStorage {
         return &field.value;
     }
 
+    auto iterator_value(const PropertyKey &key) const -> const Value * {
+        if (!is_IteratorResult() || !key.is_string())
+            return nullptr;
+        const auto &result = as_IteratorResult();
+        return key.string() == result.value_key ? &result.value : nullptr;
+    }
+
     template <class Visit> auto visit_initial_values(Visit &visit) const -> bool {
         if (is_Single()) {
             visit(as_Single().value);
+            return true;
+        }
+        if (is_Literal()) {
+            for (const auto &value : as_Literal().values)
+                visit(value);
             return true;
         }
         if (is_IteratorResult()) {
@@ -585,10 +619,25 @@ struct Object {
         Option<ObjectId> prototype;
     };
     Object(Initializer init) : prototype(rstd::move(init.prototype)) {}
+    struct SingleInitializer {
+        Option<ObjectId> prototype;
+        const JsString &name;
+        Value &value;
+    };
+    Object(SingleInitializer init)
+        : prototype(rstd::move(init.prototype)),
+          property_storage(
+              PropertyStorage::Single(JsString(init.name), rstd::move(init.value), false)) {}
 
     auto function() const -> const Callable * { return callable.is_some() ? &**callable : nullptr; }
     inline auto properties() const -> const ObjectProperties & { return property_storage.table(); }
     inline auto properties() -> ObjectProperties & { return property_storage.table(); }
+    inline auto generator_prototype() const -> const ObjectId * {
+        if ((data.is_Generator() || data.is_AsyncGenerator()) && prototype.is_some() &&
+            properties().pristine())
+            return &*prototype;
+        return nullptr;
+    }
     auto payload_bytes() const -> usize {
         usize bytes{};
         if (data.is_Generator())
@@ -678,9 +727,8 @@ struct Object {
         if (!property_storage.visit_initial_values(value))
             properties().visit_symbol_ownership(visit, value);
     }
-    template <class V, class E> void trace(V &mark_value, E &mark_environment) const {
-        if (prototype.is_some())
-            mark_value(Value::Object(*prototype));
+    template <class V, class E>
+    [[gnu::noinline]] void trace_payload(V &mark_value, E &mark_environment) const {
         if (data.is_Proxy()) {
             mark_value(data.as_Proxy().value.target);
             mark_value(data.as_Proxy().value.handler);
@@ -701,10 +749,6 @@ struct Object {
             data.as_FinalizationRegistry().value.trace(mark_value);
         if (data.is_Promise())
             data.as_Promise().value.trace(mark_value);
-        if (const auto *fn = function(); fn && fn->is_Host())
-            fn->as_Host().code.trace(mark_value);
-        if (const auto *fn = function(); fn && fn->is_Native())
-            fn->as_Native().closure.trace(mark_value);
         if (data.is_AsyncExecution())
             (*data.as_AsyncExecution().value).capability.trace(mark_value);
         if (data.is_AsyncGenerator())
@@ -746,6 +790,16 @@ struct Object {
                     mark_iterator(*state->inner);
             }
         }
+    }
+    template <class V, class E> void trace(V &mark_value, E &mark_environment) const {
+        if (prototype.is_some())
+            mark_value(Value::Object(*prototype));
+        if (!data.is_Ordinary())
+            trace_payload(mark_value, mark_environment);
+        if (const auto *fn = function(); fn && fn->is_Host())
+            fn->as_Host().code.trace(mark_value);
+        if (const auto *fn = function(); fn && fn->is_Native())
+            fn->as_Native().closure.trace(mark_value);
         if (const auto *fn = function(); fn && fn->is_ECMAScript()) {
             const auto &code = fn->as_ECMAScript().code;
             mark_environment(code.environment);
@@ -770,9 +824,12 @@ struct Object {
         properties().for_each([&](const Property &property) {
             if (!property.key.is_string())
                 mark_value(property.key.value());
-            mark_value(property.value);
-            mark_value(property.getter);
-            mark_value(property.setter);
+            if (property.accessor) {
+                mark_value(property.getter);
+                mark_value(property.setter);
+            } else {
+                mark_value(property.value);
+            }
         });
     }
 };
@@ -1317,9 +1374,12 @@ class Heap {
         return Box<T>::make(rstd::move(value));
     }
     auto allocate_object(Option<ObjectId> prototype) -> Result<ObjectId, HeapError> {
+        return allocate_initialized(Object::Initializer{rstd::move(prototype)});
+    }
+    template <class Init> auto allocate_initialized(Init init) -> Result<ObjectId, HeapError> {
         auto &storage = *storage_.get();
-        if (prototype.is_some())
-            rstd_try(storage.resolve(*prototype));
+        if (init.prototype.is_some())
+            rstd_try(storage.resolve(*init.prototype));
         auto index = storage.next_object;
         for (; index < storage.objects.len(); ++index)
             if (storage.objects[index].object.is_none() &&
@@ -1328,7 +1388,7 @@ class Heap {
         if (index == storage.objects.len())
             storage.objects.emplace_back();
         auto &slot = storage.objects[index];
-        slot.object.insert(Object::Initializer{rstd::move(prototype)});
+        slot.object.insert(rstd::move(init));
         storage.next_object = index + usize(1);
         storage.account_allocation(usize(sizeof(ObjectSlot)));
         return Ok(ObjectId{storage.id, index, slot.generation});
@@ -2410,9 +2470,34 @@ class Heap {
         return Ok(object->properties().write_data_value(*index, value));
     }
 
+    class NamedPropertyLink {
+        ObjectId base_{};
+        PropertyKey key_;
+        const Property *property_{};
+        rstd::uint64_t steps_{};
+        rstd::uint64_t path_version_{};
+        friend class Heap;
+
+      public:
+        explicit NamedPropertyLink(const PropertyKey &key) : key_(key) {}
+        inline auto key() const -> const PropertyKey & { return key_; }
+    };
+
     // Zero means no write. A successful write consumes one lookup per visited object.
     auto try_set_ordinary_data_value(ObjectId id, const PropertyKey &key, const Value &value,
                                      rstd::uint64_t max_lookups)
+        -> Result<rstd::uint64_t, HeapError> {
+        return set_ordinary_value(id, key, value, max_lookups, nullptr);
+    }
+    auto try_set_ordinary_data_value(ObjectId id, NamedPropertyLink &link, const Value &value,
+                                     rstd::uint64_t max_lookups)
+        -> Result<rstd::uint64_t, HeapError> {
+        return set_ordinary_value(id, link.key_, value, max_lookups, &link);
+    }
+
+  private:
+    auto set_ordinary_value(ObjectId id, const PropertyKey &key, const Value &value,
+                            rstd::uint64_t max_lookups, NamedPropertyLink *link)
         -> Result<rstd::uint64_t, HeapError> {
         if (!max_lookups)
             return Ok(rstd::uint64_t{});
@@ -2433,11 +2518,30 @@ class Heap {
                 *destination = value;
                 return Ok(lookups);
             }
-            if (current->prototype.is_none())
+            if (current->prototype.is_none()) {
+                if (link && current != object) {
+                    link->base_ = *object->prototype;
+                    link->property_ = nullptr;
+                    link->steps_ = lookups - 1;
+                    link->path_version_ = storage_->property_path_version(link->base_);
+                }
                 break;
+            }
             if (lookups == max_lookups)
                 return Ok(rstd::uint64_t{});
+            // The receiver's own descriptor is always live. Only a wholly absent
+            // prototype path can be reused without checking inherited writability.
+            if (current == object && link && !link->property_ &&
+                link->base_ == *object->prototype &&
+                link->path_version_ == storage_->property_path_version(link->base_)) {
+                if (link->steps_ > max_lookups - lookups)
+                    return Ok(rstd::uint64_t{});
+                lookups += link->steps_;
+                break;
+            }
             current = rstd_try(storage_.get()->resolve(*current->prototype));
+            if (link)
+                storage_->watch_property_path(*object->prototype, *current);
             ++lookups;
         }
         if (!object->extensible)
@@ -2447,7 +2551,6 @@ class Heap {
         return Ok(lookups);
     }
 
-  private:
     template <class P> void append_ordinary_property(Object &object, P &&property) {
         auto &properties = object.properties();
         storage_.get()->invalidate_property_paths(object, properties.preserved_on_append());
@@ -3042,8 +3145,10 @@ class Heap {
         return Ok(rstd::move(root));
     }
     auto make_bytecode_generator(Rc<bytecode::Code> code, ExecutionContext context,
-                                 ObjectId prototype) -> Result<Root, HeapError> {
+                                 ObjectId prototype, slice<Value> arguments)
+        -> Result<Root, HeapError> {
         auto frame = Box<bytecode::Execution>::make(rstd::move(code), rstd::move(context));
+        (*frame).bind_parameters(arguments);
         rstd_try(validate_execution_edges(*frame));
         storage_.get()->account_allocation(usize(sizeof(bytecode::Execution)));
         return install_generator(GeneratorBody::Bytecode(rstd::move(frame)), prototype);
@@ -4055,17 +4160,38 @@ class Heap {
     }
 
   private:
+    // The value is owned before allocating, since growing the object array can move it.
+    auto make_single_into(Value &slot, ObjectId prototype, const JsString &name, Value value)
+        -> Result<rstd::empty, HeapError> {
+        rstd_try(storage_.get()->validate(value));
+        auto id =
+            rstd_try(allocate_initialized(Object::SingleInitializer{Some(prototype), name, value}));
+        slot.replace_Object(id);
+        return Ok(rstd::empty{});
+    }
+    // Only the charged prefix is visible when a field falls back to generic evaluation.
+    auto define_initial_fields(ObjectId id, const Rc<LiteralLayout> &layout,
+                               slice<const Value *> inputs) -> Result<rstd::empty, HeapError> {
+        auto *object = rstd_try(storage_.get()->resolve(id));
+        rstd_assert(object->property_storage.is_Local() && !object->linked_paths &&
+                    inputs.len() <= layout->size() &&
+                    layout->size() <= usize(LiteralLayout::limit));
+        auto values = Vec<Value>::with_capacity(inputs.len());
+        for (const auto *input : inputs) {
+            rstd_try(storage_.get()->validate(*input));
+            values.emplace_back(*input);
+        }
+        object->property_storage.replace_Literal(Rc<LiteralLayout>(layout), rstd::move(values), 0u);
+        return Ok(rstd::empty{});
+    }
+
     // The verified literal prefix has distinct keys and cannot expose the object or run user code.
     auto define_initial_field(ObjectId id, const JsString &name, Value value, unsigned count)
         -> Result<rstd::empty, HeapError> {
         auto *object = rstd_try(storage_.get()->resolve(id));
         rstd_try(storage_.get()->validate(value));
         rstd_assert(object->property_storage.is_Local() && !object->linked_paths);
-        if (count == 1)
-            object->property_storage =
-                PropertyStorage::Single(JsString(name), rstd::move(value), false);
-        else
-            object->properties().append_initial({name, rstd::move(value)}, usize(count));
+        object->properties().append_initial({name, rstd::move(value)}, usize(count));
         return Ok(rstd::empty{});
     }
 
@@ -4091,19 +4217,6 @@ class Heap {
                                     Some(property.configurable)});
     }
 
-    class NamedPropertyLink {
-        ObjectId base_{};
-        PropertyKey key_;
-        const Property *property_{};
-        rstd::uint64_t steps_{};
-        rstd::uint64_t path_version_{};
-        friend class Heap;
-
-      public:
-        explicit NamedPropertyLink(const PropertyKey &key) : key_(key) {}
-        inline auto key() const -> const PropertyKey & { return key_; }
-    };
-
     struct BorrowedProperty {
         const Value *value;
         rstd::uint64_t steps;
@@ -4111,7 +4224,7 @@ class Heap {
     // The value may be borrowed across read-only lookups, until mutation or GC.
     auto borrow_named_property(const ObjectId &id, const NamedPropertyLink &link) const
         -> BorrowedProperty {
-        if (id.heap != storage_->id || link.base_ != id ||
+        if (!link.property_ || id.heap != storage_->id || link.base_ != id ||
             link.path_version_ != storage_->property_path_version(id))
             return {};
         return {&link.property_->value, link.steps_};
@@ -4131,8 +4244,8 @@ class Heap {
         if (!object->data.is_Ordinary())
             return {};
         if constexpr (Transient)
-            if (object->property_storage.is_Single())
-                return {object->property_storage.single_value(link.key_, false), 1};
+            if (object->property_storage.is_Single() || object->property_storage.is_Literal())
+                return {object->property_storage.initial_value(link.key_, false), 1};
         const auto &properties = object->properties();
         auto index = properties.find(link.key_);
         const auto *value = index.is_some() ? properties.borrow_data_value(*index) : nullptr;
@@ -4158,7 +4271,21 @@ class Heap {
     inline auto try_load_named_property(const ObjectId &id, const NamedPropertyLink &link,
                                         Write write) const -> bool {
         const auto property = borrow_named_property(id, link);
-        return property.value && write(*property.value, property.steps);
+        if (property.value)
+            return write(*property.value, property.steps);
+        auto found = storage_->resolve(id);
+        if (found.is_err())
+            return false;
+        const auto &object = *found.unwrap();
+        if (const auto *value = object.property_storage.initial_value(link.key_, true))
+            return write(*value, 1);
+        if (const auto *value = object.property_storage.iterator_value(link.key_))
+            return write(*value, 1);
+        if (const auto *prototype = object.generator_prototype()) {
+            const auto inherited = borrow_named_property(*prototype, link);
+            return inherited.value && write(*inherited.value, inherited.steps + 1);
+        }
+        return false;
     }
 
     class NamedPropertyRead {
@@ -4204,14 +4331,14 @@ class Heap {
         }
         // Only synchronous reads can consume inline values. Never link a movable object slot.
         if (const auto *value =
-                object.property_storage.single_value(key, named && path && path->link_))
+                object.property_storage.initial_value(key, named && path && path->link_))
             return Ok(query == PropertyQuery::Has ? other(PropertyLookup::Presence(true))
                                                   : read(*value));
         if (object.property_storage.is_IteratorResult() && key.is_string()) {
             const auto &result = object.property_storage.as_IteratorResult();
-            if (key.string() == result.value_key)
+            if (const auto *value = object.property_storage.iterator_value(key))
                 return Ok(query == PropertyQuery::Has ? other(PropertyLookup::Presence(true))
-                                                      : read(result.value));
+                                                      : read(*value));
             if (key.string() == result.done_key)
                 return Ok(query == PropertyQuery::Has ? other(PropertyLookup::Presence(true))
                                                       : read(Value::Boolean(result.done)));
@@ -4245,6 +4372,12 @@ class Heap {
             }
         }
         if (path && object.prototype.is_some()) {
+            // A fresh generator checks its own table and current prototype on every read.
+            // The shared link starts at the prototype, including its step count.
+            if (path->link_ && path->steps_ == 1 && object.generator_prototype()) {
+                path->base_ = path->object_ = *object.prototype;
+                return Ok(other(PropertyLookup::Prototype(object.prototype)));
+            }
             if (!ordinary_named)
                 path->link_ = nullptr;
             if (path->link_) {

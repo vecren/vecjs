@@ -17,7 +17,7 @@ class RootedExecutionContext {
     GeneratorKind generator_kind_{GeneratorKind::None};
     Option<ScriptOrModule> active_script_;
     Option<RealmId> realm_;
-    ObjectId ordinary_function_{};
+    rstd::uint64_t call_scope_{};
     friend class Runtime;
 
     RootedExecutionContext(EnvironmentRoot lexical, Option<EnvironmentRoot> variable,
@@ -36,21 +36,22 @@ class RootedExecutionContext {
                                       strict_, generator_kind_, active_script_, realm_);
     }
 
-    // The heap resolves the complete object id before this check. Callable metadata is immutable.
-    inline auto matches_function(const ObjectId &id) const -> bool {
-        return ordinary_function_ == id;
+    inline auto shares_call_scope(rstd::uint64_t scope) const -> bool {
+        return scope && call_scope_ == scope;
     }
-    inline auto matches_function(const ObjectId &id, const FunctionCode &code,
-                                 RealmId realm, bool strict) -> bool {
-        if (matches_function(id))
-            return true;
+    auto match_call_scope(const FunctionCode &code, RealmId realm, bool strict) -> rstd::uint64_t {
         if (!matches_ordinary_call(code.environment, realm, strict, code.private_environment,
                                    code.script_or_module))
-            return false;
-        ordinary_function_ = id;
-        return true;
+            return 0;
+        if (!call_scope_) {
+            static rstd::uint64_t next = 1;
+            call_scope_ = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+            if (!call_scope_)
+                rstd::panic("call scope identity exhausted");
+        }
+        return call_scope_;
     }
-    void invalidate_function() { ordinary_function_.heap = 0; }
+    void invalidate_call_scope() { call_scope_ = 0; }
 
   public:
     explicit RootedExecutionContext(EnvironmentRoot lexical, Option<RealmId> realm = None())
@@ -95,7 +96,7 @@ class RootedExecutionContext {
     auto set_realm(RealmId realm) -> Result<rstd::empty, HeapError> {
         if (realm.heap != lexical_.value().heap)
             return Err(HeapError::ForeignRealm);
-        invalidate_function();
+        invalidate_call_scope();
         realm_ = Some(realm);
         return Ok(rstd::empty{});
     }
@@ -106,39 +107,39 @@ class RootedExecutionContext {
     auto generator_kind() const -> GeneratorKind { return generator_kind_; }
     auto active_script() const -> const Option<ScriptOrModule> & { return active_script_; }
     auto take_active_script() -> Option<ScriptOrModule> {
-        invalidate_function();
+        invalidate_call_scope();
         return rstd::exchange(active_script_, None<ScriptOrModule>());
     }
     auto set_lexical(EnvironmentRoot lexical) -> Result<rstd::empty, HeapError> {
         if (lexical.value().heap != lexical_.value().heap)
             return Err(HeapError::ForeignEnvironment);
-        invalidate_function();
+        invalidate_call_scope();
         lexical_ = rstd::move(lexical);
         return Ok(rstd::empty{});
     }
     auto set_variable(Option<EnvironmentRoot> variable) -> Result<rstd::empty, HeapError> {
         if (variable.is_some() && variable->value().heap != lexical_.value().heap)
             return Err(HeapError::ForeignEnvironment);
-        invalidate_function();
+        invalidate_call_scope();
         variable_ = rstd::move(variable);
         return Ok(rstd::empty{});
     }
     void set_private_environment(PrivateEnvironment value) {
-        invalidate_function();
+        invalidate_call_scope();
         private_ = rstd::move(value);
     }
     void set_strict(bool value) {
-        invalidate_function();
+        invalidate_call_scope();
         strict_ = value;
     }
     void set_generator_kind(GeneratorKind value) {
-        invalidate_function();
+        invalidate_call_scope();
         generator_kind_ = value;
     }
     auto set_active_script(Option<ScriptOrModule> value) -> Result<rstd::empty, HeapError> {
         if (value.is_some() && value->realm_id().heap != lexical_.value().heap)
             return Err(HeapError::ForeignRealm);
-        invalidate_function();
+        invalidate_call_scope();
         active_script_ = rstd::move(value);
         return Ok(rstd::empty{});
     }

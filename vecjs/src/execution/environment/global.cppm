@@ -330,10 +330,12 @@ class GlobalEnvironment {
     auto try_update_and_read_in_scope(const BindingScope &start, const IndexedBinding &binding,
                                       Update update) -> bool {
         const auto &link = binding.environment_;
-        if (!link.matches(start) || link.binding.is_none())
-            return false;
-        return heap_.try_update_number(
-            *link.binding, [&](double &number) { return update(number, link.steps + link.steps); });
+        auto advance = [&](double &number, rstd::uint64_t steps) {
+            // The header reads the same ordinary cell again after the update.
+            const auto read_steps = link.steps + (link.binding.is_some() ? 0 : 3);
+            return update(number, steps + read_steps);
+        };
+        return try_update_in_scope(start, binding, advance);
     }
     template <class Charge>
     auto try_store_in_scope(const BindingScope &start, const IndexedBinding &binding,

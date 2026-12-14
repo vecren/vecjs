@@ -1316,7 +1316,8 @@ class BodyCompiler {
         }
     }
 
-    auto assemble(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
+    auto assemble(bool optimize, bool generator_parameters = false)
+        -> Result<Option<Rc<Code>>, Diagnostic> {
         auto code = Code::create(
             script_.source().clone(), rstd::move(instructions_), rstd::move(constants_),
             rstd::move(slots_), optimize, function_environment_, rstd::move(handlers_),
@@ -1325,7 +1326,9 @@ class BodyCompiler {
             rstd::move(named_properties_), rstd::move(binding_names_));
         if (code.is_err())
             return Err(code.unwrap_err());
-        return Ok(Some(code.unwrap()));
+        auto body = code.unwrap();
+        body.get()->stores_generator_parameters_ = generator_parameters;
+        return Ok(Some(rstd::move(body)));
     }
 
     auto can_compile_script_scope() -> bool {
@@ -1368,6 +1371,53 @@ class BodyCompiler {
         function_slots_ = visible_.len();
         return enter_scope(function.scope, function.span);
     }
+    auto layout_generator_parameters(const FunctionInfo &function, const ScopeInfo &scope) -> bool {
+        if (managed_scopes_ || retains_script_ || !slots_.is_empty() || !function.strict ||
+            !function.simple_parameters || function.has_parameter_expressions ||
+            function.may_use_arguments || function.parameter_names.is_empty() ||
+            function.parameters.len() != function.parameter_names.len() ||
+            !scope.functions.is_empty() || !scope.var_names.is_empty() ||
+            !scope.lexical_names.is_empty())
+            return false;
+        // Only read-only parameters can replace the entire function environment.
+        for (const auto &ins : instructions_) {
+            switch (ins.op) {
+            case Op::LoadThis:
+            case Op::LoadNewTarget:
+            case Op::LoadName:
+            case Op::LoadNameForCall:
+            case Op::ResolveName:
+            case Op::ResolveBinding:
+            case Op::LoadBindingForCall:
+            case Op::CallEval:
+                return false;
+            default:
+                break;
+            }
+        }
+        Vec<usize> indices;
+        const auto &parameters = function.parameter_names;
+        for (const auto &name : binding_names_) {
+            usize index{};
+            while (index < parameters.len() && parameters[index].name != name)
+                ++index;
+            if (index == parameters.len())
+                return false;
+            indices.push(usize(index));
+        }
+        for (const auto &parameter : parameters)
+            slots_.push(Slot{JsString(parameter.name), SlotKind::Parameter});
+        for (auto &ins : instructions_) {
+            if (ins.op == Op::LoadBinding) {
+                ins.op = Op::LoadParameterBinding;
+                ins.operand = indices[ins.operand];
+                ins.flags = 0;
+            }
+        }
+        binding_names_.clear();
+        return true;
+    }
+
     auto field_initializer(const FunctionInfo &function) -> bool {
         const auto initializer = *function.initializer;
         const auto &target = unwrap_parentheses(initializer).data;
@@ -1436,7 +1486,9 @@ class BodyCompiler {
             return Ok(None<Rc<Code>>());
         constant(Value{}, function.span);
         emit(Op::Return, function.span);
-        return assemble(optimize);
+        const bool generator_parameters = optimize && suspension_mode_ == SuspensionMode::Yield &&
+                                          layout_generator_parameters(function, scope);
+        return assemble(optimize, generator_parameters);
     }
 
     auto compile_script(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
