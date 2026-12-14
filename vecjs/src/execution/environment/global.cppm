@@ -574,6 +574,18 @@ class GlobalEnvironment {
     }
 
   private:
+    auto borrow_inner_binding(const IndexedBinding &binding, EnvironmentId start,
+                              const JsString &name, rstd::uint64_t budget) const
+        -> BorrowedBinding {
+        // Keep the established link when an inner block reads through a different scope.
+        if (!binding.environment_.start || !budget)
+            return {};
+        auto found = heap_.borrow_declarative_binding(start, name, budget);
+        if (found.is_err())
+            return {};
+        auto read = found.unwrap();
+        return {read.value, read.steps};
+    }
     inline auto borrow_in_scope(const BindingScope &start, const IndexedBinding &binding) const
         -> BorrowedBinding {
         const auto &link = binding.environment_;

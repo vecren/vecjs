@@ -86,6 +86,9 @@ class Frame {
         Option<ClassRequest> class_request;
         Option<Completion> class_result;
         bool awaiting_yield_return{};
+        // The last block is a weak handle. Only active scopes belong to the root set.
+        usize block_entry{};
+        EnvironmentId block{};
 
         template <class V, class E> void trace(V &value, E &environment) const {
             if (suspension.is_some())
@@ -445,9 +448,16 @@ class Frame {
                     ++pc_;
                     break;
                 }
-                if (instruction.flags == Operation::store_named_constant) {
-                    const auto &value = code_->constants()[code_->operations()[pc_].operand];
-                    if (context.try_store_named_property(id, *code_, argument, value, 2)) {
+                if (instruction.flags == Operation::store_named_input) {
+                    const auto source = code_->operations()[pc_];
+                    const auto *value =
+                        source.op == Op::Constant
+                            ? &code_->constants()[source.operand]
+                            : slot_input(source.operand,
+                                         initialized_.is_empty() ? nullptr : initialized_.data(),
+                                         values_.data());
+                    if (value &&
+                        context.try_store_named_property(id, *code_, argument, *value, 2)) {
                         const bool discard =
                             code_->operations()[pc_ + usize(1)].op == Op::StoreReferenceDrop;
                         pc_ += usize(2);
@@ -455,7 +465,7 @@ class Frame {
                             drop();
                             ++pc_;
                         } else {
-                            base = value;
+                            base = *value;
                             if (discard)
                                 rstd_try(discard_fused_result(context));
                         }
@@ -880,6 +890,15 @@ class Frame {
         case Op::EnterCatch: {
             if (outer_scope_.is_none())
                 outer_scope_ = Some(context.snapshot().lexical);
+            if (instruction.op == Op::EnterScope && instruction.flags == Operation::reuse_block) {
+                auto &cache = continuation();
+                if (cache.block_entry != pc_ || !context.try_reenter_block(cache.block)) {
+                    cache.block = context.enter_scope(code_->script(), ScopeId{argument}, false);
+                    cache.block_entry = pc_;
+                }
+                scopes_.push(EnvironmentId(cache.block));
+                break;
+            }
             auto environment = instruction.op == Op::EnterScope
                                    ? context.enter_scope(code_->script(), ScopeId{argument},
                                                          instruction.flags != 0)
@@ -1410,9 +1429,7 @@ class Frame {
                     if (!context.try_charge_instructions(discard ? 2 : 1,
                                                          lookup_steps + (discard ? 1 : 0)))
                         return false;
-                    const auto previous = number;
-                    number = operators::update_number(previous, (flags & 1u) != 0);
-                    result = (flags & 2u) != 0 ? number : previous;
+                    result = Code::update_binding_number(number, flags);
                     return true;
                 };
                 if (context.try_update_number(*code_, argument, update)) {

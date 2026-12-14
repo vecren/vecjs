@@ -165,6 +165,8 @@ struct Property {
     Value getter;
     Value setter;
 
+    Property(const PropertyKey &name, const Value &input)
+        : key(name), value(input), writable(true), enumerable(true), configurable(true) {}
     explicit Property(DataProperty data)
         : key(rstd::move(data.key)), value(rstd::move(data.value)), writable(data.writable),
           enumerable(data.enumerable), configurable(data.configurable) {}

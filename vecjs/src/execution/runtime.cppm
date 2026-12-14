@@ -2270,6 +2270,18 @@ class Runtime {
                    runtime.owns_realm(link.realm) && instructions <= ~rstd::uint64_t(0) - skipped &&
                    runtime.try_charge_steps(steps, instructions + skipped);
         }
+        auto update_before_return(usize index, unsigned flags, rstd::uint64_t steps,
+                                  rstd::uint64_t instructions) -> bool {
+            auto apply = [&](double &number, rstd::uint64_t lookup) {
+                if (lookup > ~rstd::uint64_t(0) - steps ||
+                    !charge_return(steps + lookup, instructions))
+                    return false;
+                bytecode::Code::update_binding_number(number, flags);
+                return true;
+            };
+            return link.environment->try_update_in_scope(link.scope,
+                                                         link.sites.get()->binding(index), apply);
+        }
         auto return_call(const Value &target, const Value &receiver, const Value &input,
                          rstd::uint64_t count, rstd::uint64_t steps) -> bool {
             const auto depth = runtime.frame_stack_.count;
@@ -2329,10 +2341,18 @@ class Runtime {
                 return Ok(false);
             if (numeric.is_none() && is_generator_method(function))
                 return enter([&](PrimitiveNativeContext &context) -> Result<bool, Diagnostic> {
+                    auto resume = [&]() -> Result<bool, Diagnostic> {
+                        auto result = rstd_try(
+                            runtime.invoke_generator_method(function, receiver, arguments));
+                        const bool thrown = result.abrupt();
+                        callee = rstd::move(result).take_value();
+                        return Ok(thrown);
+                    };
+                    // The execution activation suspends the caller script before running JS.
+                    if (context.realm == runtime.realm_id())
+                        return resume();
                     NativeContextGuard restore(runtime, context.realm);
-                    auto result = rstd_try(
-                        runtime.invoke_generator_method(function, receiver, arguments, span));
-                    return Ok(finish_bytecode_call(callee, rstd::move(result)));
+                    return resume();
                 });
             // Keep the callee rooted in its operand slot until the operation finishes.
             auto fallback = [&] {
@@ -2584,7 +2604,20 @@ class Runtime {
             ++bytecode_stats_.calls;
             return true;
         };
-        if (frame.call.body->try_forward_binding(read))
+        auto update = [&](const JsString &name, rstd::uint64_t instructions, auto apply) {
+            if (instructions >= remaining_steps_ || !owns_function_script(code))
+                return false;
+            return heap_.try_update_number(Heap::LocalBinding{code.environment, name},
+                                           [&](double &number) {
+                                               if (!try_charge_steps(1, instructions))
+                                                   return false;
+                                               frame.window.callee.replace_Number(apply(number));
+                                               ++bytecode_stats_.calls;
+                                               return true;
+                                           });
+        };
+        if (frame.call.body->try_forward_binding(read) ||
+            frame.call.body->try_forward_binding_update(update))
             return Ok(false);
         // Only the retained body and caller window survive re-entry into JavaScript.
         if (!frame.call.body->has_binding_context()) {
@@ -2701,17 +2734,6 @@ class Runtime {
                function == NativeFunction::GeneratorReturn ||
                function == NativeFunction::GeneratorThrow;
     }
-    auto invoke_generator_method(NativeFunction method, const Value &receiver,
-                                 slice<Value> arguments, Span span)
-        -> Result<Completion, Diagnostic> {
-        auto value = argument_at(arguments, {});
-        return resume_generator(
-            receiver,
-            method == NativeFunction::GeneratorNext     ? Completion::normal(rstd::move(value))
-            : method == NativeFunction::GeneratorReturn ? Completion::return_(rstd::move(value))
-                                                        : Completion::throw_(rstd::move(value)),
-            span);
-    }
     auto try_mutate_array(Value &destination, NativeFunction function, const Value &receiver,
                           slice<Value> arguments, rstd::uint64_t entry_steps,
                           unsigned instructions = 0) -> bool {
@@ -2751,8 +2773,10 @@ class Runtime {
                                                                  : Completion::throw_(value),
                 span);
         }
-        if (is_generator_method(native))
-            return invoke_generator_method(native, receiver, arguments, span);
+        if (is_generator_method(native)) {
+            auto result = rstd_try(invoke_generator_method(native, receiver, arguments));
+            return Ok(rstd::move(result).into_completion());
+        }
         if (native == NativeFunction::Eval)
             return perform_eval(argument_at(arguments, {}), false, span);
         if ((native == NativeFunction::ArrayPush || native == NativeFunction::ArrayPop) &&
@@ -3234,20 +3258,24 @@ class Runtime {
         return Ok(EnumerationStep::Abrupt(rstd::move(error.as_Abrupt().value)));
     }
 
-    template <class Key>
-    auto try_store_ordinary_property(ObjectId base, Key &key, const Value &value,
-                                     rstd::uint64_t instructions, unsigned folded = 0) -> bool {
+    template <class Store>
+    auto try_property_writes(rstd::uint64_t instructions, unsigned folded, Store store) -> bool {
         if (remaining_steps_ <= instructions || remaining_steps_ - instructions <= folded)
             return false;
-        const auto count = heap_
-                               .try_set_ordinary_data_value(
-                                   base, key, value, remaining_steps_ - instructions - folded)
-                               .unwrap();
+        const auto count = store(remaining_steps_ - instructions - folded).unwrap();
         if (!count)
             return false;
         if (!try_charge_steps(count + folded, instructions))
             rstd::panic("property lookup exceeded available steps");
         return true;
+    }
+
+    template <class Key>
+    auto try_store_ordinary_property(ObjectId base, Key &key, const Value &value,
+                                     rstd::uint64_t instructions, unsigned folded = 0) -> bool {
+        return try_property_writes(instructions, folded, [&](rstd::uint64_t available) {
+            return heap_.try_set_ordinary_data_value(base, key, value, available);
+        });
     }
 
     struct BytecodeBindings {
@@ -3301,10 +3329,14 @@ class Runtime {
             // A supplied input and an own declarative binding use the simple parameter path.
             constexpr auto cost = BindingExecution::simple_parameter_steps;
             if (!runtime.options_.bytecode || !runtime.options_.optimize_bytecode ||
-                runtime.remaining_steps_ < cost || !runtime.can_bind_identifier())
+                runtime.remaining_steps_ < cost)
                 return false;
             const auto *name = script.binding_identifier(pattern);
-            if (!name ||
+            if (!name)
+                return false;
+            // The active frame still traces the input and scope at the binding safe point.
+            runtime.heap_.collect_if_needed();
+            if (!runtime.can_bind_identifier() ||
                 runtime.heap_.initialize_binding(runtime.context_.lexical().value(), *name, value)
                     .is_err())
                 return false;
@@ -3316,6 +3348,12 @@ class Runtime {
         void set_lexical(EnvironmentId environment) {
             runtime.context_.set_lexical(runtime.heap_.root(environment).unwrap()).unwrap();
             set_binding_start(environment);
+        }
+        auto try_reenter_block(EnvironmentId id) -> bool {
+            if (!runtime.heap_.try_reset_block(id, runtime.context_.lexical().value()))
+                return false;
+            set_lexical(id);
+            return true;
         }
         auto enter_scope(const Script &script, ScopeId scope, bool head) -> EnvironmentId {
             auto entered = runtime.enter_lexical_scope(script, scope,
@@ -3545,6 +3583,16 @@ class Runtime {
             auto &environment = binding_environment();
             auto &binding = bytecode_links(code).binding(index);
             const auto &start = binding_start();
+            if (code.has_binding_context()) {
+                const auto inner = environment.borrow_inner_binding(
+                    binding, start, code.binding_names()[index], runtime.remaining_steps_);
+                if (inner.value && try_charge_fused_steps(inner.steps)) {
+                    if (receiver)
+                        receiver->replace_Undefined();
+                    destination = *inner.value;
+                    return Ok(false);
+                }
+            }
             OperationContext operations{runtime};
             return environment.load_binding(operations, start, binding, code.binding_names()[index],
                                             runtime.context_.strict(), allow_unresolvable,
@@ -4244,10 +4292,24 @@ class Runtime {
         auto execute = [&]() -> Result<Completion, Diagnostic> {
             DepthGuard depth(*this);
             if (call.body->try_initialize_receiver(
-                    arguments, [&](const PropertyKey &key, const Value &value,
-                                   rstd::uint64_t instructions, unsigned folded) {
-                        return try_store_ordinary_property(receiver.as_Object().id, key, value,
+                    arguments,
+                    [&](usize index, const Value &value, rstd::uint64_t instructions,
+                        unsigned folded) {
+                        auto links = realm(target_realm).bytecode_links(*call.body);
+                        return try_store_ordinary_property(receiver.as_Object().id,
+                                                           links.get()->field(index), value,
                                                            instructions, folded);
+                    },
+                    [&](const Rc<LiteralLayout> &layout, slice<const Value *> inputs, auto index,
+                        rstd::uint64_t instructions, unsigned folded) {
+                        auto links = realm(target_realm).bytecode_links(*call.body);
+                        auto field = [&](usize i) -> Heap::NamedPropertyLink & {
+                            return links.get()->field(index(i));
+                        };
+                        return try_property_writes(instructions, folded, [&](rstd::uint64_t limit) {
+                            return heap_.try_initialize_fields(receiver.as_Object().id, layout,
+                                                               inputs, field, limit);
+                        });
                     })) {
                 ++bytecode_stats_.calls;
                 return Ok(Completion::normal(Value{}));
@@ -5230,44 +5292,55 @@ class Runtime {
             return Ok(Completion::normal());
         return Ok(rstd::move(execution).take_completion());
     }
-    auto resume_generator(const Value &generator, Completion received, Span)
-        -> Result<Completion, Diagnostic> {
+    auto invoke_generator_method(NativeFunction method, const Value &generator,
+                                 slice<Value> arguments) -> Result<ValueResult, Diagnostic> {
         if (!generator.is_Object())
-            return Ok(type_error("receiver is not a generator"_str));
+            return Ok(ValueResult::from_completion(type_error("receiver is not a generator"_str)));
         // The active CallView or bytecode window keeps the receiver and arguments live.
-        auto resumed = heap_.take_generator_body(generator.as_Object().id, received.abrupt());
-        if (resumed.is_err())
-            return Ok(type_error("generator is incompatible or already executing"_str));
-        auto state = resumed.unwrap();
+        const auto object = generator.as_Object().id;
+        Option<GeneratorBody> state;
+        if (heap_.take_generator_body(object, method != NativeFunction::GeneratorNext, state)
+                .is_err())
+            return Ok(ValueResult::from_completion(
+                type_error("generator is incompatible or already executing"_str)));
+        auto make_result = [&](Value value, bool done) {
+            return ValueResult::normal(
+                heap_.make_iterator_result(id(realm().object_prototype()), rstd::move(value), done)
+                    .unwrap());
+        };
         if (state.is_none()) {
-            if (received.kind() == CompletionKind::Throw)
-                return Ok(rstd::move(received));
-            return Ok(iteration::result(
-                heap_, id(realm().object_prototype()),
-                received.kind() == CompletionKind::Return ? *received.value() : Value{}, true));
+            if (method == NativeFunction::GeneratorThrow)
+                return Ok(
+                    ValueResult::from_completion(Completion::throw_(argument_at(arguments, {}))));
+            return Ok(make_result(
+                method == NativeFunction::GeneratorReturn ? argument_at(arguments, {}) : Value{},
+                true));
         }
-        auto advanced = drive_generator(generator.as_Object().id, *state, rstd::move(received));
+        auto value = argument_at(arguments, {});
+        auto received =
+            method == NativeFunction::GeneratorNext     ? Completion::normal(rstd::move(value))
+            : method == NativeFunction::GeneratorReturn ? Completion::return_(rstd::move(value))
+                                                        : Completion::throw_(rstd::move(value));
+        auto advanced = drive_generator(object, *state, rstd::move(received));
         if (advanced.is_err()) {
-            heap_.park_generator_body(generator.as_Object().id).unwrap();
+            heap_.park_generator_body(object).unwrap();
             return Err(advanced.unwrap_err());
         }
         // Parking and iterator result creation neither run JS nor collect.
         if (state->suspended()) {
-            auto yielded = state->suspension();
-            auto result = yielded.iterator_result
-                              ? Completion::normal(yielded.value)
-                              : iteration::result(heap_, id(realm().object_prototype()),
-                                                  yielded.value, false);
-            heap_.park_generator_body(generator.as_Object().id, rstd::move(state)).unwrap();
-            return Ok(rstd::move(result));
+            ExecutionSuspension yielded;
+            heap_.park_generator_body(object, rstd::move(state), &yielded).unwrap();
+            if (yielded.iterator_result)
+                return Ok(ValueResult::normal(rstd::move(yielded.value)));
+            return Ok(make_result(rstd::move(yielded.value), false));
         }
         auto result = advanced.unwrap();
-        heap_.park_generator_body(generator.as_Object().id).unwrap();
+        heap_.park_generator_body(object).unwrap();
         if (result.kind() == CompletionKind::Throw)
-            return Ok(rstd::move(result));
-        return Ok(iteration::result(
-            heap_, id(realm().object_prototype()),
-            result.kind() == CompletionKind::Return ? *result.value() : Value{}, true));
+            return Ok(ValueResult::from_completion(rstd::move(result)));
+        return Ok(make_result(
+            result.kind() == CompletionKind::Return ? rstd::move(result).take_value() : Value{},
+            true));
     }
     auto drive_interpreter(InterpreterExecution state, Option<CallRequest> *transfer = nullptr)
         -> Result<Completion, Diagnostic> {

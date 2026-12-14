@@ -92,8 +92,20 @@ class DeclarativeRecord {
         return binding.initialized && binding.import_target.is_none() ? &binding : nullptr;
     }
     friend class Heap;
+    using BindingBuffers = Vec<Vec<Binding>>;
+    void recycle_bindings(BindingBuffers &buffers) {
+        if (bindings_.capacity() == usize() || bindings_.capacity() > usize(4) ||
+            buffers.len() >= usize(512))
+            return;
+        bindings_.clear();
+        buffers.push(rstd::move(bindings_));
+    }
     template <class Name>
-    void initialize_parameters(usize count, slice<Value> arguments, Name name_at) {
+    void initialize_parameters(usize count, slice<Value> arguments, Name name_at,
+                               BindingBuffers &buffers) {
+        if (count > usize() && count <= usize(4) && bindings_.capacity() < count &&
+            !buffers.is_empty())
+            bindings_ = buffers.pop().unwrap();
         bindings_.reserve(count);
         for (usize i{}; i < count; ++i)
             add_parameter(name_at(i), i < arguments.len() ? arguments[i] : Value{});
@@ -106,6 +118,12 @@ class DeclarativeRecord {
             return;
         }
         bindings_.push(Binding{name, rstd::move(value), true, true, false, false, None()});
+    }
+    void reset_block() {
+        for (auto &binding : bindings_) {
+            binding.value.replace_Undefined();
+            binding.initialized = false;
+        }
     }
     auto borrow_mutable(DeclarativeBindingPosition position) -> Value * {
         const auto *binding = direct_binding(position);

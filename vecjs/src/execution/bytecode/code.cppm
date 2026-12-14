@@ -144,13 +144,14 @@ struct Operation {
     static constexpr unsigned initial_field = 1;
     static constexpr unsigned direct_binding_store = 1;
     static constexpr unsigned direct_element_store = 1;
-    static constexpr unsigned store_named_constant = 1;
+    static constexpr unsigned store_named_input = 1;
     static constexpr unsigned delete_named = 2;
     static constexpr unsigned binding_store_loop = 8;
     static constexpr unsigned accumulation_loop = 4;
     static constexpr unsigned element_store_loop = 16;
     static constexpr unsigned element_accumulation_loop = 32;
     static constexpr unsigned reuse_iteration = 1;
+    static constexpr unsigned reuse_block = 2;
     static constexpr unsigned advance_binding = 1;
 
     static constexpr unsigned repeated_binary_call = 1;
@@ -1184,7 +1185,8 @@ auto may_capture_scope(const Instruction &instruction, const Script &script) -> 
     }
 }
 
-auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script) -> void {
+auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script, bool generator)
+    -> void {
     Vec<usize> scopes;
     Vec<usize> iterations;
     usize captured_until{};
@@ -1208,6 +1210,17 @@ auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script)
                 auto &next = instructions[iterations.pop().unwrap()];
                 if (captured_until <= begin)
                     next.flags = Operation::reuse_iteration;
+            }
+            auto &entry = instructions[begin];
+            if (generator && !iterations.is_empty() && captured_until <= begin &&
+                entry.op == Op::EnterScope && !entry.flags) {
+                const auto &scope = script.scope(ScopeId{entry.operand});
+                bool local = !scope.lexical_names.is_empty();
+                for (const auto &decl : scope.lexical_names)
+                    if (decl.kind != DeclarationKind::Let && decl.kind != DeclarationKind::Const)
+                        local = false;
+                if (local)
+                    entry.flags = Operation::reuse_block;
             }
             break;
         }
@@ -1278,6 +1291,14 @@ void mark_element_accesses(Vec<Instruction> &instructions, slice<Slot> slots, Ad
     }
 }
 
+auto add_literal_name(Vec<JsString> &names, const JsString &name) -> bool {
+    for (const auto &prior : names)
+        if (prior == name)
+            return false;
+    names.emplace_back(name);
+    return true;
+}
+
 auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, slice<Slot> slots,
                   slice<Value> constants, slice<NamedProperty> properties,
                   Vec<Rc<LiteralLayout>> &layouts) -> void {
@@ -1320,12 +1341,8 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, sli
                 auto names = Vec<JsString>::with_capacity(usize(first.flags));
                 for (auto key = pc + usize(1); key < pc + usize(4 * first.flags); key += usize(4)) {
                     const auto &name = constants[instructions[key].operand].as_String().value;
-                    usize prior{};
-                    while (prior < names.len() && names[prior] != name)
-                        ++prior;
-                    if (prior < names.len())
+                    if (!add_literal_name(names, name))
                         break;
-                    names.emplace_back(name);
                     instructions[key + usize(3)].flags = Operation::initial_field;
                 }
                 if (names.len() == usize(first.flags)) {
@@ -1397,10 +1414,11 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, sli
             const auto next = instructions[pc + usize(1)].op;
             if (next == Op::DeleteReference)
                 instructions[pc].flags = Operation::delete_named;
-            else if (next == Op::Constant && pc + usize(2) < length && adjacent(pc + usize(2)) &&
+            else if ((next == Op::Constant || next == Op::LoadSlot) && pc + usize(2) < length &&
+                     adjacent(pc + usize(2)) &&
                      (instructions[pc + usize(2)].op == Op::StoreReference ||
                       instructions[pc + usize(2)].op == Op::StoreReferenceDrop))
-                instructions[pc].flags = Operation::store_named_constant;
+                instructions[pc].flags = Operation::store_named_input;
         }
         if (op == Op::StoreSlotDrop && adjacent(pc) &&
             slots[instructions[pc].operand].kind != SlotKind::Const) {
@@ -1670,14 +1688,17 @@ class Code {
     enum class ReturnKind {
         None,
         Binding,
+        BindingUpdate,
         Closure,
         InitializeReceiver,
+        InitializeFields,
         Parameter,
         Constant,
         Field,
         Binary,
         BinaryParameters,
         NumberChain,
+        UpdateNumbers,
         Arithmetic,
         CallArithmetic,
         LocalArithmetic,
@@ -1942,6 +1963,44 @@ class Code {
         return_path_.instructions = pc + usize(1);
     }
 
+    static constexpr unsigned store_width = 5;
+    auto classify_receiver() -> bool {
+        const auto size = operations_.len().to_primitive();
+        if (size < store_width + 2 || size > store_width * LiteralLayout::limit + 2 ||
+            (size - 2) % store_width)
+            return false;
+        const auto *body = operations_.data();
+        if (body[0].op != Op::LoadThis || body[size - 2].op != Op::Constant ||
+            !constants_[body[size - 2].operand].is_Undefined() || body[size - 1].op != Op::Return)
+            return false;
+        const auto count = (size - 2) / store_width;
+        Vec<JsString> names;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto *field = body + i * store_width;
+            if (field[0].op != Op::LoadThis || field[1].op != Op::ResolveNamedProperty ||
+                (field[2].op != Op::Constant &&
+                 (field[2].op != Op::LoadSlot || field[2].operand >= parameter_count())) ||
+                field[3].op != Op::StoreReferenceDrop || field[3].flags || field[4].op != Op::Drop)
+                return false;
+            if (count > 1) {
+                const auto &key = named_property(field[1].operand).key;
+                if (!key.is_string() || !add_literal_name(names, key.string()))
+                    return false;
+            }
+        }
+        return_path_.source = usize(2);
+        return_path_.instructions = operations_.len();
+        if (count == 1) {
+            return_path_.kind = ReturnKind::InitializeReceiver;
+            return_path_.right = body[1].operand;
+        } else {
+            return_path_.kind = ReturnKind::InitializeFields;
+            return_path_.right = literal_layouts_.len();
+            literal_layouts_.push(make_rc<LiteralLayout>(rstd::move(names)));
+        }
+        return true;
+    }
+
     void classify_return() {
         if (suspension_ != SuspensionMode::None || !handlers().is_empty())
             return;
@@ -1955,27 +2014,34 @@ class Code {
             }
             return;
         }
-        if (operations_.len() == usize(7)) {
-            const auto *body = operations_.data();
-            if (body[0].op == Op::LoadThis && body[1].op == Op::ResolveNamedProperty &&
-                (body[2].op == Op::Constant ||
-                 (body[2].op == Op::LoadSlot && body[2].operand < parameter_count())) &&
-                body[3].op == Op::StoreReferenceDrop && !body[3].flags && body[4].op == Op::Drop &&
-                body[5].op == Op::Constant && constants_[body[5].operand].is_Undefined() &&
-                body[6].op == Op::Return) {
-                return_path_.kind = ReturnKind::InitializeReceiver;
-                return_path_.source = usize(2);
-                return_path_.right = body[1].operand;
-                return_path_.instructions = operations_.len();
-                return;
-            }
-        }
+        if (classify_receiver())
+            return;
         usize pc{};
         while (pc < operations_.len() && operations_[pc].op == Op::ResetSlot)
             ++pc;
         if (pc >= operations_.len())
             return;
         const auto &test = operations_[pc];
+        if (test.op == Op::ResolveBindingUpdateDrop && operations_.len() - pc > usize(3) &&
+            operations_[pc + usize(1)].op == Op::UpdateReference &&
+            operations_[pc + usize(2)].op == Op::Drop) {
+            ReturnPath path;
+            classify_path(path, pc + usize(3), pc + usize(3));
+            if (path.kind == ReturnKind::NumberChain &&
+                !is_comparison(operations_[path.instructions - usize(2)].operand)) {
+                path.kind = ReturnKind::UpdateNumbers;
+                return_path_ = path;
+            }
+            return;
+        }
+        if (test.op == Op::ResolveBindingUpdate && operations_.len() - pc >= usize(3) &&
+            operations_[pc + usize(1)].op == Op::UpdateReference &&
+            operations_[pc + usize(2)].op == Op::Return) {
+            return_path_.kind = ReturnKind::BindingUpdate;
+            return_path_.source = pc;
+            return_path_.instructions = pc + usize(3);
+            return;
+        }
         if (test.op != Op::CompareSlotJumpIfFalse) {
             classify_path(return_path_, pc, pc);
             if (return_path_.kind == ReturnKind::None)
@@ -2058,7 +2124,7 @@ class Code {
             property.string_kind = property.key.string_property_kind();
         if (optimize && layout.has_iterations &&
             (suspension == SuspensionMode::None || suspension == SuspensionMode::Yield))
-            mark_local_iterations(instructions, *parsed);
+            mark_local_iterations(instructions, *parsed, suspension == SuspensionMode::Yield);
         Vec<Rc<LiteralLayout>> layouts;
         if (optimize)
             mark_fusions(instructions, handler_table, slots.as_slice(), constants.as_slice(),
@@ -2081,8 +2147,9 @@ class Code {
             return try_local_arithmetic(context, steps);
         if (path.kind == ReturnKind::Arithmetic)
             return try_forward_arithmetic(context, path, steps);
-        if (path.kind == ReturnKind::NumberChain &&
-            !is_comparison(operations_[path.instructions - usize(2)].operand))
+        if (path.kind == ReturnKind::UpdateNumbers ||
+            (path.kind == ReturnKind::NumberChain &&
+             !is_comparison(operations_[path.instructions - usize(2)].operand)))
             return try_forward_numbers(context, path, steps);
         if (path.kind == ReturnKind::BinaryParameters &&
             !is_comparison(usize(static_cast<unsigned>(path.operation))))
@@ -2105,18 +2172,46 @@ class Code {
         return None();
     }
 
-    template <class Store>
-    auto try_initialize_receiver(slice<Value> arguments, Store store) const -> bool {
-        if (return_path_.kind != ReturnKind::InitializeReceiver)
+    template <class Store, class Initialize>
+    auto try_initialize_receiver(slice<Value> arguments, Store store, Initialize initialize) const
+        -> bool {
+        const auto &path = return_path_;
+        if (path.kind != ReturnKind::InitializeReceiver &&
+            path.kind != ReturnKind::InitializeFields)
             return false;
-        const auto &source = operations_[return_path_.source];
         const Value missing;
-        const auto &value = source.op == Op::Constant          ? constants_[source.operand]
-                            : source.operand < arguments.len() ? arguments[source.operand]
-                                                               : missing;
-        // Named resolution charges an extra instruction and the folded drop costs one step.
-        return store(named_property(return_path_.right).key, value,
-                     return_path_.instructions.to_primitive(), 1u);
+        auto input = [&](const Operation &source) -> const Value & {
+            if (source.op == Op::Constant)
+                return constants_[source.operand];
+            return source.operand < arguments.len() ? arguments[source.operand] : missing;
+        };
+        // Each named resolution adds one instruction, and each folded drop costs one operation.
+        const auto instructions = path.instructions.to_primitive();
+        if (path.kind == ReturnKind::InitializeReceiver)
+            return store(path.right, input(operations_[path.source]), instructions, 1u);
+        const auto &layout = literal_layouts_[path.right];
+        const auto count = layout->size();
+        const Value *values[LiteralLayout::limit];
+        const auto *first = &operations_[path.source];
+        for (unsigned i = 0; i < count.to_primitive(); ++i)
+            values[i] = &input(first[i * store_width]);
+        auto field = [&](usize i) { return (first - 1)[i.to_primitive() * store_width].operand; };
+        return initialize(layout, slice<const Value *>::from_raw_parts(values, count), field,
+                          instructions, static_cast<unsigned>(count.to_primitive()));
+    }
+
+    static inline auto update_binding_number(double &number, unsigned flags) -> double {
+        const auto previous = number;
+        number = operators::update_number(previous, (flags & 1u) != 0);
+        return (flags & 2u) != 0 ? number : previous;
+    }
+    template <class Update> inline auto try_forward_binding_update(Update update) const -> bool {
+        if (return_path_.kind != ReturnKind::BindingUpdate)
+            return false;
+        const auto *source = &operations_[return_path_.source];
+        return update(
+            binding_names_[source->operand], return_path_.instructions.to_primitive(),
+            [&](double &number) { return update_binding_number(number, source[1].flags); });
     }
 
     template <class Read> inline auto try_forward_binding(Read read) const -> bool {
@@ -2220,10 +2315,19 @@ class Code {
     [[gnu::noinline]] auto try_forward_numbers(Context &context, const ReturnPath &path,
                                                rstd::uint64_t steps) const -> bool {
         const auto slot = operations_[path.source].operand;
-        if (slot >= context.arguments.len() || !context.arguments[slot].is_Number() ||
-            !context.charge_return(steps, path.instructions.to_primitive()))
+        if (slot >= context.arguments.len() || !context.arguments[slot].is_Number())
             return false;
-        context.callee.replace_Number(context.arguments[slot].as_Number().value);
+        const auto input = context.arguments[slot].as_Number().value;
+        const auto count = path.instructions.to_primitive();
+        if (path.kind == ReturnKind::UpdateNumbers) {
+            // UpdateReference and Drop are fused operations. Nothing after the write can fail.
+            const auto &binding = operations_[path.source - usize(3)];
+            const auto flags = operations_[path.source - usize(2)].flags;
+            if (!context.update_before_return(binding.operand, flags, steps + 2, count - 2))
+                return false;
+        } else if (!context.charge_return(steps, count))
+            return false;
+        context.callee.replace_Number(input);
         evaluate_number_constants(context.callee, &operations_[path.source + usize(1)],
                                   constants_.as_slice().as_raw_ptr());
         return true;
@@ -2233,7 +2337,7 @@ class Code {
                                 rstd::uint64_t steps) const -> bool {
         if (path.kind == ReturnKind::Arithmetic || path.kind == ReturnKind::CallArithmetic)
             return try_forward_arithmetic(context, path, steps);
-        if (path.kind == ReturnKind::NumberChain)
+        if (path.kind == ReturnKind::NumberChain || path.kind == ReturnKind::UpdateNumbers)
             return try_forward_numbers(context, path, steps);
         const auto count = path.instructions.to_primitive();
         const auto arguments = context.arguments;
@@ -2396,7 +2500,7 @@ auto disassemble(const Code &code) -> String {
             break;
         case Operand::Scope:
             output.push_str(rstd::format(" scope={}", instruction.operand).as_str());
-            if (instruction.op == Op::EnterScope && instruction.flags != 0)
+            if (instruction.op == Op::EnterScope && instruction.flags == 1)
                 output.push_str(" head"_str);
             break;
         case Operand::Pattern:
