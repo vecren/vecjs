@@ -155,7 +155,8 @@ int main(int argc, char **argv) {
     RunOptions options;
     options.bytecode = matches.contains("bytecode"_str);
     options.optimize_bytecode = !matches.contains("no-bytecode-optimize"_str);
-    ImportHostState imports(loader);
+    options.compact_closures = true;
+    ImportHostState imports(loader, options);
     Vec<JsString> attributes;
     attributes.push(JsString::from_utf8("type"_str));
     runtime.set_supported_import_attributes(rstd::move(attributes));

@@ -2289,6 +2289,30 @@ class Heap {
         return id;
     }
 
+    auto allocate_closed_capture(const Rc<CaptureLayout> &layout, EnvironmentId outer,
+                                 slice<Value> arguments, slice<Value> constants) -> EnvironmentId {
+        if (layout->is_empty())
+            return outer;
+        auto &storage = *storage_.get();
+        storage.environment_index(outer).unwrap();
+        const auto id = reserve_environment();
+        auto &slot = storage.environments[id.slot];
+        slot.environment.insert(DeclarativeRecord::Scope{outer});
+        slot.environment->as_Declarative().record.initialize_closed(
+            layout, arguments, constants,
+            [&](const Value &value) { storage.validate(value).unwrap(); });
+        return id;
+    }
+
+    auto close_capture(EnvironmentId id, const Rc<CaptureLayout> &layout) -> EnvironmentId {
+        auto *record = declarative_environment(id).unwrap();
+        if (layout->is_empty())
+            return record->outer().unwrap();
+        record->close_capture(layout);
+        storage_.get()->binding_layout_changed(id);
+        return id;
+    }
+
     auto declarative_environment(EnvironmentId id) -> Result<DeclarativeRecord *, HeapError> {
         auto record = rstd_try(storage_.get()->resolve(id));
         if (!record->is_Declarative())

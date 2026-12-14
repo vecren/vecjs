@@ -272,6 +272,8 @@ struct FunctionInfo {
     Option<ExpressionId> initializer{};
     Vec<TailCallSite> tail_calls{};
     bool may_use_arguments{true};
+    usize body_expression_begin{usize::MAX};
+    usize body_expression_end{};
 
     auto can_bind_parameters_directly() const -> bool {
         return simple_parameters && !has_parameter_expressions &&
@@ -353,6 +355,31 @@ class Script {
     auto global_scope() const -> const ScopeInfo & { return data_->scopes[usize()]; }
     auto function(FunctionId id) const -> const FunctionInfo & {
         return data_->functions[id.index];
+    }
+    template <class Visit> auto visit_closure_names(FunctionId id, Visit visit) const -> bool {
+        const auto &fn = function(id);
+        if (!fn.strict || !fn.can_bind_parameters_directly() || fn.may_use_arguments ||
+            fn.body_expression_begin > fn.body_expression_end)
+            return false;
+        // The range includes nested functions. Only exclude names hidden throughout the body.
+        for (auto i = fn.body_expression_begin; i < fn.body_expression_end; ++i) {
+            const auto &expr = data_->expressions[i].data;
+            if (expr.is_This() || expr.is_NewTarget() || expr.is_SuperCall() ||
+                expr.is_SuperProperty())
+                return false;
+            if (!expr.is_Identifier())
+                continue;
+            const auto &name = expr.as_Identifier().name;
+            bool local = false;
+            for (const auto &parameter : fn.parameter_names)
+                if (parameter.name == name) {
+                    local = true;
+                    break;
+                }
+            if (!local)
+                visit(name);
+        }
+        return true;
     }
     auto is_tail_call(FunctionId function_id, ExpressionId expression_id,
                       Option<usize> chain_link = None()) const -> bool {

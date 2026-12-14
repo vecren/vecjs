@@ -46,6 +46,8 @@ struct RunOptions {
     rstd::uint64_t max_steps{1000000};
     bool bytecode{};
     bool optimize_bytecode{true};
+    // Hosts that inspect complete function environments must leave this disabled.
+    bool compact_closures{};
 };
 struct BytecodeStats {
     rstd::uint64_t compiled{};
@@ -2569,7 +2571,11 @@ class Runtime {
                                           window.arguments, call.lexical_this, init);
         };
         if (direct) {
-            const auto environment = capture(call.body->capture_initialization());
+            const auto environment =
+                options_.compact_closures && entry->closed
+                    ? heap_.allocate_closed_capture(entry->closed, code.environment,
+                                                    window.arguments, call.body->constants())
+                    : capture(call.body->capture_initialization());
             auto &owner = realm(target_realm);
             auto create = [&](Value &slot, FunctionId inner) {
                 auto parent = code.script_or_module.is_some()
@@ -2630,7 +2636,8 @@ class Runtime {
             return Ok(finish_bytecode_call(window.callee, rstd::move(iterator)));
         }
         auto closure = call.body->forward_closure([&](rstd::uint64_t instructions) {
-            return !heap_.collection_due() && try_charge_steps(0, instructions);
+            return !(options_.compact_closures && entry && entry->closed) &&
+                   !heap_.collection_due() && try_charge_steps(0, instructions);
         });
         if (closure.is_some()) {
             ++bytecode_stats_.calls;
@@ -3497,9 +3504,19 @@ class Runtime {
             set_binding_start(entered);
             return entered;
         }
-        void create_closure(Value &slot, const Script &script, ExpressionId expression,
+        void create_closure(Value &slot, const bytecode::Code &code, ExpressionId expression,
                             const Option<JsString> &name) {
+            const auto &script = code.script();
             const auto function = script.expression(expression).data.as_Function().function;
+            // Cold and interrupted activations close their actual bindings before publication.
+            if (runtime.options_.compact_closures) {
+                if (const auto *layout = code.capture_for_publication(function)) {
+                    const auto current = runtime.context_->lexical().value();
+                    const auto closed = runtime.heap_.close_capture(current, *layout);
+                    if (closed != current)
+                        runtime.context_->set_lexical(runtime.heap_.root(closed).unwrap()).unwrap();
+                }
+            }
             if (!closure_table)
                 closure_table = runtime.script_bytecode(script);
             (void)runtime.make_function_expression(&slot, closure_table, function, name);

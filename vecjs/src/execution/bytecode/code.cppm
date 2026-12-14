@@ -1924,11 +1924,15 @@ class Code {
 
     struct CaptureInfo {
         Rc<CaptureLayout> layout;
+        Rc<CaptureLayout> closed;
         FunctionId function{};
         Vec<FunctionId> array;
         Vec<CaptureLayout::Initializer> writes;
         usize bindings{};
         rstd::uint64_t extra_steps{};
+        void project(const Script &script) {
+            closed = layout->project(script, function, array.as_slice(), writes.as_slice());
+        }
     };
     Option<Box<CaptureInfo>> capture_;
 
@@ -2341,7 +2345,7 @@ class Code {
         return true;
     }
 
-    void set_capture_layout(Rc<CaptureLayout> layout) {
+    void set_capture_layout(Rc<CaptureLayout> layout, bool allow_projection) {
         if (!layout)
             return;
         capture_ = Some(Box<CaptureInfo>::make());
@@ -2354,6 +2358,8 @@ class Code {
         };
         if (return_path_.kind == ReturnKind::Closure) {
             entry.function = closure(return_path_.source);
+            if (allow_projection)
+                entry.project(script());
             return;
         }
 
@@ -2390,6 +2396,8 @@ class Code {
                 entry.writes = rstd::move(writes);
                 entry.bindings = bindings;
                 entry.extra_steps = extra_steps;
+                if (allow_projection)
+                    entry.project(script());
                 return;
             }
             const bool assignment = first.op == Op::ResolveBinding;
@@ -2920,6 +2928,13 @@ class Code {
     auto script() const -> const Script & { return *script_; }
     inline auto has_binding_context() const -> bool { return script_.is_some(); }
     auto needs_function_environment() const -> bool { return needs_function_environment_; }
+    auto capture_for_publication(FunctionId child) const -> const Rc<CaptureLayout> * {
+        const auto *entry = capture_info();
+        if (!entry || !entry->closed)
+            return nullptr;
+        const auto first = entry->array.is_empty() ? entry->function : entry->array[usize()];
+        return child.index == first.index ? &entry->closed : nullptr;
+    }
     auto capture_info() const -> const CaptureInfo * {
         return capture_.is_some() ? &**capture_ : nullptr;
     }

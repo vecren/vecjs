@@ -1329,9 +1329,12 @@ class BodyCompiler {
             return Err(code.unwrap_err());
         auto body = code.unwrap();
         if (optimize && managed_scopes_ && function_.is_some() &&
-            body->needs_function_environment() && suspension_mode_ == SuspensionMode::None)
-            body.get()->set_capture_layout(
-                CaptureLayout::create(script_.function(*function_), root_scope()));
+            body->needs_function_environment() && suspension_mode_ == SuspensionMode::None) {
+            const auto &fn = script_.function(*function_);
+            body.get()->set_capture_layout(CaptureLayout::create(fn, root_scope()),
+                                           fn.kind == FunctionKind::Ordinary || is_arrow(fn.kind) ||
+                                               fn.kind == FunctionKind::Method);
+        }
         if (generator)
             body.get()->stores_generator_parameters_ =
                 !managed_scopes_ || body.get()->layout_generator_scopes(*generator);

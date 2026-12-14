@@ -1015,8 +1015,7 @@ class Frame {
             else if (instruction.flags != 0)
                 name = Some(
                     JsString(code_->constants()[usize(instruction.flags - 1)].as_String().value));
-            context.create_closure(value_slot(stack_top_), code_->script(), ExpressionId{argument},
-                                   name);
+            context.create_closure(value_slot(stack_top_), *code_, ExpressionId{argument}, name);
             ++stack_top_;
             break;
         }

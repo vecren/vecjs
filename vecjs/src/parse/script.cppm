@@ -600,6 +600,7 @@ class Parser {
         auto function_scope = scope_;
         // Nested arrows and direct eval can observe an enclosing arguments binding.
         const auto references = arguments_references_;
+        const auto first_expression = script_.data_->expressions.len();
         Vec<StatementId> body;
         bool own_strict = false;
         if (is_arrow(kind) && !is(Punctuator::LeftBrace)) {
@@ -667,6 +668,8 @@ class Parser {
                           has_parameter_expressions,
                           rstd::move(parameter_names)};
         info.may_use_arguments = !simple || arguments_references_ != references;
+        info.body_expression_begin = first_expression;
+        info.body_expression_end = script_.data_->expressions.len();
         script_.data_.get()->functions.push(rstd::move(info));
         return Ok(rstd::move(id));
     }
