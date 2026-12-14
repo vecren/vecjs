@@ -55,17 +55,21 @@ auto echo(Item item) -> Item {
 auto tree(Tree value) -> Tree { return value; }
 auto count(u32 value) -> u32 { return value; }
 
+auto collector(Runtime &runtime) {
+    return runtime.make_host_function("collect"_str, 0, [](
+        HostContext context, Value, slice<Value>, slice<Value>) -> Result<Completion, Diagnostic> {
+        context->collect();
+        return Ok(Completion::normal(Value{}));
+    });
+}
+
 void check_module(slice<host::NativeFunction> functions, ref<str> source) {
     Runtime runtime;
     auto root = JsString::from_utf8("/"_str);
     host::FileModuleLoader loader(root);
     host::NativeModule module{"app/test"_str, functions};
     ASSERT_TRUE(module.install(runtime, loader).is_ok());
-    auto collect = runtime.make_host_function("collect"_str, 0, [](
-        HostContext context, Value, slice<Value>, slice<Value>) -> Result<Completion, Diagnostic> {
-        context->collect();
-        return Ok(Completion::normal(Value{}));
-    });
+    auto collect = collector(runtime);
     ASSERT_TRUE(collect.is_ok());
     Vec<HostModuleExport> exports;
     exports.push({JsString::from_utf8("collect"_str), collect.unwrap()});
@@ -121,6 +125,185 @@ TEST(VecjsNative, RecordsEnumsAndContainers) {
         rejects(() => tree(deep))
     )"_str);
     EXPECT_EQ(calls, 1);
+}
+
+struct UserId { u16 value; };
+struct NamedId { UserId id; };
+struct Query {
+    Option<NamedId> owner;
+    Vec<NamedId> entries;
+    float width;
+    f32 height;
+    double x;
+    f64 y;
+    i8 signed8;
+    u8 unsigned8;
+    i16 signed16;
+    u16 unsigned16;
+    unsigned key;
+};
+
+auto user(u16 value) -> Result<UserId, String> {
+    if (!value.to_primitive()) return Err(String::make("zero id"_str));
+    return Ok(UserId{value});
+}
+auto number_from_id(const UserId &id) -> Result<u16, String> {
+    if (id.value == u16(13)) return Err(String::make("reserved id"_str));
+    return Ok(u16(id.value));
+}
+auto named(UserId value) -> NamedId { return {value}; }
+auto unnamed(NamedId value) -> UserId { return value.id; }
+auto query(Query value) -> Query { ++calls; return value; }
+auto accept_id(UserId value) -> u16 { return value.value; }
+auto create_id(u16 value) -> UserId { return {value}; }
+
+using host::NativeMember;
+using host::NativeRecord;
+using host::NativeConversion;
+
+struct QueryTypes {
+    static constexpr auto describe(UserId *) {
+        return NativeConversion<u16, &user, &number_from_id>{};
+    }
+    static constexpr auto describe(NamedId *) {
+        return NativeConversion<UserId, &named, &unnamed>{};
+    }
+    static constexpr auto describe(Query *) {
+        return NativeRecord<NativeMember<&Query::owner, "owner">, NativeMember<&Query::entries, "entries">,
+                            NativeMember<&Query::width, "width">, NativeMember<&Query::height, "height">,
+                            NativeMember<&Query::x, "x">, NativeMember<&Query::y, "y">,
+                            NativeMember<&Query::signed8, "signed8">, NativeMember<&Query::unsigned8, "unsigned8">,
+                            NativeMember<&Query::signed16, "signed16">, NativeMember<&Query::unsigned16, "unsigned16">,
+                            NativeMember<&Query::key, "key">>{};
+    }
+    static constexpr auto path(unsigned i) -> ref<str> {
+        return i == 0 ? "test.query(value)"_str : "test.query(result)"_str;
+    }
+};
+struct ReadId {
+    static constexpr auto describe(UserId *) { return NativeConversion<u16, &user, nullptr>{}; }
+};
+struct WriteId {
+    static constexpr auto describe(UserId *) { return NativeConversion<u16, nullptr, &number_from_id>{}; }
+};
+
+struct Ids { Vec<u16> items; };
+struct Batch { Vec<Option<Ids>> groups; };
+auto read_ids(Vec<u16> items) -> Ids { return {rstd::move(items)}; }
+auto write_ids(Ids ids) -> Vec<u16> { return rstd::move(ids.items); }
+auto batch(Batch input) -> Batch { return input; }
+struct BatchTypes {
+    static constexpr auto describe(Ids *) { return NativeConversion<Vec<u16>, &read_ids, &write_ids>{}; }
+    static constexpr auto describe(Batch *) { return NativeRecord<NativeMember<&Batch::groups, "groups">>{}; }
+};
+
+TEST(VecjsNative, CustomConversionsAndNumberBounds) {
+    const host::NativeFunction functions[]{
+        host::NativeFunction::typed<&query, QueryTypes>("query"_str),
+        host::NativeFunction::typed<&accept_id, ReadId>("accept"_str),
+        host::NativeFunction::typed<&batch, BatchTypes>("batch"_str),
+        host::NativeFunction::typed<&create_id, WriteId>("create"_str)};
+    calls = 0;
+    check_module(slice<host::NativeFunction>::from_array(functions), R"(
+        import { query, accept, batch, create } from "app/test"
+        const q = {owner: null, entries:[1,2], width:1.25, height:-0.5, x:1.e200, y:-2.5,
+            signed8:-128, unsigned8:255, signed16:-32768, unsigned16:65535, key:4294967295}
+        const out = query({...q, owner: 9})
+        if (out.owner !== 9 || out.entries[1] !== 2 || out.height !== -0.5 || out.x !== q.x ||
+            out.y !== -2.5 || out.key !== q.key || out.signed8 !== -128 || out.signed16 !== -32768) throw 1
+        if (accept(4) !== 4 || create(2) !== 2) throw 2
+        const groups = batch({groups: [[1,2], null, [65535]]}).groups
+        if (groups[0][1] !== 2 || groups[1] !== null || groups[2][0] !== 65535) throw 6
+        function reject(value, text) {
+            try { query({...q,...value}) }
+            catch(e) { if (e instanceof TypeError && String(e).includes(text)) return; throw e }
+            throw 3
+        }
+        reject({entries:[1,0]}, "test.query(value).entries[1]: zero id")
+        reject({entries:[13]}, "test.query(result).entries[0]: reserved id")
+        reject({owner:0}, "test.query(value).owner: zero id")
+        reject({signed8:128}, ".signed8")
+        reject({unsigned8:-1}, ".unsigned8")
+        reject({signed16:32768}, ".signed16")
+        reject({unsigned16:3.5}, ".unsigned16")
+        reject({key:4294967296}, ".key")
+        reject({width:1.e40}, ".width")
+        reject({height:Infinity}, ".height")
+        reject({x:NaN}, ".x")
+        reject({y:-Infinity}, ".y")
+        const thrown = {}
+        try { query({...q, get owner(){ throw thrown } }); throw 4 } catch(e) { if(e !== thrown) throw 5 }
+    )"_str);
+    EXPECT_EQ(calls, 2);
+}
+
+auto signed64(i64 value) -> i64 { return value; }
+auto unsigned64(u64 value) -> u64 { return value; }
+auto too_small() -> i64 { return i64(-9007199254740992LL); }
+auto too_large() -> u64 { return u64(9007199254740992ULL); }
+
+TEST(VecjsNative, SafeIntegerNumbers) {
+    const host::NativeFunction functions[]{
+        host::NativeFunction::typed<&signed64>("signed64"_str),
+        host::NativeFunction::typed<&unsigned64>("unsigned64"_str),
+        host::NativeFunction::typed<&too_small>("tooSmall"_str),
+        host::NativeFunction::typed<&too_large>("tooLarge"_str)};
+    check_module(slice<host::NativeFunction>::from_array(functions), R"(
+        import { signed64, unsigned64, tooSmall, tooLarge } from "app/test"
+        const max = 9007199254740991
+        if (signed64(-max) !== -max || signed64(max) !== max ||
+            unsigned64(max) !== max || unsigned64(0) !== 0) throw 1
+        function reject(fn) {
+            try { fn() }
+            catch(e) { if (e instanceof TypeError && String(e).includes("safe JavaScript integer")) return; throw e }
+            throw 2
+        }
+        reject(() => signed64(max + 1))
+        reject(() => signed64(-max - 1))
+        reject(() => signed64(0.25))
+        reject(() => unsigned64(-1))
+        reject(() => unsigned64(max + 1))
+        reject(tooSmall)
+        reject(tooLarge)
+    )"_str);
+}
+
+TEST(VecjsNative, DecodeOutsideHostFunction) {
+    Runtime runtime;
+    auto collect = collector(runtime).unwrap();
+    Value args[]{collect.value()};
+    auto make = runtime.run(parse_script(R"(
+        (function(collect) {
+            let reads = 0;
+            return {
+                get data() {
+                    ++reads;
+                    return {value: 2, get children() {
+                        return [{get value() {collect(); return 3}, children: []}]
+                    }}
+                },
+                get invalid() {return {get value() {throw "getter failed"}, children: []}},
+                get count() {return reads}
+            }
+        })
+    )"_str).unwrap()).unwrap();
+    auto object = runtime.call(*make.completion().value(), {}, slice<Value>::from_array(args)).unwrap();
+    auto props = *object.completion().value();
+    auto data = runtime.get(props, JsString::from_utf8("data"_str)).unwrap();
+    auto node = host::decode_native<Tree, Types>(runtime, *data.completion().value(), "item.data"_str);
+    ASSERT_TRUE(node.is_ok() && node->value == i32(2) && node->children.len() == usize(1));
+    EXPECT_TRUE(node->children[usize()].value == i32(3));
+    auto reads = runtime.get(props, JsString::from_utf8("count"_str)).unwrap();
+    EXPECT_EQ(reads.completion().value()->as_Number().value, 1.);
+    auto failed = runtime.get(props, JsString::from_utf8("invalid"_str)).unwrap();
+    auto failure = host::decode_native<Tree, Types>(runtime, *failed.completion().value(), "item.invalid"_str);
+    EXPECT_TRUE(failure.is_err() && failure.unwrap_err().as_str() == "getter failed"_str);
+    auto numeric = host::decode_native<UserId, ReadId>(runtime, Value::Number(8), "item.id"_str);
+    EXPECT_TRUE(numeric.is_ok() && numeric->value == u16(8));
+    auto invalid = host::decode_native<UserId, ReadId>(runtime, Value::Number(0), "item.id"_str);
+    EXPECT_TRUE(invalid.is_err() && invalid.unwrap_err().as_str() == "item.id: zero id"_str);
+    auto value = runtime.get(props, JsString::from_utf8("missing"_str));
+    EXPECT_TRUE(value.is_ok() && value->completion().value()->is_Undefined());
 }
 
 #if defined(LITO_FEAT_SERDE)

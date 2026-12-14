@@ -18,6 +18,7 @@ default = false
 options = ["-Wall", "-Wextra", "-Werror=return-type"]
 
 [dependencies]
+bindgento-values = { path = "../../../litocpp/bindgento/values", version = "0.1.0", pub = true }
 vecjs = { workspace = true, pub = true }
 rstd-serde = { version = "0.1.19", condition = "feature.serde", pub = true }
 ncrequest = { version = "0.2.0", condition = "feature.http", pub = true }

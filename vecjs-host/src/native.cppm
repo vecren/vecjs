@@ -4,75 +4,40 @@ module;
 export module vecjs.host:native;
 
 import vecjs;
+export import bindgento.values;
 import :modules.loader;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace vecjs::host {
-template <class T>
-concept NativeScalar = rstd::mtp::same_as<T, i32> || rstd::mtp::same_as<T, u32> ||
-                       rstd::mtp::same_as<T, bool> || rstd::mtp::same_as<T, String>;
+using bindgento::values::NativeScalar;
+using bindgento::values::NativeName;
+using bindgento::values::NativeMember;
+using bindgento::values::NativeRecord;
+using bindgento::values::NativeCase;
+using bindgento::values::NativeEnum;
+using bindgento::values::NativeConversion;
 
 template <NativeScalar T>
 auto decode_native(const Value &value) -> Result<T, ref<str>> {
-    if constexpr (rstd::mtp::same_as<T, i32>) {
-        if (value.is_Number()) {
-            const auto number = value.as_Number().value;
-            if (number >= -2147483648. && number <= 2147483647. &&
-                double(rstd::int32_t(number)) == number)
-                return Ok(i32(rstd::int32_t(number)));
-        }
-        return Err("expected a signed 32-bit integer"_str);
-    } else if constexpr (rstd::mtp::same_as<T, u32>) {
-        if (value.is_Number()) {
-            const auto number = value.as_Number().value;
-            if (number >= 0. && number <= 4294967295. && double(rstd::uint32_t(number)) == number)
-                return Ok(u32(rstd::uint32_t(number)));
-        }
-        return Err("expected an unsigned 32-bit integer"_str);
-    } else if constexpr (rstd::mtp::same_as<T, String>) {
+    if constexpr (rstd::mtp::same_as<T, String>) {
         if (!value.is_String() || !value.as_String().value.is_well_formed())
             return Err("expected a well-formed string"_str);
         return Ok(value.as_String().value.to_utf8_lossy());
-    } else {
+    } else if constexpr (rstd::mtp::same_as<T, bool>) {
         if (!value.is_Boolean())
             return Err("expected a boolean"_str);
         return Ok(value.as_Boolean().value);
+    } else {
+        if (!value.is_Number()) return Err("expected a number"_str);
+        return bindgento::values::decode_number<T>(value.as_Number().value);
     }
 }
-
-template <rstd::size_t N>
-struct NativeName {
-    char bytes[N];
-    constexpr NativeName(const char (&name)[N]) {
-        for (rstd::size_t i = 0; i < N; ++i)
-            bytes[i] = name[i];
-    }
-    auto text() const -> ref<str> {
-        return ref<str>::from_raw_parts_unchecked(reinterpret_cast<const rstd::byte *>(bytes), usize(N - 1));
-    }
-};
-
-template <auto Pointer, NativeName Name> struct NativeMember;
-template <class O, class T, T O::*Pointer, NativeName Name>
-struct NativeMember<Pointer, Name> {
-    using Type = T;
-    static constexpr auto pointer = Pointer;
-    static constexpr auto name = Name;
-};
-template <class... Fields> struct NativeRecord {};
-
-template <auto Variant, NativeName Name>
-struct NativeCase {
-    static constexpr auto value = Variant;
-    static constexpr auto name = Name;
-};
-template <class... Cases> struct NativeEnum {};
 }
 
 namespace vecjs::host {
-template <class T> using Converted = Result<T, ref<str>>;
+using bindgento::values::Converted;
 using HostResult = Result<Completion, Diagnostic>;
 
 struct Scalars {
@@ -85,18 +50,26 @@ struct Scalars {
         else if constexpr (rstd::mtp::same_as<T, String>)
             return Ok(Value::String(JsString::from_utf8(value.as_str())));
         else
-            return Ok(Value::Number(double(value.to_primitive())));
+            return Ok(Value::Number(rstd_try(bindgento::values::encode_number(value))));
     }
 };
 
-class NativeCall {
+struct NativeValues {
+    using Value = vecjs::Value;
+    static auto object_value(const Value &value) -> bool { return value.is_Object(); }
+    static auto same(const Value &a, const Value &b) -> bool { return a.as_Object().id == b.as_Object().id; }
+    static auto is_null(const Value &value) -> bool { return value.is_Null(); }
+    static auto null() -> Value { return Value::Null(); }
+    static auto text(ref<str> name) -> Value { return Value::String(JsString::from_utf8(name)); }
+    template <NativeScalar T>
+    static auto scalar(const Value &input) -> Converted<T> { return decode_native<T>(input); }
+    template <NativeScalar T>
+    static auto put_scalar(const T &input) -> Converted<Value> { return Scalars{}.encode(input); }
+};
+
+class NativeCall : public NativeValues, public bindgento::values::Traversal<NativeValues> {
     HostContext host_;
     Option<HostResult> failure_;
-    static constexpr unsigned node_limit_ = 100000;
-    static constexpr unsigned depth_limit_ = 32;
-    unsigned depth_{};
-    unsigned remaining_{node_limit_};
-    ObjectId ancestors_[depth_limit_];
 
     // HostServices retains the returned values for the lifetime of the call.
     auto checked(HostResult result) -> Converted<Value> {
@@ -115,37 +88,15 @@ class NativeCall {
         return Ok(Completion::normal(result.unwrap()));
     }
 
-    struct Limits {
-        unsigned depth;
-        bool per_value;
-    };
-    class Frame {
-        NativeCall &call_;
-        ref<str> error_;
-      public:
-        explicit Frame(NativeCall &call, const Value &input = {}, Limits limits = {depth_limit_, false})
-            : call_(call) {
-            if (limits.per_value && !call.depth_) call.remaining_ = node_limit_;
-            if (call.depth_ >= limits.depth || call.depth_ == depth_limit_ || !call.remaining_) {
-                error_ = "native conversion limit exceeded"_str;
-                return;
-            }
-            if (input.is_Object()) {
-                for (unsigned i = 0; i < call.depth_; ++i) {
-                    if (call.ancestors_[i] == input.as_Object().id) {
-                        error_ = "cyclic input to native function"_str;
-                        return;
-                    }
-                }
-            }
-            --call.remaining_;
-            call.ancestors_[call.depth_++] = input.is_Object() ? input.as_Object().id : ObjectId{};
-        }
-        Frame(const Frame &) = delete;
-        ~Frame() { if (error_.is_empty()) --call_.depth_; }
-        auto error() const -> ref<str> { return error_; }
-    };
-
+    auto property(const Value &value, ref<str> key) -> Converted<Value> {
+        return get(value, JsString::from_utf8(key));
+    }
+    auto append(const Value &target, usize index, Value item) -> Converted<empty> {
+        return define(target, number::to_string(double(index.to_primitive())), rstd::move(item));
+    }
+    auto set(const Value &target, ref<str> key, Value item) -> Converted<empty> {
+        return define(target, JsString::from_utf8(key), rstd::move(item));
+    }
     auto object() -> Converted<Value> { return checked(host_->make_object()); }
     auto array() -> Converted<Value> { return checked(host_->make_array()); }
     auto keys(const Value &target) -> Converted<Value> { return checked(host_->object_keys(target)); }
@@ -173,127 +124,47 @@ class NativeCall {
             return Err("expected an array"_str);
         auto size = rstd_try(get(value, JsString::from_utf8("length"_str)));
         auto count = rstd_try(decode_native<u32>(size)).to_primitive();
-        if (count > remaining_) return Err("native array exceeds conversion limit"_str);
-        return Ok(usize(count));
+        return checked_length(count);
     }
 };
 
 template <class Policy>
-struct NativeCodec {
-    NativeCall &call;
-
-    template <class T>
-    auto decode(const Value &input) -> Converted<T> {
-        NativeCall::Frame frame(call, input);
-        if (!frame.error().is_empty()) return Err(frame.error());
-        return read(input, static_cast<T *>(nullptr));
-    }
-    template <class T>
-    auto encode(const T &value) -> Converted<Value> {
-        NativeCall::Frame frame(call);
-        if (!frame.error().is_empty()) return Err(frame.error());
-        return write(value);
-    }
-
-    template <class T>
-    auto read(const Value &input, Option<T> *) -> Converted<Option<T>> {
-        if (input.is_Null()) return Ok(None<T>());
-        auto item = rstd_try(read(input, static_cast<T *>(nullptr)));
-        return Ok(Some(rstd::move(item)));
-    }
-    template <class T>
-    auto read(const Value &input, Vec<T> *) -> Converted<Vec<T>> {
-        auto length = rstd_try(call.length(input));
-        auto values = Vec<T>::with_capacity(length);
-        for (usize i{}; i < length; ++i) {
-            auto item = rstd_try(call.at(input, i));
-            values.push(rstd_try(decode<T>(item)));
-        }
-        return Ok(rstd::move(values));
-    }
-    template <class T>
-    auto read(const Value &input, T *) -> Converted<T> {
-        if constexpr (NativeScalar<T>)
-            return decode_native<T>(input);
-        else
-            return from<T>(input, Policy::describe(static_cast<T *>(nullptr)));
-    }
-
-    template <class T, class... Fields>
-    auto from(const Value &input, NativeRecord<Fields...> record, auto &&...values) -> Converted<T> {
-        constexpr auto index = sizeof...(values);
-        if constexpr (!index) rstd_try(call.record(input));
-        if constexpr (index == sizeof...(Fields)) {
-            return Ok(T{rstd::move(values)...});
-        } else {
-            using Field = rstd::mtp::pack_element_t<index, Fields...>;
-            auto property = rstd_try(call.get(input, JsString::from_utf8(Field::name.text())));
-            auto value = rstd_try(decode<typename Field::Type>(property));
-            return from<T>(input, record, rstd::move(values)..., rstd::move(value));
-        }
-    }
-    template <class T, class... Cases>
-    auto from(const Value &input, NativeEnum<Cases...>) -> Converted<T> {
-        auto name = rstd_try(decode_native<String>(input));
-        Option<T> result;
-        auto match = [&]<class Case>() {
-            if (name.as_str() == Case::name.text()) result = Some(T(Case::value));
-        };
-        (match.template operator()<Cases>(), ...);
-        if (!result) return Err("unknown native enum variant"_str);
-        return Ok(result.unwrap());
-    }
-
-    template <class T>
-    auto write(const Option<T> &value) -> Converted<Value> {
-        if (!value) return Ok(Value::Null());
-        return write(*value);
-    }
-    template <class T>
-    auto write(const Vec<T> &items) -> Converted<Value> {
-        auto result = rstd_try(call.array());
-        usize index{};
-        for (const auto &item : items) {
-            auto value = rstd_try(encode(item));
-            rstd_try(call.define(result, number::to_string(double(index.to_primitive())), rstd::move(value)));
-            ++index;
-        }
-        return Ok(rstd::move(result));
-    }
-    template <class T>
-    auto write(const T &value) -> Converted<Value> {
-        if constexpr (NativeScalar<T>)
-            return Scalars{}.encode(value);
-        else
-            return into(value, Policy::describe(static_cast<T *>(nullptr)));
-    }
-    template <class T, class... Fields>
-    auto into(const T &value, NativeRecord<Fields...>) -> Converted<Value> {
-        auto result = rstd_try(call.object());
-        auto set = [&]<class Field>() -> Converted<empty> {
-            auto child = rstd_try(encode(value.*Field::pointer));
-            return call.define(result, JsString::from_utf8(Field::name.text()), rstd::move(child));
-        };
-        auto status = Converted<empty>(Ok(empty{}));
-        if (!((status = set.template operator()<Fields>()).is_ok() && ...))
-            return Err(status.unwrap_err());
-        return Ok(rstd::move(result));
-    }
-    template <class T, class... Cases>
-    auto into(const T &value, NativeEnum<Cases...>) -> Converted<Value> {
-        Option<Value> result;
-        auto match = [&]<class Case>() {
-            if (value == Case::value)
-                result = Some(Value::String(JsString::from_utf8(Case::name.text())));
-        };
-        (match.template operator()<Cases>(), ...);
-        if (!result) return Err("unknown native enum variant"_str);
-        return Ok(result.unwrap());
-    }
+struct NativeCodec : bindgento::values::Codec<Policy, NativeCall> {
+    using bindgento::values::Codec<Policy, NativeCall>::Codec;
 };
 }
 
 export namespace vecjs::host {
+template <class T, class Policy>
+auto decode_native(Runtime &runtime, const Value &input, ref<str> path = {}) -> Result<T, String> {
+    Option<T> value;
+    String error;
+    auto result = runtime.with_host_context([&](HostContext context) -> HostResult {
+        rstd_try(context->retain(input));
+        NativeCall state(context);
+        NativeCodec<Policy> codec{state, path};
+        auto item = codec.template decode<T>(input);
+        if (item.is_err()) {
+            error = String::make(item.unwrap_err());
+            return state.finish(Ok(Value{}));
+        }
+        value = Some(item.unwrap());
+        return Ok(Completion::normal(Value{}));
+    });
+    if (result.is_err()) return Err(String::make(result.unwrap_err().message));
+    if (result->completion().abrupt()) {
+        auto thrown = *result->completion().value();
+        if (thrown.is_Object()) {
+            auto message = runtime.heap().own_data_property(thrown.as_Object().id, JsString::from_utf8("message"_str));
+            if (message.is_ok() && *message) thrown = (*message)->value;
+        }
+        if (thrown.is_String()) return Err(thrown.as_String().value.to_utf8_lossy());
+        return Err(rstd::format("{}: property access threw", path));
+    }
+    if (!value) return Err(rstd::move(error));
+    return Ok(value.unwrap());
+}
+
 class NativeFunction {
   public:
     using Invoke = auto (*)(HostContext, slice<Value>) -> Result<Completion, Diagnostic>;
@@ -306,21 +177,6 @@ class NativeFunction {
     constexpr NativeFunction(ref<str> name, unsigned arity, Invoke entry)
         : name_(name), arity_(arity), entry_(entry) {}
 
-    template <auto Fn, class Codec, class R, class... A>
-    static auto call(Codec &codec, slice<Value> args, R (*)(A...), auto &&...values) -> Converted<Value> {
-        constexpr auto index = sizeof...(values);
-        if constexpr (index < sizeof...(A)) {
-            using T = rstd::mtp::pack_element_t<index, A...>;
-            auto next = rstd_try(codec.template decode<T>(args[usize(index)]));
-            return call<Fn>(codec, args, Fn, rstd::move(values)..., rstd::move(next));
-        } else if constexpr (rstd::mtp::same_as<R, void>) {
-            Fn(rstd::move(values)...);
-            return Ok(Value{});
-        } else {
-            return codec.encode(Fn(rstd::move(values)...));
-        }
-    }
-
     template <auto Fn, class Types, class R, class... A>
     static constexpr auto bind(ref<str> name, R (*)(A...)) -> NativeFunction {
         static_assert(Fn != nullptr && (!__is_reference(A) && ...) && !__is_reference(R),
@@ -328,16 +184,17 @@ class NativeFunction {
         return {name, sizeof...(A), [](HostContext context, slice<Value> args) -> HostResult {
             if (args.len() != usize(sizeof...(A)))
                 return Ok(context->type_error("wrong native argument count"_str));
+            auto parameter = [&](unsigned i) -> const Value & { return args[usize(i)]; };
             if constexpr (rstd::mtp::same_as<Types, void> && (NativeScalar<A> && ...) &&
                           (NativeScalar<R> || rstd::mtp::same_as<R, void>)) {
                 Scalars codec;
-                auto result = call<Fn>(codec, args, Fn);
+                auto result = bindgento::values::invoke<Fn, Value>(codec, Fn, parameter);
                 if (result.is_err()) return Ok(context->type_error(result.unwrap_err()));
                 return Ok(Completion::normal(result.unwrap()));
             } else {
                 NativeCall state(context);
                 NativeCodec<Types> codec{state};
-                return state.finish(call<Fn>(codec, args, Fn));
+                return state.finish(bindgento::values::invoke<Fn, Value>(codec, Fn, parameter));
             }
         }};
     }

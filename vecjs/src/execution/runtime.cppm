@@ -5266,6 +5266,27 @@ class Runtime {
         return invoke_rooted(function, receiver, arguments, options, None());
     }
 
+    // The adapter owns temporary roots only for the duration of the callback.
+    template <class F>
+    auto with_host_context(F &&callback, RunOptions options = {}) -> Result<Execution, Diagnostic> {
+        bool reset_limits = active_entries_ == 0;
+        CounterGuard active(active_entries_);
+        if (reset_limits)
+            initialize_limits(options);
+        HostAdapter context{*this, {}, {}, None()};
+        auto result = rstd_try(context.completed(callback(rstd::dyn<HostServices>::from_ref(context))));
+        auto root = heap_.root(*result.value());
+        if (root.is_err())
+            return Err(context.fail("invalid host result"_str));
+        return Ok(Execution(root.unwrap(), rstd::move(result)));
+    }
+
+    auto get(Value object, PropertyKey key, RunOptions options = {}) -> Result<Execution, Diagnostic> {
+        return with_host_context([&](HostContext host) {
+            return host->get(rstd::move(object), rstd::move(key));
+        }, options);
+    }
+
     // These methods run on the Runtime thread; I/O workers carry only HostTaskId and owned data.
     auto start_host_task(Value resolve, Value reject) -> Result<HostTaskId, Diagnostic> {
         if (host_tasks_.len() >= agent_.max_host_tasks ||
