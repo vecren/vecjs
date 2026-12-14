@@ -25,11 +25,13 @@ using namespace rstd::literals;
 export namespace vecjs::bytecode {
 
 enum class BindingLoad { Miss, Value, Property };
+enum class SlotCall { Miss, Returned, Thrown, Linked };
 
 class Frame {
     class SavedReference {
         RSTD_ENUM(SavedReference, (Binding, (BindingTarget target; usize index;)),
-                  (Named, (ObjectId base; usize index;)), (Full, (Reference value;)))
+                  (Named, (ObjectId base; usize index;)), (Indexed, (ObjectId base; double key;)),
+                  (Full, (Reference value;)))
 
       public:
         template <class V, class E> void trace(V &value, E &environment) const {
@@ -37,6 +39,8 @@ class Frame {
                 as_Binding().target.trace(value, environment);
             else if (is_Named())
                 value(Value::Object(as_Named().base));
+            else if (is_Indexed())
+                value(Value::Object(as_Indexed().base));
             else
                 as_Full().value.trace(value, environment);
         }
@@ -161,6 +165,10 @@ class Frame {
             const auto &named = saved.as_Named();
             saved = SavedReference::Full(context.property_reference(
                 Value::Object(named.base), code_->named_property(named.index).key.value()));
+        } else if (saved.is_Indexed()) {
+            const auto &indexed = saved.as_Indexed();
+            saved = SavedReference::Full(context.property_reference(Value::Object(indexed.base),
+                                                                    Value::Number(indexed.key)));
         }
         return saved.as_Full().value;
     }
@@ -181,6 +189,10 @@ class Frame {
             const auto &named = saved.as_Named();
             return context.try_store_property(named.base, code_->named_property(named.index).key,
                                               value);
+        }
+        if (saved.is_Indexed()) {
+            const auto &indexed = saved.as_Indexed();
+            return context.try_store_array_element(indexed.base, indexed.key, value);
         }
         return context.try_store_property(saved.as_Full().value, value);
     }
@@ -458,10 +470,6 @@ class Frame {
             drop();
             break;
         }
-        case Op::ResolveProperty:
-            push_reference(context.property_reference(operand(usize(2)), operand(usize(1))));
-            truncate_stack(stack_top_ - usize(2));
-            break;
         case Op::ResolvePrivate: {
             const auto &name = code_->constants()[argument].as_String().value;
             push_reference(context.private_reference(pop(), name));
@@ -900,6 +908,11 @@ class Frame {
                 context.next_iteration(code_->script(), ScopeId{argument});
             break;
         case Op::BindPattern:
+            if (instruction.flags && context.try_initialize_identifier(
+                                         code_->script(), PatternId{argument}, operand(usize(1)))) {
+                drop();
+                break;
+            }
             continuation().binding =
                 Some(BindingRequest{code_->script(), PatternId{argument}, context.snapshot(), pop(),
                                     instruction.flags != 0});
@@ -1066,6 +1079,76 @@ class Frame {
         // A local input or the bound may alias either mutable slot.
         while (context.try_charge_instructions(folded ? 6 : 9, steps)) {
             operators::apply_number_binary(op, target, operand->as_Number().value);
+            if (!advance_loop(context, header, counter, increment, bound, condition))
+                return;
+        }
+    }
+
+    static inline auto element_key(double index, const Operation *base, const Value *constants)
+        -> double {
+        if (base->flags == 2)
+            return index;
+        auto computed = Value::Number(index);
+        Code::evaluate_number_constants(computed, base + 2, constants);
+        return computed.as_Number().value;
+    }
+
+    template <class Context>
+    [[gnu::noinline]] void element_loop(Context &context, usize header, double &counter,
+                                        bool increment, const Value &bound, bool store) {
+        const auto *test = &code_->operations()[header];
+        const auto *base = test + (store ? 4 : 5);
+        const auto *constants = code_->constants().as_raw_ptr();
+        auto read = [&](const Operation &source) -> const Value * {
+            return source.op == Op::Constant
+                       ? constants + source.operand.to_primitive()
+                       : slot_input(source.operand,
+                                    initialized_.is_empty() ? nullptr : initialized_.data(),
+                                    values_.data());
+        };
+        const auto *array = read(*base);
+        const auto *key = read(base[1]);
+        if (!array || !array->is_Object() || !key || !key->is_Number())
+            return;
+        const auto object = array->as_Object().id;
+        const auto condition = static_cast<Punctuator>(test[2].operand.to_primitive());
+        const auto &source = base[base->flags + 1];
+        if (store) {
+            const auto *value = read(source);
+            if (!value)
+                return;
+            const auto *first = &source + 1;
+            const auto extra = source.op == Op::LoadSlotNumber ? first->flags : 0;
+            if (extra && !value->is_Number())
+                return;
+            context.with_array_writer(object, base->flags + 8 + extra, 3, [&](auto write) {
+                do {
+                    const auto index = element_key(key->as_Number().value, base, constants);
+                    if (extra) {
+                        auto computed = Value::Number(value->as_Number().value);
+                        Code::evaluate_number_constants(computed, first, constants);
+                        if (!write(index, computed))
+                            return;
+                    } else if (!write(index, *value)) {
+                        return;
+                    }
+                } while (advance_loop(context, header, counter, increment, bound, condition));
+            });
+            return;
+        }
+        const auto slot = test[4].operand;
+        auto &target = value_slot(slot);
+        if ((!initialized_.is_empty() && !initialized_[slot]) || !target.is_Number())
+            return;
+        const auto op =
+            operators::assignment_operation(static_cast<Punctuator>(source.operand.to_primitive()));
+        for (;;) {
+            const auto *value = context.borrow_array_element(
+                object, element_key(key->as_Number().value, base, constants));
+            if (!value || !value->is_Number() ||
+                !context.try_charge_instructions(base->flags + 9, 4))
+                return;
+            operators::apply_number_binary(op, target, value->as_Number().value);
             if (!advance_loop(context, header, counter, increment, bound, condition))
                 return;
         }
@@ -1496,13 +1579,10 @@ class Frame {
                     pc_ += usize(count);
                     remaining = 1;
                 }
-                bool thrown{};
-                if (value &&
-                    context.try_slot_call(output(), *callee, receiver, *value, remaining, thrown)) {
-                    pc_ += usize(remaining);
-                    if (thrown) [[unlikely]]
-                        return Ok(Completion::throw_(rstd::move(output())));
-                } else {
+                const auto call =
+                    value ? context.try_slot_call(output(), *callee, receiver, *value, remaining)
+                          : SlotCall::Miss;
+                if (call == SlotCall::Miss) {
                     output() = *callee;
                     // A computed argument is already in its final slot. Resume at Call.
                     if (remaining == 1) {
@@ -1510,8 +1590,65 @@ class Frame {
                         stack_top_ += usize(3);
                         break;
                     }
+                } else {
+                    pc_ += usize(remaining);
+                    if (call == SlotCall::Thrown) [[unlikely]]
+                        return Ok(Completion::throw_(rstd::move(output())));
+                    if (call == SlotCall::Linked) {
+                        auto &target = output();
+                        target = *callee;
+                        output(usize(1)) = receiver;
+                        auto &arg = output(usize(2));
+                        if (remaining != 1)
+                            arg = *value;
+                        stack_top_ += usize(3);
+                        const auto &site = instructions[pc_ - usize(1)];
+                        if (rstd_try(context.call_linked(target, receiver, arg, site.span)))
+                            return Ok(Completion::throw_(rstd::move(target)));
+                        truncate_stack(stack_top_ - usize(2));
+                        break;
+                    }
                 }
                 ++stack_top_;
+                break;
+            }
+            case Op::LoadSlotElement: {
+                const auto *base = read_slot(argument);
+                if (!base) [[unlikely]]
+                    return Ok(context.uninitialized_local(slots[argument].name));
+                const auto *key = read_input(cursor[1]);
+                if (!base->is_Object() || !key || !key->is_Number()) {
+                    push(*base);
+                    break;
+                }
+                const auto object = base->as_Object().id;
+                const auto index = element_key(key->as_Number().value, cursor, constants);
+                const auto offset = instruction.flags;
+                const auto &access = cursor[offset];
+                if (access.op == Op::ResolveProperty) {
+                    if (access.flags == Operation::direct_element_store) {
+                        const auto *value = read_input(cursor[offset + 1]);
+                        if (value &&
+                            context.try_store_array_element(object, index, *value, offset + 2, 1)) {
+                            pc_ += usize(offset + 3);
+                            break;
+                        }
+                    }
+                    if (context.try_charge_instructions(offset)) {
+                        references_.push(SavedReference::Indexed(object, index));
+                        pc_ += usize(offset);
+                        break;
+                    }
+                } else if (const auto *value = context.borrow_array_element(object, index);
+                           value && context.try_charge_instructions(offset, 1)) {
+                    output() = *value;
+                    ++stack_top_;
+                    if (access.op == Op::LoadPropertyForCall)
+                        push(*base);
+                    pc_ += usize(offset);
+                    break;
+                }
+                push(*base);
                 break;
             }
             case Op::LoadSlotProperty:
@@ -1586,6 +1723,28 @@ class Frame {
                     apply_number_constants(destination, cursor + 1);
                 stack_top_ += for_call && (!property || loaded == BindingLoad::Property)
                                   ? usize(2) : usize(1);
+                break;
+            }
+            case Op::ResolveProperty: {
+                const auto &base = input(usize(2));
+                const auto &key = input(usize(1));
+                if (base.is_Object() && key.is_Number()) {
+                    if (instruction.flags == Operation::direct_element_store) {
+                        const auto *value = read_input(cursor[1]);
+                        if (value &&
+                            context.try_store_array_element(base.as_Object().id,
+                                                            key.as_Number().value, *value, 2, 1)) {
+                            truncate_stack(stack_top_ - usize(2));
+                            pc_ += usize(3);
+                            break;
+                        }
+                    }
+                    references_.push(
+                        SavedReference::Indexed(base.as_Object().id, key.as_Number().value));
+                } else {
+                    push_reference(context.property_reference(base, key));
+                }
+                truncate_stack(stack_top_ - usize(2));
                 break;
             }
             case Op::LoadProperty:
@@ -1759,16 +1918,20 @@ class Frame {
                             jump(context, header);
                             ++pc_;
                             compare_slot(test, next, right->as_Number().value);
-                            // These bodies neither allocate nor re-enter. The back edge just
-                            // polled.
+                            // These bodies cannot collect or re-enter. The back edge just polled.
                             if ((instruction.flags &
-                                 (Operation::binding_store_loop | Operation::accumulation_loop)) &&
+                                 (Operation::binding_store_loop | Operation::accumulation_loop |
+                                  Operation::element_store_loop |
+                                  Operation::element_accumulation_loop)) &&
                                 pc_ == header + usize(4) && scopes_.is_empty() &&
                                 context.can_repeat_locally()) {
                                 if (instruction.flags & Operation::accumulation_loop)
                                     accumulate_loop(context, header, slot, increment, *right);
                                 else if (instruction.flags & Operation::binding_store_loop)
                                     store_loop(context, header, slot, increment, *right);
+                                else
+                                    element_loop(context, header, slot, increment, *right,
+                                                 instruction.flags & Operation::element_store_loop);
                             }
                             break;
                         }
@@ -2067,6 +2230,7 @@ class Frame::Buffer {
         else {
             auto &frame = **frame_;
             rstd_assert(!frame.code_);
+            frame.initialized_.clear();
             frame.initialize(code);
         }
         value_layout_ =
@@ -2092,19 +2256,22 @@ class Frame::Buffer {
         auto &frame = **frame_;
         rstd_assert(!frame.code_);
         frame.code_ = &code;
-        if (code.has_lexical_slots())
-            frame.initialize_lexicals(code);
         return frame;
     }
     [[gnu::always_inline]] void release() {
         auto &frame = **frame_;
         if (!value_layout_) [[unlikely]]
             return release_full(frame);
-        frame.initialized_.clear();
-        frame.truncate_stack(frame.code_->slots().len());
+        if (!frame.references_.is_empty()) [[unlikely]]
+            frame.references_.clear();
+        const auto slots = frame.code_->slots();
+        frame.truncate_stack(slots.len());
         const auto first = frame.borrowed_parameters_.len();
-        for (auto index = first; index < frame.stack_top_; ++index)
+        for (auto index = first; index < frame.stack_top_; ++index) {
             frame.values_.data()[index.to_primitive()].replace_Undefined();
+            if (!frame.initialized_.is_empty())
+                frame.initialized_[index] = !has_lexical_slot(slots[index].kind);
+        }
         frame.borrowed_parameters_ = {};
         frame.pc_ = {};
         frame.code_ = nullptr;

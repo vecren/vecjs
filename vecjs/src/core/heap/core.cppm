@@ -130,24 +130,37 @@ struct IteratorHelperData {
     IteratorHelperStatus status{IteratorHelperStatus::SuspendedStart};
 };
 enum class GeneratorStatus { SuspendedStart, SuspendedYield, Executing, Completed };
+struct GeneratorEntry {
+    Rc<bytecode::Code> code;
+    ExecutionContext context;
+};
 class GeneratorBody {
     RSTD_ENUM(GeneratorBody, (Interpreter, (Box<InterpreterExecution> state;)),
-              (Bytecode, (Box<bytecode::Execution> state;)))
+              (Bytecode, (Box<bytecode::Execution> state;)),
+              (Start, (Rc<GeneratorEntry> entry; Value argument;)))
 
   public:
     auto payload_bytes() const -> usize {
+        if (is_Start())
+            return {};
         return usize(is_Bytecode() ? sizeof(bytecode::Execution) : sizeof(InterpreterExecution));
     }
     auto suspended() const -> bool {
+        if (is_Start())
+            return false;
         return is_Bytecode() ? (*as_Bytecode().state).suspended()
                              : (*as_Interpreter().state).suspended();
     }
     auto suspension() const -> ExecutionSuspension {
+        rstd_assert(!is_Start());
         return is_Bytecode() ? (*as_Bytecode().state).suspension()
                              : (*as_Interpreter().state).suspension();
     }
     template <class V, class E> void trace(V &value, E &environment) const {
-        if (is_Bytecode())
+        if (is_Start()) {
+            as_Start().entry->context.trace(environment);
+            value(as_Start().argument);
+        } else if (is_Bytecode())
             (*as_Bytecode().state).trace(value, environment);
         else
             (*as_Interpreter().state).trace(value, environment);
@@ -190,6 +203,7 @@ struct PromiseData {
             reaction.trace(visit);
     }
 };
+static_assert(sizeof(GeneratorData) <= sizeof(PromiseData));
 struct ArrayBufferSnapshot {
     usize byte_length;
     usize max_byte_length;
@@ -240,11 +254,42 @@ class PropertyLookup {
               (Prototype, (Option<ObjectId> object;)), (Proxy, (ProxySnapshot snapshot;)),
               (ModuleNamespace))
 };
+class ArrayElements {
+    RSTD_ENUM(ArrayElements, (Packed, (Vec<Value> values;)), (Table, (usize dense_prefix;)))
+};
+// Use ordinary objects' spare payload for short lists without changing the slot size.
+class LiteralValues {
+    struct ShortValues {
+        static constexpr unsigned capacity = 4;
+        Value fields[capacity];
+    };
+    RSTD_ENUM_DEFAULT(LiteralValues, (Empty), (Empty), (Short, (ShortValues values;)),
+                      (Long, (Vec<Value> values;)))
+
+    void initialize(slice<const Value *> inputs) {
+        if (inputs.len() <= usize(ShortValues::capacity)) {
+            replace_Short();
+            auto *values = as_Short().values.fields;
+            for (const auto *input : inputs)
+                *values++ = *input;
+        } else {
+            replace_Long(Vec<Value>::with_capacity(inputs.len()));
+            for (const auto *input : inputs)
+                as_Long().values.emplace_back(*input);
+        }
+    }
+
+    auto data() -> Value * {
+        return is_Short() ? as_Short().values.fields : as_Long().values.data();
+    }
+};
+
 class ObjectData {
     RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RegExp, (Rc<regexp::Program> value;)),
-              (Ordinary), (Arguments), (Array, (usize dense_prefix;)), (Error),
-              (Boolean, (bool value;)), (Number, (double value;)), (BigInt, (JsBigInt value;)),
-              (Date, (double value;)), (ArrayBuffer, (ArrayBufferData value;)),
+              (Ordinary, (mutable LiteralValues values;)), (Arguments),
+              (Array, (ArrayElements elements;)), (Error), (Boolean, (bool value;)),
+              (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
+              (ArrayBuffer, (ArrayBufferData value;)),
               (SharedArrayBuffer, (SharedArrayBufferData value;)),
               (DataView, (DataViewSnapshot value;)), (TypedArray, (TypedArraySnapshot value;)),
               (String, (JsString value;)), (Symbol, (JsSymbol value;)),
@@ -357,6 +402,13 @@ class ObjectProperties {
 
   public:
     auto pristine() const -> bool { return layout_version_ == 1 && entries_.is_empty(); }
+    auto has_single_slot() const -> bool { return entries_.len() == usize(1); }
+    auto has_indexed_keys() const -> bool {
+        for (const auto &entry : entries_)
+            if (!entry.deleted && array_index(entry.property.key).is_some())
+                return true;
+        return false;
+    }
     inline auto layout_version() const -> rstd::uint64_t { return layout_version_; }
 
     auto preserved_on_append() const -> usize {
@@ -508,23 +560,26 @@ class PropertyStorage {
     RSTD_ENUM_DEFAULT(PropertyStorage, (Local), (Local, (ObjectProperties table;)),
                       (Shared, (Rc<ObjectProperties> table;)),
                       (Single, (JsString key; Value value; bool observed;)),
-                      (Literal, (Rc<LiteralLayout> layout; Vec<Value> values; unsigned observed;)),
+                      (Literal, (Rc<LiteralLayout> layout; usize count; unsigned observed;)),
                       (Function,
                        (JsString length_key; JsString name_key; JsString name; usize length;)),
                       (IteratorResult,
                        (JsString value_key; JsString done_key; Value value; bool done;)))
 
   private:
-    [[gnu::noinline]] auto materialize() -> ObjectProperties & {
+    [[gnu::noinline]] auto materialize(const ObjectData &data) -> ObjectProperties & {
         ObjectProperties table;
         if (is_Single()) {
             auto &field = as_Single();
             table.append(DataProperty{rstd::move(field.key), rstd::move(field.value)});
         } else if (is_Literal()) {
             auto &literal = as_Literal();
-            for (usize i{}; i < literal.values.len(); ++i)
-                table.append_initial({literal.layout->name(i), rstd::move(literal.values[i])},
-                                     literal.values.len());
+            auto &storage = data.as_Ordinary().values;
+            auto *values = storage.data();
+            for (usize i{}; i < literal.count; ++i)
+                table.append_initial(
+                    {literal.layout->name(i), rstd::move(values[i.to_primitive()])}, literal.count);
+            storage.replace_Empty();
         } else if (is_Function()) {
             auto &f = as_Function();
             table.initialize_data_pair<3>(
@@ -542,19 +597,26 @@ class PropertyStorage {
     }
 
   public:
+    void initialize_literal(ObjectData &data, const Rc<LiteralLayout> &layout,
+                            slice<const Value *> inputs) {
+        data.as_Ordinary().values.initialize(inputs);
+        replace_Literal(Rc<LiteralLayout>(layout), inputs.len(), 0u);
+    }
+
     // A stable entry address can only be issued after materializing the initial properties.
-    inline auto table() -> ObjectProperties & {
+    inline auto table(const ObjectData &data) -> ObjectProperties & {
         if (is_Local())
             return as_Local().table;
         if (is_Shared())
             return *as_Shared().table.get();
-        return materialize();
+        return materialize(data);
     }
 
-    auto initial_value(const PropertyKey &key, bool observe) -> const Value * {
+    auto initial_value(const ObjectData &data, const PropertyKey &key, bool observe)
+        -> const Value * {
         if (is_Literal() && key.is_string()) {
             auto &literal = as_Literal();
-            for (auto i = literal.values.len(); i != usize();) {
+            for (auto i = literal.count; i != usize();) {
                 --i;
                 if (literal.layout->name(i) != key.string())
                     continue;
@@ -564,7 +626,7 @@ class PropertyStorage {
                         return nullptr;
                     literal.observed |= bit;
                 }
-                return &literal.values[i];
+                return data.as_Ordinary().values.data() + i.to_primitive();
             }
             return nullptr;
         }
@@ -583,14 +645,16 @@ class PropertyStorage {
         return key.string() == result.value_key ? &result.value : nullptr;
     }
 
-    template <class Visit> auto visit_initial_values(Visit &visit) const -> bool {
+    template <class Visit>
+    auto visit_initial_values(const ObjectData &data, Visit &visit) const -> bool {
         if (is_Single()) {
             visit(as_Single().value);
             return true;
         }
         if (is_Literal()) {
-            for (const auto &value : as_Literal().values)
-                visit(value);
+            const auto *values = data.as_Ordinary().values.data();
+            for (usize i{}; i < as_Literal().count; ++i)
+                visit(values[i.to_primitive()]);
             return true;
         }
         if (is_IteratorResult()) {
@@ -610,6 +674,8 @@ struct Object {
     Vec<ArgumentMapping> arguments;
     ObjectData data{ObjectData::Ordinary()};
     bool immutable_prototype{};
+    enum class IndexState : rstd::uint8_t { Unknown, Absent, Present };
+    mutable IndexState index_state{};
     mutable rstd::uint8_t linked_paths{};
     mutable rstd::uint8_t linked_prefix{};
     Option<ClassInstanceElements> instance_elements;
@@ -619,6 +685,25 @@ struct Object {
         Option<ObjectId> prototype;
     };
     Object(Initializer init) : prototype(rstd::move(init.prototype)) {}
+    struct IteratorResultInitializer {
+        Option<ObjectId> prototype;
+        const JsString &value_key;
+        const JsString &done_key;
+        Value &value;
+        bool done;
+    };
+    Object(IteratorResultInitializer init)
+        : prototype(rstd::move(init.prototype)),
+          property_storage(PropertyStorage::IteratorResult(init.value_key, init.done_key,
+                                                           rstd::move(init.value), init.done)) {}
+    struct GeneratorInitializer {
+        Option<ObjectId> prototype;
+        GeneratorBody &body;
+        usize bytes;
+    };
+    Object(GeneratorInitializer init)
+        : prototype(rstd::move(init.prototype)),
+          data(ObjectData::Generator(GeneratorData{Some(rstd::move(init.body)), init.bytes})) {}
     struct SingleInitializer {
         Option<ObjectId> prototype;
         const JsString &name;
@@ -630,8 +715,45 @@ struct Object {
               PropertyStorage::Single(JsString(init.name), rstd::move(init.value), false)) {}
 
     auto function() const -> const Callable * { return callable.is_some() ? &**callable : nullptr; }
-    inline auto properties() const -> const ObjectProperties & { return property_storage.table(); }
-    inline auto properties() -> ObjectProperties & { return property_storage.table(); }
+    inline auto properties() const -> const ObjectProperties & {
+        return property_storage.table(data);
+    }
+    inline auto properties() -> ObjectProperties & { return property_storage.table(data); }
+    auto initial_value(const PropertyKey &key, bool observe) const -> const Value * {
+        return property_storage.initial_value(data, key, observe);
+    }
+    // While packed, all other array indices are holes, including the tail below length.
+    inline auto packed_elements() const -> const Vec<Value> * {
+        if (!data.is_Array())
+            return nullptr;
+        const auto &elements = data.as_Array().elements;
+        return elements.is_Packed() ? &elements.as_Packed().values : nullptr;
+    }
+    inline auto packed_element(const PropertyKey &key) const -> const Value * {
+        if (const auto *values = packed_elements(); values && !values->is_empty()) {
+            auto index = array_index(key);
+            if (index.is_some() && usize(*index) < values->len())
+                return &(*values)[usize(*index)];
+        }
+        return nullptr;
+    }
+    // Array length is the first property and cannot be removed or become an accessor.
+    inline auto array_length() const -> const Property & { return properties()[usize()]; }
+    inline void set_array_length(usize length) {
+        auto *slot = properties().borrow_writable_value(usize());
+        rstd_assert(slot);
+        slot->replace_Number(static_cast<double>(length.to_primitive()));
+    }
+    auto has_no_indices() const -> bool {
+        if (const auto *values = packed_elements())
+            return values->is_empty();
+        if (!data.is_Ordinary() && !data.is_Array())
+            return false;
+        if (index_state == IndexState::Unknown)
+            index_state =
+                properties().has_indexed_keys() ? IndexState::Present : IndexState::Absent;
+        return index_state == IndexState::Absent;
+    }
     inline auto generator_prototype() const -> const ObjectId * {
         if ((data.is_Generator() || data.is_AsyncGenerator()) && prototype.is_some() &&
             properties().pristine())
@@ -653,7 +775,7 @@ struct Object {
         return bytes;
     }
     auto share_properties() -> Rc<ObjectProperties> {
-        // The object can move on heap growth. Only the table is stable, never an entry.
+        // Sharing the table does not stabilize its entries.
         if (!property_storage.is_Shared()) {
             auto table = make_rc<ObjectProperties>(rstd::move(properties()));
             table.get()->assign_shared_version();
@@ -724,7 +846,10 @@ struct Object {
             if (fn->is_Native())
                 fn->as_Native().closure.visit_symbol_ownership(visit, shared);
         }
-        if (!property_storage.visit_initial_values(value))
+        if (const auto *values = packed_elements())
+            for (const auto &element : *values)
+                value(element);
+        if (!property_storage.visit_initial_values(data, value))
             properties().visit_symbol_ownership(visit, value);
     }
     template <class V, class E>
@@ -819,7 +944,10 @@ struct Object {
         }
         for (const auto &argument : arguments)
             mark_environment(argument.environment);
-        if (property_storage.visit_initial_values(mark_value))
+        if (const auto *values = packed_elements())
+            for (const auto &element : *values)
+                mark_value(element);
+        if (property_storage.visit_initial_values(data, mark_value))
             return;
         properties().for_each([&](const Property &property) {
             if (!property.key.is_string())
@@ -838,6 +966,44 @@ struct ObjectSlot {
     rstd::uint64_t generation{1};
     Option<Object> object;
     bool marked{};
+
+    // Avoid zeroing the entire payload of each vacant slot.
+    ObjectSlot() {}
+};
+
+// Growing the directory only moves page owners, never the objects or their fields.
+class ObjectSlots {
+    static constexpr rstd::size_t page_size = 128;
+    Vec<Vec<ObjectSlot>> pages_;
+    usize size_{};
+
+    template <class Slots> static auto &at(Slots &slots, usize index) {
+        rstd_assert(index < slots.size_);
+        const auto i = index.to_primitive();
+        return slots.pages_.data()[i / page_size].data()[i % page_size];
+    }
+
+  public:
+    auto len() const -> usize { return size_; }
+    void append() {
+        const auto page = size_.to_primitive() / page_size;
+        if (size_.to_primitive() % page_size == 0)
+            pages_.push(Vec<ObjectSlot>::with_capacity(usize(page_size)));
+        pages_[usize(page)].emplace_back();
+        ++size_;
+    }
+    auto operator[](usize index) -> ObjectSlot & { return at(*this, index); }
+    auto operator[](usize index) const -> const ObjectSlot & { return at(*this, index); }
+
+    auto vacant(usize &index) -> ObjectSlot & {
+        for (; index < size_; ++index) {
+            auto &slot = at(*this, index);
+            if (slot.object.is_none() && slot.generation != ~rstd::uint64_t(0))
+                return slot;
+        }
+        append();
+        return at(*this, index);
+    }
 };
 
 struct EnvironmentSlot {
@@ -883,10 +1049,11 @@ struct HeapStorage {
     static constexpr rstd::size_t native_way_bit = native_link_count / 2;
 
     rstd::uint64_t id;
-    Vec<ObjectSlot> objects;
+    ObjectSlots objects;
     Vec<EnvironmentSlot> environments;
     usize next_object{};
     usize next_environment{};
+    bool has_weak_objects{};
     usize bytes_until_collection{minimum_collection_budget};
     Vec<Option<RootData>> roots;
     Vec<usize> free_roots;
@@ -1036,7 +1203,7 @@ struct HeapStorage {
 
     auto validate(const Value &value) const -> Result<rstd::empty, HeapError> {
         if (value.is_Object())
-            rstd_try(resolve(value.as_Object().id));
+            rstd_try(object_index(value.as_Object().id));
         return Ok(rstd::empty{});
     }
 };
@@ -1052,11 +1219,13 @@ class MarkQueue {
         : storage_(storage), symbols_(symbols.has_candidates() ? &symbols : nullptr) {}
 
     void mark(const Value &value) {
-        if (symbols_ && value.is_Symbol())
+        if (value.is_Object())
+            mark(value.as_Object().id);
+        else if (symbols_ && value.is_Symbol())
             symbols_->mark(value.as_Symbol().value.identity_hash());
-        if (!value.is_Object())
-            return;
-        auto index = storage_.object_index(value.as_Object().id).unwrap();
+    }
+    void mark(const ObjectId &id) {
+        auto index = storage_.object_index(id).unwrap();
         auto &slot = storage_.objects[index];
         if (!slot.marked) {
             slot.marked = true;
@@ -1379,15 +1548,9 @@ class Heap {
     template <class Init> auto allocate_initialized(Init init) -> Result<ObjectId, HeapError> {
         auto &storage = *storage_.get();
         if (init.prototype.is_some())
-            rstd_try(storage.resolve(*init.prototype));
+            rstd_try(storage.object_index(*init.prototype));
         auto index = storage.next_object;
-        for (; index < storage.objects.len(); ++index)
-            if (storage.objects[index].object.is_none() &&
-                storage.objects[index].generation != ~rstd::uint64_t(0))
-                break;
-        if (index == storage.objects.len())
-            storage.objects.emplace_back();
-        auto &slot = storage.objects[index];
+        auto &slot = storage.objects.vacant(index);
         slot.object.insert(rstd::move(init));
         storage.next_object = index + usize(1);
         storage.account_allocation(usize(sizeof(ObjectSlot)));
@@ -1807,6 +1970,25 @@ class Heap {
         if (object->data.is_Proxy())
             return Ok(bool(object->data.as_Proxy().value.callable));
         return Ok(object->callable.is_some());
+    }
+    // Callable payloads are boxed. The borrow survives object growth, but not GC or re-entry.
+    auto borrow_ordinary_constructor(const Value &value) const -> const FunctionCode * {
+        if (!value.is_Object())
+            return nullptr;
+        auto slot = storage_->resolve(value.as_Object().id);
+        if (slot.is_err())
+            return nullptr;
+        const auto *object = slot.unwrap();
+        if (!object->data.is_Ordinary() || object->instance_elements.is_some())
+            return nullptr;
+        const auto *callable = object->function();
+        if (!callable || !callable->is_ECMAScript())
+            return nullptr;
+        const auto &code = callable->as_ECMAScript().code;
+        if (!code.constructible || code.constructor_kind != ConstructorKind::Base ||
+            code.script.function(code.function).kind != FunctionKind::Ordinary)
+            return nullptr;
+        return &code;
     }
     auto is_constructor(const Value &value) const -> Result<bool, HeapError> {
         if (!value.is_Object())
@@ -2386,6 +2568,8 @@ class Heap {
                 return Ok(None<Property>());
             return Ok(Some(Property(DataProperty{key, *value, true, true, true})));
         }
+        if (const auto *value = object->packed_element(key))
+            return Ok(Some(Property(DataProperty{key, *value})));
         return Ok(ordinary_own_property(*object, key, object->properties().find(key)));
     }
     auto own_data_property(ObjectId id, const PropertyKey &key) const
@@ -2547,13 +2731,21 @@ class Heap {
         if (!object->extensible)
             return Ok(rstd::uint64_t{});
         rstd_try(storage_.get()->validate(value));
-        append_ordinary_property(*object, DataProperty{key, value});
+        auto &storage = object->property_storage;
+        if (key.is_string() && storage.is_Local() && storage.as_Local().table.pristine()) {
+            storage_.get()->invalidate_property_paths(*object);
+            object->index_state = Object::IndexState::Unknown;
+            storage.replace_Single(JsString(key.string()), value, false);
+        } else {
+            append_ordinary_property(*object, DataProperty{key, value});
+        }
         return Ok(lookups);
     }
 
     template <class P> void append_ordinary_property(Object &object, P &&property) {
         auto &properties = object.properties();
         storage_.get()->invalidate_property_paths(object, properties.preserved_on_append());
+        object.index_state = Object::IndexState::Unknown;
         properties.append(rstd::forward<P>(property));
     }
 
@@ -2627,6 +2819,59 @@ class Heap {
         return Ok(true);
     }
 
+    auto append_lookups(const Object &array) const -> rstd::uint64_t {
+        if (!array.extensible)
+            return 0;
+        rstd::uint64_t count = 1;
+        auto *current = &array;
+        while (current->prototype.is_some()) {
+            auto next = storage_->resolve(*current->prototype);
+            if (next.is_err())
+                return 0;
+            current = next.unwrap();
+            if (!current->has_no_indices())
+                return 0;
+            ++count;
+        }
+        return count;
+    }
+
+    void materialize_elements(Object &object) {
+        auto &elements = object.data.as_Array().elements;
+        auto &values = elements.as_Packed().values;
+        // The table prefix maps index i to slot i + 1 only when length is the sole entry.
+        const auto prefix = object.properties().has_single_slot() ? values.len() : usize();
+        for (usize i{}; i < values.len(); ++i)
+            append_ordinary_property(
+                object, DataProperty{number::to_string(static_cast<double>(i.to_primitive())),
+                                     rstd::move(values[i])});
+        elements.replace_Table(prefix);
+    }
+    auto try_define_packed_element(Object &object, usize index,
+                                   const PropertyDescriptor &descriptor)
+        -> Result<bool, HeapError> {
+        auto &values = object.data.as_Array().elements.as_Packed().values;
+        const auto present = index < values.len();
+        auto enabled = [present](const Option<bool> &attribute) {
+            return attribute.is_some() ? *attribute : present;
+        };
+        if (index > values.len() || descriptor.is_accessor() || !enabled(descriptor.writable) ||
+            !enabled(descriptor.enumerable) || !enabled(descriptor.configurable) ||
+            (!present && !object.extensible))
+            return Ok(false);
+        if (descriptor.value.is_some())
+            rstd_try(storage_->validate(*descriptor.value));
+        if (present) {
+            if (descriptor.value.is_some())
+                values[index] = *descriptor.value;
+        } else {
+            values.push(descriptor.value.is_some() ? Value(*descriptor.value) : Value{});
+            if (index.to_primitive() >= object.array_length().value.as_Number().value)
+                object.set_array_length(values.len());
+        }
+        return Ok(true);
+    }
+
   public:
     auto finish_array_length(ObjectId id, const PropertyDescriptor &descriptor, double first,
                              double second) -> Result<bool, HeapError> {
@@ -2649,6 +2894,13 @@ class Heap {
             normalized.writable = Some(true);
         if (!rstd_try(ordinary_define(id, key, normalized)))
             return Ok(false);
+        auto &elements = object->data.as_Array().elements;
+        if (elements.is_Packed()) {
+            elements.as_Packed().values.truncate(usize(new_length));
+            if (!writable)
+                (void)rstd_try(ordinary_define(id, key, {.writable = Some(false)}));
+            return Ok(true);
+        }
         auto keys = rstd_try(own_keys(id));
         for (auto i = keys.len(); i > usize();) {
             --i;
@@ -2687,8 +2939,8 @@ class Heap {
         }
         if (!object->data.is_Array())
             return Ok(PropertyDefinition::Defined(rstd_try(ordinary_define(id, key, descriptor))));
-        auto length_key = JsString::from_utf8("length"_str);
-        if (key == length_key && descriptor.value.is_some()) {
+        const auto &length = object->array_length();
+        if (key == length.key && descriptor.value.is_some()) {
             rstd_try(storage_.get()->validate(*descriptor.value));
             if (!descriptor.value->is_Number())
                 return Ok(PropertyDefinition::ArrayLength(id, descriptor.clone()));
@@ -2699,19 +2951,22 @@ class Heap {
         auto index = array_index(key);
         if (index.is_none())
             return Ok(PropertyDefinition::Defined(rstd_try(ordinary_define(id, key, descriptor))));
-        auto length = rstd_try(own_data_property(id, length_key)).unwrap();
         double old = length.value.as_Number().value;
         if (*index >= old && !length.writable)
             return Ok(PropertyDefinition::Defined(false));
+        auto &elements = object->data.as_Array().elements;
+        if (elements.is_Packed()) {
+            if (rstd_try(try_define_packed_element(*object, usize(*index), descriptor)))
+                return Ok(PropertyDefinition::Defined(true));
+            materialize_elements(*object);
+        }
         if (!rstd_try(ordinary_define(id, key, descriptor)))
             return Ok(PropertyDefinition::Defined(false));
-        // The non-configurable length property occupies slot zero.
-        auto &dense = object->data.as_Array().dense_prefix;
+        auto &dense = elements.as_Table().dense_prefix;
         if (usize(*index) == dense && object->properties().has_key_at(dense + usize(1), key))
             ++dense;
         if (*index >= old)
-            (void)rstd_try(ordinary_define(
-                id, length_key, {.value = Some(Value::Number(static_cast<double>(*index) + 1))}));
+            object->set_array_length(usize(*index) + usize(1));
         return Ok(PropertyDefinition::Defined(true));
     }
     auto define_own_property(ObjectId id, const PropertyKey &key,
@@ -2772,7 +3027,8 @@ class Heap {
         -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(prototype));
         auto id = root.value().as_Object().id;
-        rstd_try(storage_.get()->resolve(id))->data = ObjectData::Array(usize());
+        rstd_try(storage_.get()->resolve(id))->data =
+            ObjectData::Array(ArrayElements::Packed(Vec<Value>()));
         (void)rstd_try(ordinary_define(id, JsString::from_utf8("length"_str),
                                        {.value = Some(Value::Number(length)),
                                         .writable = Some(true),
@@ -3127,22 +3383,30 @@ class Heap {
     auto make_iterator_result(ObjectId prototype, Value value, bool done)
         -> Result<Value, HeapError> {
         rstd_try(storage_->validate(value));
-        auto id = rstd_try(allocate_object(Some(prototype)));
-        // Neither adding a fresh own data property nor allocating an object can run JS or GC.
-        auto *object = rstd_try(storage_.get()->resolve(id));
-        object->property_storage = PropertyStorage::IteratorResult(iterator_value_, iterator_done_,
-                                                                   rstd::move(value), done);
+        auto id = rstd_try(allocate_initialized(Object::IteratorResultInitializer{
+            Some(prototype), iterator_value_, iterator_done_, value, done}));
         return Ok(Value::Object(id));
     }
 
   private:
     friend class Runtime;
+    auto allocate_generator(GeneratorBody &body, ObjectId prototype)
+        -> Result<ObjectId, HeapError> {
+        return allocate_initialized(
+            Object::GeneratorInitializer{Some(prototype), body, body.payload_bytes()});
+    }
     auto install_generator(GeneratorBody body, ObjectId prototype) -> Result<Root, HeapError> {
-        auto root = rstd_try(make_object(Some(prototype)));
-        const auto bytes = body.payload_bytes();
-        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
-            ObjectData::Generator(GeneratorData{Some(rstd::move(body)), bytes});
-        return Ok(rstd::move(root));
+        auto id = rstd_try(allocate_generator(body, prototype));
+        return Ok(Root(storage_, Value::Object(id)));
+    }
+    auto start_bytecode_generator(const Rc<GeneratorEntry> &entry, ObjectId prototype,
+                                  slice<Value> arguments) -> Result<Value, HeapError> {
+        // A single captured argument fits in the object slot without a separate frame.
+        auto body =
+            GeneratorBody::Start(entry, arguments.is_empty() ? Value{} : arguments[usize()]);
+        rstd_try(validate_execution_edges(body));
+        auto id = rstd_try(allocate_generator(body, prototype));
+        return Ok(Value::Object(id));
     }
     auto make_bytecode_generator(Rc<bytecode::Code> code, ExecutionContext context,
                                  ObjectId prototype, slice<Value> arguments)
@@ -3178,7 +3442,17 @@ class Heap {
             return Ok(None<GeneratorBody>());
         }
         generator.status = GeneratorStatus::Executing;
-        return Ok(generator.execution.take());
+        auto body = generator.execution.take();
+        if (body->is_Start()) {
+            const auto &start = body->as_Start();
+            auto frame =
+                Box<bytecode::Execution>::make(start.entry->code, start.entry->context.duplicate());
+            (*frame).bind_parameters(slice<Value>::from_raw_parts(&start.argument, usize(1)));
+            storage_.get()->account_allocation(usize(sizeof(bytecode::Execution)));
+            *body = GeneratorBody::Bytecode(rstd::move(frame));
+            generator.payload_bytes = body->payload_bytes();
+        }
+        return Ok(rstd::move(body));
     }
     auto park_generator_body(ObjectId id, Option<GeneratorBody> state = None())
         -> Result<rstd::empty, HeapError> {
@@ -3249,6 +3523,7 @@ class Heap {
         auto object = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(object.value().as_Object().id))->data =
             ObjectData::FinalizationRegistry(FinalizationData(rstd::move(callback), realm));
+        storage_.get()->has_weak_objects = true;
         return Ok(rstd::move(object));
     }
     auto is_finalization_registry(Value value) const -> Result<bool, HeapError> {
@@ -3283,13 +3558,20 @@ class Heap {
         return Ok(data.as_FinalizationRegistry().value.remove(token));
     }
     auto has_finalization_jobs() const -> bool {
-        for (const auto &slot : storage_.get()->objects)
+        if (!storage_->has_weak_objects)
+            return false;
+        const auto &objects = storage_->objects;
+        for (usize i{}; i < objects.len(); ++i) {
+            const auto &slot = objects[i];
             if (slot.object.is_some() && slot.object->data.is_FinalizationRegistry() &&
                 slot.object->data.as_FinalizationRegistry().value.pending())
                 return true;
+        }
         return false;
     }
     auto begin_finalization_job() -> Option<Root> {
+        if (!storage_->has_weak_objects)
+            return None();
         for (usize i; i < storage_.get()->objects.len(); ++i) {
             auto &slot = storage_.get()->objects[i];
             if (slot.object.is_some() && slot.object->data.is_FinalizationRegistry() &&
@@ -3336,6 +3618,7 @@ class Heap {
         auto object = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(object.value().as_Object().id))->data =
             ObjectData::WeakRef(Some(collection::WeakTarget(target)));
+        storage_.get()->has_weak_objects = true;
         return Ok(rstd::move(object));
     }
     auto weak_ref_target(ObjectId id) const -> Result<Option<Value>, HeapError> {
@@ -3349,6 +3632,7 @@ class Heap {
         auto object = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(object.value().as_Object().id))->data =
             ObjectData::WeakMap(collection::WeakTable{});
+        storage_.get()->has_weak_objects = true;
         return Ok(rstd::move(object));
     }
     auto is_weak_map(Value value) const -> Result<bool, HeapError> {
@@ -3387,6 +3671,7 @@ class Heap {
         auto object = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(object.value().as_Object().id))->data =
             ObjectData::WeakSet(collection::WeakTable{});
+        storage_.get()->has_weak_objects = true;
         return Ok(rstd::move(object));
     }
     auto is_weak_set(Value value) const -> Result<bool, HeapError> {
@@ -4074,6 +4359,93 @@ class Heap {
         }
         return Ok(true);
     }
+    struct ArrayAppend {
+        rstd::uint32_t length{};
+        rstd::uint64_t lookups{};
+    };
+    auto try_append_array(ObjectId id, slice<Value> arguments, rstd::uint64_t max_lookups)
+        -> ArrayAppend {
+        auto found = storage_.get()->resolve(id);
+        if (found.is_err() || arguments.is_empty())
+            return {};
+        auto &object = *found.unwrap();
+        if (!object.packed_elements())
+            return {};
+        auto &values = object.data.as_Array().elements.as_Packed().values;
+        const auto &length = object.array_length();
+        const auto count = arguments.len().to_primitive();
+        if (!length.writable || length.value.as_Number().value != values.len().to_primitive() ||
+            count > 0xffffffffu - values.len().to_primitive())
+            return {};
+        const auto lookups = append_lookups(object);
+        if (!lookups || lookups > max_lookups / count)
+            return {};
+        for (const auto &value : arguments)
+            if (storage_->validate(value).is_err())
+                return {};
+        if (count == 1)
+            values.push(Value(arguments[usize()]));
+        else
+            values.extend_from_slice(arguments);
+        object.set_array_length(values.len());
+        return {static_cast<rstd::uint32_t>(values.len().to_primitive()), lookups * count};
+    }
+    auto try_pop_array(ObjectId id) -> Option<Value> {
+        auto found = storage_.get()->resolve(id);
+        if (found.is_err())
+            return None();
+        auto &object = *found.unwrap();
+        if (!object.packed_elements())
+            return None();
+        auto &values = object.data.as_Array().elements.as_Packed().values;
+        const auto &length = object.array_length();
+        if (!length.writable || values.is_empty() ||
+            length.value.as_Number().value != values.len().to_primitive())
+            return None();
+        auto value = values.pop();
+        object.set_array_length(values.len());
+        return value;
+    }
+    // The callback can only write through the supplied function. No reentry or collection.
+    template <class Write> inline void with_array_writer(ObjectId id, Write write) {
+        auto found = storage_.get()->resolve(id);
+        if (found.is_err())
+            return;
+        auto &object = *found.unwrap();
+        if (!object.packed_elements())
+            return;
+        auto &values = object.data.as_Array().elements.as_Packed().values;
+        rstd::uint64_t lookups{};
+        write([&](double key, const Value &value, rstd::uint64_t max_lookups) -> rstd::uint64_t {
+            const auto index = array_index(key);
+            if (index.is_none() || !max_lookups || storage_->validate(value).is_err())
+                return 0;
+            if (usize(*index) < values.len()) {
+                values[usize(*index)] = value;
+                return 1;
+            }
+            if (usize(*index) != values.len())
+                return 0;
+            const auto &length = object.array_length();
+            const bool grow = *index >= length.value.as_Number().value;
+            if (grow && !length.writable)
+                return 0;
+            if (!lookups)
+                lookups = append_lookups(object);
+            if (!lookups || lookups > max_lookups)
+                return 0;
+            values.push(Value(value));
+            if (grow)
+                object.set_array_length(values.len());
+            return lookups;
+        });
+    }
+    auto try_store_array_element(ObjectId id, double key, const Value &value,
+                                 rstd::uint64_t max_lookups) -> rstd::uint64_t {
+        rstd::uint64_t count{};
+        with_array_writer(id, [&](auto store) { count = store(key, value, max_lookups); });
+        return count;
+    }
     auto borrow_dense_array_element(const ObjectId &id, double key) const -> const Value * {
         auto index = array_index(key);
         if (index.is_none())
@@ -4082,7 +4454,14 @@ class Heap {
         if (found.is_err())
             return nullptr;
         const auto *object = found.unwrap();
-        if (!object->data.is_Array() || usize(*index) >= object->data.as_Array().dense_prefix)
+        if (!object->data.is_Array())
+            return nullptr;
+        const auto &elements = object->data.as_Array().elements;
+        if (elements.is_Packed()) {
+            const auto &values = elements.as_Packed().values;
+            return usize(*index) < values.len() ? &values[usize(*index)] : nullptr;
+        }
+        if (usize(*index) >= elements.as_Table().dense_prefix)
             return nullptr;
         return object->properties().borrow_data_value(usize(*index) + usize(1));
     }
@@ -4160,7 +4539,7 @@ class Heap {
     }
 
   private:
-    // The value is owned before allocating, since growing the object array can move it.
+    // Own the input before publishing the new object in the caller's slot.
     auto make_single_into(Value &slot, ObjectId prototype, const JsString &name, Value value)
         -> Result<rstd::empty, HeapError> {
         rstd_try(storage_.get()->validate(value));
@@ -4176,12 +4555,10 @@ class Heap {
         rstd_assert(object->property_storage.is_Local() && !object->linked_paths &&
                     inputs.len() <= layout->size() &&
                     layout->size() <= usize(LiteralLayout::limit));
-        auto values = Vec<Value>::with_capacity(inputs.len());
-        for (const auto *input : inputs) {
+        for (const auto *input : inputs)
             rstd_try(storage_.get()->validate(*input));
-            values.emplace_back(*input);
-        }
-        object->property_storage.replace_Literal(Rc<LiteralLayout>(layout), rstd::move(values), 0u);
+        object->index_state = Object::IndexState::Unknown;
+        object->property_storage.initialize_literal(object->data, layout, inputs);
         return Ok(rstd::empty{});
     }
 
@@ -4191,6 +4568,7 @@ class Heap {
         auto *object = rstd_try(storage_.get()->resolve(id));
         rstd_try(storage_.get()->validate(value));
         rstd_assert(object->property_storage.is_Local() && !object->linked_paths);
+        object->index_state = Object::IndexState::Unknown;
         object->properties().append_initial({name, rstd::move(value)}, usize(count));
         return Ok(rstd::empty{});
     }
@@ -4245,7 +4623,7 @@ class Heap {
             return {};
         if constexpr (Transient)
             if (object->property_storage.is_Single() || object->property_storage.is_Literal())
-                return {object->property_storage.initial_value(link.key_, false), 1};
+                return {object->initial_value(link.key_, false), 1};
         const auto &properties = object->properties();
         auto index = properties.find(link.key_);
         const auto *value = index.is_some() ? properties.borrow_data_value(*index) : nullptr;
@@ -4277,7 +4655,7 @@ class Heap {
         if (found.is_err())
             return false;
         const auto &object = *found.unwrap();
-        if (const auto *value = object.property_storage.initial_value(link.key_, true))
+        if (const auto *value = object.initial_value(link.key_, true))
             return write(*value, 1);
         if (const auto *value = object.property_storage.iterator_value(link.key_))
             return write(*value, 1);
@@ -4311,7 +4689,12 @@ class Heap {
         const auto &object = *rstd_try(storage_.get()->resolve(id));
         const auto &data = object.data;
         const bool named = query == PropertyQuery::ReadNamed && key.is_string();
-        const bool ordinary_named = named && data.is_Ordinary();
+        // Indexed writes can only shadow an inherited index. Named properties still
+        // invalidate their paths through the ordinary table.
+        const bool ordinary_named =
+            named && (data.is_Ordinary() ||
+                      (data.is_Array() && key.string_property_kind() !=
+                                              PropertyKey::StringPropertyKind::PossibleIndex));
         if (!ordinary_named) {
             if (data.is_Proxy())
                 return Ok(other(PropertyLookup::Proxy(data.as_Proxy().value)));
@@ -4329,9 +4712,11 @@ class Heap {
                 return Ok(read(value.is_some() ? rstd::move(*value) : Value{}));
             }
         }
-        // Only synchronous reads can consume inline values. Never link a movable object slot.
-        if (const auto *value =
-                object.property_storage.initial_value(key, named && path && path->link_))
+        if (const auto *element = object.packed_element(key))
+            return Ok(query == PropertyQuery::Has ? other(PropertyLookup::Presence(true))
+                                                  : read(*element));
+        // Only synchronous reads can consume initial values. Materialization replaces them.
+        if (const auto *value = object.initial_value(key, named && path && path->link_))
             return Ok(query == PropertyQuery::Has ? other(PropertyLookup::Presence(true))
                                                   : read(*value));
         if (object.property_storage.is_IteratorResult() && key.is_string()) {
@@ -4550,6 +4935,19 @@ class Heap {
             if (auto numeric = rstd_try(typed_array_numeric_index(id, key)); numeric.is_some())
                 return Ok(rstd_try(typed_array_integer_index(id, *numeric)).is_none());
         }
+        if (object->data.is_Array() && object->data.as_Array().elements.is_Packed()) {
+            auto &values = object->data.as_Array().elements.as_Packed().values;
+            if (auto index = array_index(key); index.is_some()) {
+                const auto at = usize(*index);
+                if (at >= values.len())
+                    return Ok(true);
+                if (at + usize(1) == values.len()) {
+                    values.truncate(at);
+                    return Ok(true);
+                }
+                materialize_elements(*object);
+            }
+        }
         auto &properties = object->properties();
         auto index = properties.find_for_delete(key);
         if (index.is_none())
@@ -4562,12 +4960,13 @@ class Heap {
                 (void)object->arguments.remove(*mapping);
         }
         storage_.get()->invalidate_property_paths(*object, properties.preserved_on_remove(*index));
-        if (object->data.is_Array()) {
+        if (object->data.is_Array() && object->data.as_Array().elements.is_Table()) {
             // Compaction preserves the order of all slots before the deletion.
-            auto &dense = object->data.as_Array().dense_prefix;
+            auto &dense = object->data.as_Array().elements.as_Table().dense_prefix;
             if (*index <= dense)
                 dense = *index - usize(1);
         }
+        object->index_state = Object::IndexState::Unknown;
         properties.remove(*index);
         return Ok(true);
     }
@@ -4653,6 +5052,9 @@ class Heap {
             for (usize i; i < object->data.as_String().value.length(); ++i)
                 keys.push(number::to_string(static_cast<double>(i.to_primitive())));
         }
+        if (const auto *values = object->packed_elements())
+            for (usize i{}; i < values->len(); ++i)
+                keys.push(number::to_string(static_cast<double>(i.to_primitive())));
         auto fixed = keys.len();
         object->properties().for_each([&](const Property &property) {
             auto index = array_index(property.key);
@@ -4678,8 +5080,9 @@ class Heap {
 
     auto live_objects() const -> usize {
         usize count;
-        for (const auto &slot : storage_.get()->objects)
-            if (slot.object.is_some())
+        const auto &objects = storage_->objects;
+        for (usize i{}; i < objects.len(); ++i)
+            if (objects[i].object.is_some())
                 ++count;
         return count;
     }
@@ -4706,7 +5109,8 @@ class Heap {
         SymbolMarking symbols;
         auto candidate = [&](const JsSymbol::Weak &symbol) { symbols.candidate(symbol); };
         Vec<usize> weak;
-        for (usize i{}; i < storage.objects.len(); ++i) {
+        const auto scan = storage.has_weak_objects ? storage.objects.len() : usize();
+        for (usize i{}; i < scan; ++i) {
             const auto &slot = storage.objects[i];
             if (slot.object.is_none())
                 continue;
@@ -4730,9 +5134,11 @@ class Heap {
             auto shared = [&](const void *identity, usize references, const auto &trace) {
                 symbols.shared(identity, references, trace);
             };
-            for (const auto &slot : storage.objects)
+            for (usize i{}; i < storage.objects.len(); ++i) {
+                const auto &slot = storage.objects[i];
                 if (slot.object.is_some())
                     slot.object->visit_symbol_ownership(owned, shared);
+            }
             for (const auto &slot : storage.environments)
                 if (slot.environment.is_some())
                     slot.environment->visit_owned_symbols(owned);
@@ -4770,10 +5176,12 @@ class Heap {
             if (work.is_empty() && symbols.revision() == revision)
                 break;
         }
+        storage.has_weak_objects = false;
         for (auto index : weak) {
             auto &slot = storage.objects[index];
             if (!slot.marked)
                 continue;
+            storage.has_weak_objects = true;
             if (slot.object->data.is_FinalizationRegistry())
                 slot.object->data.as_FinalizationRegistry().value.sweep(alive);
             if (slot.object->data.is_WeakRef()) {

@@ -128,6 +128,7 @@ enum class Op {
     AdvanceIteration,
     LoadBindingReference,
     LoadParameterBinding,
+    LoadSlotElement,
 };
 
 struct Instruction {
@@ -142,10 +143,13 @@ struct Operation {
     static constexpr unsigned store_local = 1;
     static constexpr unsigned initial_field = 1;
     static constexpr unsigned direct_binding_store = 1;
+    static constexpr unsigned direct_element_store = 1;
     static constexpr unsigned store_named_constant = 1;
     static constexpr unsigned delete_named = 2;
     static constexpr unsigned binding_store_loop = 8;
     static constexpr unsigned accumulation_loop = 4;
+    static constexpr unsigned element_store_loop = 16;
+    static constexpr unsigned element_accumulation_loop = 32;
     static constexpr unsigned reuse_iteration = 1;
     static constexpr unsigned advance_binding = 1;
 
@@ -355,9 +359,10 @@ constexpr InstructionInfo instruction_info[] = {
     {"LoadBindingReference"_str, Operand::Binding, usize(0), usize(1), InstructionInfo::Flow::Next,
      usize(0), usize(1)},
     {"LoadParameterBinding"_str, Operand::Slot, usize(0), usize(1)},
+    {"LoadSlotElement"_str, Operand::Slot, usize(0), usize(1)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::LoadParameterBinding) + 1);
+              static_cast<unsigned>(Op::LoadSlotElement) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -1212,6 +1217,67 @@ auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script)
     }
 }
 
+template <class Adjacent>
+void mark_element_accesses(Vec<Instruction> &instructions, slice<Slot> slots, Adjacent adjacent) {
+    const auto length = instructions.len();
+    // Keep the key expression and the access executable when a fast indexed access misses.
+    for (usize pc{}; pc + usize(2) < length; ++pc) {
+        auto &base = instructions[pc];
+        if (base.op != Op::LoadSlot || !adjacent(pc + usize(1)))
+            continue;
+        const auto key = instructions[pc + usize(1)].op;
+        auto access = pc + usize(2);
+        if (key == Op::LoadSlotNumber) {
+            access += usize(instructions[access].flags);
+            if (access >= length || is_comparison(instructions[access - usize(1)].operand))
+                continue;
+        } else if (key != Op::LoadSlot && key != Op::Constant)
+            continue;
+        const auto op = instructions[access].op;
+        if ((op == Op::LoadProperty || op == Op::LoadPropertyForCall ||
+             op == Op::ResolveProperty) &&
+            adjacent(access) && access - pc <= usize(u32::MAX.to_primitive() - 16)) {
+            base.op = Op::LoadSlotElement;
+            base.flags = unsigned((access - pc).to_primitive());
+            const bool store = op == Op::ResolveProperty;
+            if (pc < usize(store ? 4 : 5) || access + usize(6) >= length)
+                continue;
+            const auto body = store ? pc : pc - usize(1);
+            const auto &source = instructions[access + usize(1)];
+            const auto extra = store && source.op == Op::LoadSlotNumber
+                                   ? instructions[access + usize(2)].flags
+                                   : 0;
+            const auto back = access + usize(4) + usize(extra);
+            if (back + usize(2) >= length || extra > u32::MAX.to_primitive() - 16 - base.flags ||
+                instructions[body - usize(1)].operand <= back + usize(2))
+                continue;
+            auto &update = instructions[back];
+            if (update.op != Op::UpdateSlotLoop ||
+                instructions[back + usize(2)].operand != body - usize(4))
+                continue;
+            if (store) {
+                if ((!extra && instructions[access].flags != Operation::direct_element_store) ||
+                    instructions[back - usize(2)].op != Op::StoreReferenceDrop)
+                    continue;
+            } else {
+                const auto &target = instructions[body];
+                const auto &write = instructions[access + usize(2)];
+                if (op != Op::LoadProperty || target.op != Op::LoadSlot ||
+                    instructions[access + usize(1)].op != Op::Compound ||
+                    write.op != Op::StoreSlotDrop || write.operand != target.operand ||
+                    slots[target.operand].kind == SlotKind::Const)
+                    continue;
+            }
+            auto next = body;
+            while (next <= back && adjacent(next))
+                ++next;
+            if (next > back)
+                update.flags |=
+                    store ? Operation::element_store_loop : Operation::element_accumulation_loop;
+        }
+    }
+}
+
 auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, slice<Slot> slots,
                   slice<Value> constants, slice<NamedProperty> properties,
                   Vec<Rc<LiteralLayout>> &layouts) -> void {
@@ -1357,8 +1423,12 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, sli
             adjacent(pc - usize(1))) {
             auto &target = instructions[pc - usize(2)];
             const auto input = instructions[pc - usize(1)].op;
-            if (target.op == Op::ResolveBinding && (input == Op::LoadSlot || input == Op::Constant))
-                target.flags = Operation::direct_binding_store;
+            if (input == Op::LoadSlot || input == Op::Constant) {
+                if (target.op == Op::ResolveBinding)
+                    target.flags = Operation::direct_binding_store;
+                else if (target.op == Op::ResolveProperty)
+                    target.flags = Operation::direct_element_store;
+            }
             continue;
         }
         if (op == Op::Call && pc >= usize(2) && instructions[pc].operand == usize(1) &&
@@ -1525,6 +1595,7 @@ auto mark_fusions(Vec<Instruction> &instructions, const HandlerTable &table, sli
             }
         }
     }
+    mark_element_accesses(instructions, slots, adjacent);
     mark_repeated_calls(instructions, constants, properties, boundary.as_slice());
     for (usize pc(1); pc < length; ++pc) {
         const auto &call = instructions[pc];
@@ -1600,6 +1671,7 @@ class Code {
         None,
         Binding,
         Closure,
+        InitializeReceiver,
         Parameter,
         Constant,
         Field,
@@ -1608,6 +1680,7 @@ class Code {
         NumberChain,
         Arithmetic,
         CallArithmetic,
+        LocalArithmetic,
         Conditional
     };
     struct ReturnPath {
@@ -1623,6 +1696,136 @@ class Code {
     };
     ReturnPath return_path_;
     Option<Box<ConditionalReturn>> conditional_return_;
+
+    static constexpr unsigned numeric_slot_limit = 8;
+    struct NumericUpdate {
+        enum class Kind : rstd::uint8_t { Store, Guard, Return };
+        Kind kind;
+        Punctuator op;
+        rstd::uint8_t left;
+        rstd::uint8_t right;
+        rstd::uint8_t output;
+        rstd::uint8_t instructions;
+        rstd::uint8_t folded;
+        double constant;
+    };
+    Option<Box<Vec<NumericUpdate>>> numeric_updates_;
+
+    // Only forward acyclic numeric expressions. A conditional can skip one write, never an
+    // initialization. Every readable slot is therefore initialized on every incoming path.
+    void classify_local_arithmetic(usize start) {
+        if (slots_.len() > usize(numeric_slot_limit) || !has_lexical_slots())
+            return;
+        using Kind = NumericUpdate::Kind;
+        Vec<NumericUpdate> updates;
+        auto live = parameter_count();
+        bool guarded = false;
+        for (auto pc = start; pc + usize(3) < operations_.len();) {
+            const auto begin = pc;
+            const auto *group = &operations_[pc];
+            if (group->operand >= live)
+                return;
+            NumericUpdate update{};
+            update.left = unsigned(group->operand.to_primitive());
+            const auto &right = group[1];
+            if (right.op == Op::LoadSlot && right.operand < live) {
+                update.right = unsigned(right.operand.to_primitive());
+            } else if ((right.op == Op::Constant || right.op == Op::BinaryConstant) &&
+                       constants_[right.operand].is_Number()) {
+                update.right = numeric_slot_limit;
+                update.constant = constants_[right.operand].as_Number().value;
+            } else {
+                return;
+            }
+            const auto &op = group[2];
+            const auto &sink = group[3];
+            update.op = static_cast<Punctuator>(op.operand.to_primitive());
+            if (group->op == Op::CompareSlotJumpIfFalse) {
+                if (guarded || op.op != Op::CompareJumpIfFalse || sink.op != Op::JumpIfFalse ||
+                    sink.operand != pc + usize(9))
+                    return;
+                update.kind = Kind::Guard;
+                update.folded = 1;
+                guarded = true;
+                pc += usize(4);
+            } else {
+                const bool add = group->op == Op::AddSlotConstantDrop;
+                if (!add && group->op != Op::LoadSlot && group->op != Op::LoadSlotNumber)
+                    return;
+                if (op.op == Op::Compound)
+                    update.op = operators::assignment_operation(update.op);
+                else if ((op.op != Op::Binary && op.op != Op::BinaryInt32) ||
+                         is_comparison(op.operand))
+                    return;
+                if (sink.op == Op::Return && !guarded) {
+                    update.kind = Kind::Return;
+                    update.instructions = 4;
+                    updates.push(rstd::move(update));
+                    numeric_updates_ = Some(Box<Vec<NumericUpdate>>::make(rstd::move(updates)));
+                    return_path_.kind = ReturnKind::LocalArithmetic;
+                    return_path_.source = start;
+                    return;
+                }
+                update.kind = Kind::Store;
+                if (sink.op == Op::InitSlot && !guarded && sink.operand == live) {
+                    ++live;
+                    pc += usize(4);
+                } else if (sink.op == (add ? Op::StoreSlot : Op::StoreSlotDrop) &&
+                           sink.operand < live && slots_[sink.operand].kind == SlotKind::Let) {
+                    update.folded = add ? 4 : 1;
+                    pc += usize(5);
+                    guarded = false;
+                } else {
+                    return;
+                }
+                update.output = unsigned(sink.operand.to_primitive());
+            }
+            update.instructions = (pc - begin).to_primitive() - update.folded;
+            updates.push(rstd::move(update));
+        }
+    }
+
+    template <class Context>
+    [[gnu::noinline]] auto try_local_arithmetic(Context &context, rstd::uint64_t steps) const
+        -> bool {
+        using Kind = NumericUpdate::Kind;
+        double slots[numeric_slot_limit];
+        const auto args = context.arguments;
+        if (args.len() < parameter_count())
+            return false;
+        for (usize i{}; i < parameter_count(); ++i) {
+            if (!args[i].is_Number())
+                return false;
+            slots[i.to_primitive()] = args[i].as_Number().value;
+        }
+        auto count = return_path_.source.to_primitive();
+        bool skip = false;
+        for (const auto &update : **numeric_updates_) {
+            if (skip) {
+                skip = false;
+                continue;
+            }
+            const auto left = slots[update.left];
+            const auto right =
+                update.right == numeric_slot_limit ? update.constant : slots[update.right];
+            count += update.instructions;
+            steps += update.folded;
+            if (update.kind == Kind::Guard) {
+                skip = !operators::compare_numbers(update.op, left, right);
+                continue;
+            }
+            auto result = Value::Number(left);
+            operators::apply_number_binary(update.op, result, right);
+            if (update.kind == Kind::Return) {
+                if (!context.charge_return(steps, count))
+                    return false;
+                context.callee.replace_Number(result.as_Number().value);
+                return true;
+            }
+            slots[update.output] = result.as_Number().value;
+        }
+        rstd::unreachable();
+    }
 
     void classify_path(ReturnPath &result, usize start, usize prefix) const {
         auto pc = start;
@@ -1752,6 +1955,21 @@ class Code {
             }
             return;
         }
+        if (operations_.len() == usize(7)) {
+            const auto *body = operations_.data();
+            if (body[0].op == Op::LoadThis && body[1].op == Op::ResolveNamedProperty &&
+                (body[2].op == Op::Constant ||
+                 (body[2].op == Op::LoadSlot && body[2].operand < parameter_count())) &&
+                body[3].op == Op::StoreReferenceDrop && !body[3].flags && body[4].op == Op::Drop &&
+                body[5].op == Op::Constant && constants_[body[5].operand].is_Undefined() &&
+                body[6].op == Op::Return) {
+                return_path_.kind = ReturnKind::InitializeReceiver;
+                return_path_.source = usize(2);
+                return_path_.right = body[1].operand;
+                return_path_.instructions = operations_.len();
+                return;
+            }
+        }
         usize pc{};
         while (pc < operations_.len() && operations_[pc].op == Op::ResetSlot)
             ++pc;
@@ -1762,6 +1980,8 @@ class Code {
             classify_path(return_path_, pc, pc);
             if (return_path_.kind == ReturnKind::None)
                 classify_arithmetic(pc);
+            if (return_path_.kind == ReturnKind::None)
+                classify_local_arithmetic(pc);
             return;
         }
         if (test.operand >= parameter_count() || operations_.len() - pc < usize(4))
@@ -1857,6 +2077,8 @@ class Code {
     template <class Context>
     auto try_forward_numeric_leaf(Context &context, rstd::uint64_t steps) const -> bool {
         const auto &path = return_path_;
+        if (path.kind == ReturnKind::LocalArithmetic)
+            return try_local_arithmetic(context, steps);
         if (path.kind == ReturnKind::Arithmetic)
             return try_forward_arithmetic(context, path, steps);
         if (path.kind == ReturnKind::NumberChain &&
@@ -1868,6 +2090,9 @@ class Code {
         return false;
     }
 
+    inline auto requires_forwarded_call() const -> bool {
+        return return_path_.kind == ReturnKind::CallArithmetic;
+    }
     inline auto can_forward_return() const -> bool {
         return return_path_.kind >= ReturnKind::Parameter;
     }
@@ -1878,6 +2103,20 @@ class Code {
             charge(return_path_.instructions.to_primitive()))
             return Some(ExpressionId{return_path_.source});
         return None();
+    }
+
+    template <class Store>
+    auto try_initialize_receiver(slice<Value> arguments, Store store) const -> bool {
+        if (return_path_.kind != ReturnKind::InitializeReceiver)
+            return false;
+        const auto &source = operations_[return_path_.source];
+        const Value missing;
+        const auto &value = source.op == Op::Constant          ? constants_[source.operand]
+                            : source.operand < arguments.len() ? arguments[source.operand]
+                                                               : missing;
+        // Named resolution charges an extra instruction and the folded drop costs one step.
+        return store(named_property(return_path_.right).key, value,
+                     return_path_.instructions.to_primitive(), 1u);
     }
 
     template <class Read> inline auto try_forward_binding(Read read) const -> bool {
@@ -1899,6 +2138,8 @@ class Code {
             return false;
         if (return_path_.kind == ReturnKind::Conditional)
             return try_forward_condition(context);
+        if (return_path_.kind == ReturnKind::LocalArithmetic)
+            return try_local_arithmetic(context, 1);
         return try_forward_path(context, return_path_, 1);
     }
 
@@ -2060,12 +2301,12 @@ class Code {
     inline auto binding_names() const -> slice<JsString> { return binding_names_.as_slice(); }
     inline auto slots() const -> slice<Slot> { return slots_.as_slice(); }
     auto has_only_values() const -> bool {
-        return !has_lexical_slots() && has_reusable_slot_layout();
+        return max_references() == usize() && !has_lexical_slots() && has_reusable_slot_layout();
     }
     auto has_reusable_slot_layout() const -> bool {
-        return layout_.maximum.references == usize() && layout_.maximum.argument_lists == usize() &&
-               iterator_slots_ == usize() && suspension_ == SuspensionMode::None &&
-               script_.is_none() && handler_table_.entries.is_empty();
+        return layout_.maximum.argument_lists == usize() && iterator_slots_ == usize() &&
+               suspension_ == SuspensionMode::None && script_.is_none() &&
+               handler_table_.entries.is_empty();
     }
     inline auto parameter_count() const -> usize { return layout_.parameters; }
     auto stores_generator_parameters() const -> bool { return stores_generator_parameters_; }

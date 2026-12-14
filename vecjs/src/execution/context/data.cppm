@@ -18,6 +18,16 @@ struct ExecutionContext {
     Option<ScriptOrModule> active_script{};
     Option<RealmId> realm{};
 
+    auto duplicate() const -> ExecutionContext {
+        return {lexical,
+                variable,
+                private_environment,
+                strict,
+                generator_kind,
+                active_script.is_some() ? Some(ScriptOrModule(*active_script))
+                                        : None<ScriptOrModule>(),
+                realm};
+    }
     template <class Visit> void trace(Visit &visit) const {
         visit(lexical);
         if (variable.is_some())

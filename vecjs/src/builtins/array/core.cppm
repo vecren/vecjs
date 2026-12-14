@@ -958,6 +958,30 @@ template <class Context> void initialize(Context &context, ObjectId prototype) {
 } // namespace vecjs::builtins::array_string
 
 export namespace vecjs::builtins::array {
+struct Mutation {
+    Value value;
+    rstd::uint64_t steps{};
+};
+inline auto try_dense_mutation(Heap &heap, NativeFunction function, const Value &receiver,
+                               slice<Value> args, rstd::uint64_t available) -> Mutation {
+    if (!receiver.is_Object() || available < 3)
+        return {};
+    const auto id = receiver.as_Object().id;
+    // Both methods read and set length. Push also ticks before each indexed Set.
+    if (function == NativeFunction::ArrayPush) {
+        const auto count = args.len().to_primitive();
+        if (count > available - 2)
+            return {};
+        const auto appended = heap.try_append_array(id, args, available - 2 - count);
+        if (appended.lookups)
+            return {Value::Number(appended.length), 2 + count + appended.lookups};
+    } else if (function == NativeFunction::ArrayPop) {
+        if (auto value = heap.try_pop_array(id); value.is_some())
+            return {rstd::move(*value), 3};
+    }
+    return {};
+}
+
 inline auto handles(NativeFunction function) -> bool {
     return function >= NativeFunction::ArrayPush && function <= NativeFunction::ArrayReduceRight;
 }

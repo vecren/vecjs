@@ -29,6 +29,20 @@ class RootedExecutionContext {
           active_script_(script.is_some() ? Some(ScriptOrModule(*script)) : None<ScriptOrModule>()),
           realm_(realm) {}
 
+    // Activation has already validated the execution and script Realms.
+    RootedExecutionContext(Heap &heap, const ExecutionContext &context)
+        : lexical_(heap.root(context.lexical).unwrap()), private_(context.private_environment),
+          strict_(context.strict), generator_kind_(context.generator_kind),
+          active_script_(context.active_script.is_some()
+                             ? Some(ScriptOrModule(*context.active_script))
+                             : None<ScriptOrModule>()),
+          realm_(context.realm) {
+        if (context.variable.is_some())
+            variable_ =
+                Some(*context.variable == context.lexical ? EnvironmentRoot(lexical_)
+                                                          : heap.root(*context.variable).unwrap());
+    }
+
     auto duplicate() const -> RootedExecutionContext {
         auto variable =
             variable_.is_some() ? Some(EnvironmentRoot(*variable_)) : None<EnvironmentRoot>();
