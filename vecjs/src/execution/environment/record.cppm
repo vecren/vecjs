@@ -3,7 +3,11 @@ module;
 
 export module vecjs:execution.environment.record;
 export import :core.value.core;
+import :parse.ast;
 import rstd;
+
+using rstd::rc::make_rc;
+using rstd::rc::Rc;
 
 using namespace rstd::prelude;
 
@@ -56,6 +60,56 @@ class DeclarativeBindingSlot {
     auto environment() const -> EnvironmentId { return environment_; }
 };
 
+class CaptureLayout {
+    struct Slot {
+        JsString name;
+        bool mutable_;
+        bool initialized;
+    };
+    Vec<Slot> slots_;
+    usize parameters_{};
+    friend class DeclarativeRecord;
+
+  public:
+    struct Initializer {
+        usize destination;
+        usize source;
+        bool constant;
+    };
+    struct Initialization {
+        slice<Initializer> writes{};
+        slice<Value> constants{};
+    };
+    auto parameters() const -> usize { return parameters_; }
+    auto is_lexical(usize index) const -> bool { return !slots_[index].initialized; }
+    auto find(const JsString &name) const -> Option<usize> {
+        for (usize i{}; i < slots_.len(); ++i)
+            if (slots_[i].name == name)
+                return Some(usize(i));
+        return None();
+    }
+    static auto create(const FunctionInfo &function, const ScopeInfo &scope) -> Rc<CaptureLayout> {
+        if (!function.strict || !function.can_bind_parameters_directly() ||
+            !scope.functions.is_empty())
+            return {};
+        auto layout = make_rc<CaptureLayout>();
+        auto &slots = layout.get()->slots_;
+        layout.get()->parameters_ = function.parameter_names.len();
+        slots.reserve(layout->parameters_ + scope.var_names.len() + scope.lexical_names.len());
+        for (const auto &parameter : function.parameter_names)
+            slots.push(Slot{parameter.name, true, true});
+        for (const auto &decl : scope.var_names)
+            if (layout->find(decl.name).is_none())
+                slots.push(Slot{decl.name, true, true});
+        for (const auto &decl : scope.lexical_names) {
+            if (decl.kind != DeclarationKind::Let && decl.kind != DeclarationKind::Const)
+                return {};
+            slots.push(Slot{decl.name, decl.kind == DeclarationKind::Let, false});
+        }
+        return layout;
+    }
+};
+
 class DeclarativeRecord {
     struct Binding {
         JsString name;
@@ -66,10 +120,15 @@ class DeclarativeRecord {
         bool deletable{};
         Option<ImportTarget> import_target;
     };
+    struct Cell {
+        Value value;
+        bool initialized;
+    };
     class Bindings {
         RSTD_ENUM_DEFAULT(Bindings, (List), (List, (Vec<Binding> entries;)),
                           (Module, (Vec<Binding> entries; Option<ObjectId> meta;)),
-                          (Parameter, (JsString name; Value value;)))
+                          (Parameter, (JsString name; Value value;)),
+                          (Captured, (Rc<CaptureLayout> layout; Vec<Cell> cells;)))
     };
     static_assert(sizeof(Bindings) <=
                   sizeof(Vec<Binding>) + sizeof(Option<ObjectId>) + alignof(Option<ObjectId>));
@@ -82,7 +141,18 @@ class DeclarativeRecord {
         return is_module() ? bindings_.as_Module().entries : bindings_.as_List().entries;
     }
     auto entries() -> Vec<Binding> & {
-        if (bindings_.is_Parameter()) {
+        if (bindings_.is_Captured()) {
+            auto &capture = bindings_.as_Captured();
+            Vec<Binding> expanded;
+            expanded.reserve(capture.cells.len() + usize(1));
+            for (usize i{}; i < capture.cells.len(); ++i) {
+                const auto &slot = capture.layout->slots_[i];
+                auto &cell = capture.cells[i];
+                expanded.push(Binding{slot.name, rstd::move(cell.value), cell.initialized,
+                                      slot.mutable_, !slot.mutable_, false, None()});
+            }
+            bindings_.replace_List(rstd::move(expanded));
+        } else if (bindings_.is_Parameter()) {
             // Preserve the position of the captured parameter when more names are declared.
             auto &parameter = bindings_.as_Parameter();
             Vec<Binding> expanded;
@@ -95,6 +165,8 @@ class DeclarativeRecord {
     }
 
     auto index(const JsString &name) const -> Option<usize> {
+        if (bindings_.is_Captured())
+            return bindings_.as_Captured().layout->find(name);
         if (bindings_.is_Parameter())
             return bindings_.as_Parameter().name == name ? Some(usize()) : None<usize>();
         const auto &list = entries();
@@ -106,6 +178,12 @@ class DeclarativeRecord {
     auto read(usize position) const -> Result<BindingValue, BindingError> {
         if (bindings_.is_Parameter())
             return Ok(BindingValue::Direct(Value(bindings_.as_Parameter().value)));
+        if (bindings_.is_Captured()) {
+            const auto &cell = bindings_.as_Captured().cells[position];
+            if (!cell.initialized)
+                return Err(BindingError::Uninitialized);
+            return Ok(BindingValue::Direct(Value(cell.value)));
+        }
         const auto &binding = entries()[position];
         if (!binding.initialized)
             return Err(BindingError::Uninitialized);
@@ -118,6 +196,14 @@ class DeclarativeRecord {
                              bool require_mutable) -> decltype(&bindings.as_Parameter().value) {
         if (bindings.is_Parameter())
             return position.index_ == usize() ? &bindings.as_Parameter().value : nullptr;
+        if (bindings.is_Captured()) {
+            auto &capture = bindings.as_Captured();
+            const auto i = position.index_;
+            if (i >= capture.cells.len() || !capture.cells[i].initialized ||
+                (require_mutable && !capture.layout->slots_[i].mutable_))
+                return nullptr;
+            return &capture.cells[i].value;
+        }
         auto &list =
             bindings.is_Module() ? bindings.as_Module().entries : bindings.as_List().entries;
         if (position.index_ >= list.len())
@@ -135,13 +221,33 @@ class DeclarativeRecord {
     }
     using BindingBuffers = Vec<Vec<Binding>>;
     void recycle_bindings(BindingBuffers &buffers) {
-        if (bindings_.is_Parameter())
+        if (bindings_.is_Parameter() || bindings_.is_Captured())
             return;
         auto &list = entries();
         if (list.capacity() == usize() || list.capacity() > usize(4) || buffers.len() >= usize(512))
             return;
         list.clear();
         buffers.push(rstd::move(list));
+    }
+    void initialize_capture(const Rc<CaptureLayout> &layout, slice<Value> arguments,
+                            CaptureLayout::Initialization init) {
+        const auto &slots = layout->slots_;
+        const auto count = layout->parameters_;
+        if (slots.len() == usize(1) && count == usize(1)) {
+            bindings_.replace_Parameter(slots[usize()].name,
+                                        arguments.is_empty() ? Value{} : arguments[usize()]);
+            return;
+        }
+        auto cells = Vec<Cell>::with_capacity(slots.len());
+        for (usize i{}; i < slots.len(); ++i)
+            cells.push(Cell{i < count && i < arguments.len() ? arguments[i] : Value{},
+                            slots[i].initialized});
+        for (const auto &write : init.writes) {
+            auto &cell = cells[write.destination];
+            cell.value = write.constant ? init.constants[write.source] : cells[write.source].value;
+            cell.initialized = true;
+        }
+        bindings_.replace_Captured(layout, rstd::move(cells));
     }
     template <class Name>
     void initialize_parameters(usize count, slice<Value> arguments, Name name_at,
@@ -179,12 +285,25 @@ class DeclarativeRecord {
     auto matches(DeclarativeBindingPosition position, const JsString &name) const -> bool {
         if (bindings_.is_Parameter())
             return position.index_ == usize() && bindings_.as_Parameter().name == name;
+        if (bindings_.is_Captured()) {
+            const auto &slots = bindings_.as_Captured().layout->slots_;
+            return position.index_ < slots.len() && slots[position.index_].name == name;
+        }
         const auto &list = entries();
         return position.index_ < list.len() && list[position.index_].name == name;
     }
     auto write(usize position, Value value, bool strict) -> Result<rstd::empty, BindingError> {
         if (bindings_.is_Parameter()) {
             bindings_.as_Parameter().value = rstd::move(value);
+            return Ok(rstd::empty{});
+        }
+        if (bindings_.is_Captured()) {
+            auto &capture = bindings_.as_Captured();
+            if (!capture.cells[position].initialized)
+                return Err(BindingError::Uninitialized);
+            if (!capture.layout->slots_[position].mutable_)
+                return Err(BindingError::Immutable);
+            capture.cells[position].value = rstd::move(value);
             return Ok(rstd::empty{});
         }
         auto &binding = entries()[position];
@@ -199,6 +318,10 @@ class DeclarativeRecord {
     }
 
   public:
+    struct Scope {
+        EnvironmentId outer;
+    };
+    DeclarativeRecord(Scope scope) : outer_(Some(scope.outer)) {}
     explicit DeclarativeRecord(Option<EnvironmentId> outer,
                                Option<FunctionBindings> function = None(), bool module = false)
         : outer_(outer), function_(rstd::move(function)) {
@@ -233,6 +356,8 @@ class DeclarativeRecord {
     auto outer() const -> Option<EnvironmentId> { return outer_; }
     auto has(const JsString &name) const -> bool { return index(name).is_some(); }
     auto binding_count() const -> usize {
+        if (bindings_.is_Captured())
+            return bindings_.as_Captured().cells.len();
         return bindings_.is_Parameter() ? usize(1) : entries().len();
     }
     auto find_binding(const JsString &name) const -> Option<DeclarativeBindingPosition> {
@@ -256,6 +381,14 @@ class DeclarativeRecord {
         auto found = index(name);
         if (found.is_none())
             return Err(BindingError::Missing);
+        if (bindings_.is_Captured()) {
+            auto &cell = bindings_.as_Captured().cells[*found];
+            if (cell.initialized)
+                return Err(BindingError::AlreadyInitialized);
+            cell.value = rstd::move(value);
+            cell.initialized = true;
+            return Ok(rstd::empty{});
+        }
         auto &binding = entries()[*found];
         if (binding.initialized)
             return Err(BindingError::AlreadyInitialized);
@@ -296,7 +429,7 @@ class DeclarativeRecord {
         auto found = index(name);
         if (found.is_none())
             return true;
-        if (bindings_.is_Parameter() || !entries()[*found].deletable)
+        if (bindings_.is_Parameter() || bindings_.is_Captured() || !entries()[*found].deletable)
             return false;
         (void)entries().remove(*found);
         return true;
@@ -317,6 +450,12 @@ class DeclarativeRecord {
             visitor(bindings_.as_Parameter().value);
             return;
         }
+        if (bindings_.is_Captured()) {
+            for (const auto &cell : bindings_.as_Captured().cells)
+                if (cell.initialized)
+                    visitor(cell.value);
+            return;
+        }
         for (const auto &binding : entries())
             if (binding.import_target.is_some())
                 environment(binding.import_target->environment);
@@ -334,6 +473,7 @@ class EnvironmentRecord {
     RSTD_ENUM(EnvironmentRecord, (Declarative, (DeclarativeRecord record;)),
               (Object, (ObjectEnvironmentRecord record;)))
   public:
+    EnvironmentRecord(DeclarativeRecord::Scope scope) : EnvironmentRecord(Declarative(scope)) {}
     auto outer() const -> Option<EnvironmentId> {
         return is_Declarative() ? as_Declarative().record.outer() : as_Object().record.outer;
     }

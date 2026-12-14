@@ -2230,6 +2230,14 @@ class Heap {
             if (function->home_object.is_some())
                 rstd_try(storage_.get()->resolve(*function->home_object));
         }
+        const auto id = reserve_environment();
+        auto &slot = storage_.get()->environments[id.slot];
+        slot.environment.insert(rstd::move(record));
+        if (function)
+            slot.environment->as_Declarative().record.install_function(rstd::move(*function));
+        return Ok(EnvironmentRoot(storage_, id));
+    }
+    auto reserve_environment() -> EnvironmentId {
         auto &storage = *storage_.get();
         auto index = storage.next_environment;
         for (; index < storage.environments.len(); ++index)
@@ -2239,12 +2247,34 @@ class Heap {
         if (index == storage.environments.len())
             storage.environments.push(EnvironmentSlot{});
         auto &slot = storage.environments[index];
-        slot.environment.insert(rstd::move(record));
-        if (function)
-            slot.environment->as_Declarative().record.install_function(rstd::move(*function));
         storage.next_environment = index + usize(1);
         storage.account_allocation(usize(sizeof(EnvironmentSlot)));
-        return Ok(EnvironmentRoot(storage_, EnvironmentId{storage.id, index, slot.generation}));
+        return {storage.id, index, slot.generation};
+    }
+    auto can_allocate_capture() const -> bool {
+        // Crossing the collection threshold must still interrupt parameter initialization.
+        return storage_->bytes_until_collection > usize(sizeof(EnvironmentSlot));
+    }
+    // The caller is a resolved function. No collection or callback precedes publication.
+    auto allocate_capture(const Rc<CaptureLayout> &layout, const FunctionCode &code,
+                          const FunctionLink &target, const Value &receiver, slice<Value> arguments,
+                          bool lexical_this, CaptureLayout::Initialization init) -> EnvironmentId {
+        auto &storage = *storage_.get();
+        const auto count = layout->parameters();
+        storage.environment_index(code.environment).unwrap();
+        if (!lexical_this)
+            storage.validate(receiver).unwrap();
+        for (usize i{}; i < count && i < arguments.len(); ++i)
+            storage.validate(arguments[i]).unwrap();
+        const auto id = reserve_environment();
+        auto &slot = storage.environments[id.slot];
+        slot.environment.insert(DeclarativeRecord::Scope{code.environment});
+        auto &record = slot.environment->as_Declarative().record;
+        if (!lexical_this)
+            record.install_function(
+                {receiver, {}, code.home_object, true, Some(ObjectId(target.id())), false});
+        record.initialize_capture(layout, arguments, init);
+        return id;
     }
 
     auto declarative_environment(EnvironmentId id) -> Result<DeclarativeRecord *, HeapError> {

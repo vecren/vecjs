@@ -272,6 +272,11 @@ struct FunctionInfo {
     Option<ExpressionId> initializer{};
     Vec<TailCallSite> tail_calls{};
     bool may_use_arguments{true};
+
+    auto can_bind_parameters_directly() const -> bool {
+        return simple_parameters && !has_parameter_expressions &&
+               parameters.len() == parameter_names.len() && (is_arrow(kind) || !may_use_arguments);
+    }
 };
 
 class ClassElementName {

@@ -5,6 +5,7 @@ export module vecjs:execution.bytecode.code;
 export import :parse.ast;
 export import :core.value.core;
 import :core.object;
+import :execution.environment.record;
 import :core.value.number;
 import :execution.operators.number;
 import rstd;
@@ -1751,6 +1752,7 @@ class Code {
         Binding,
         BindingUpdate,
         Closure,
+        InitializedClosure,
         InitializeReceiver,
         InitializeFields,
         Parameter,
@@ -1792,6 +1794,14 @@ class Code {
         double constant;
     };
     Option<Box<Vec<NumericUpdate>>> numeric_updates_;
+
+    struct CaptureInfo {
+        Rc<CaptureLayout> layout;
+        Vec<CaptureLayout::Initializer> writes;
+        usize bindings{};
+        rstd::uint64_t extra_steps{};
+    };
+    Option<Box<CaptureInfo>> capture_;
 
     // Only forward acyclic numeric expressions. A conditional can skip one write, never an
     // initialization. Every readable slot is therefore initialized on every incoming path.
@@ -2224,6 +2234,79 @@ class Code {
         return true;
     }
 
+    void set_capture_layout(Rc<CaptureLayout> layout) {
+        if (!layout)
+            return;
+        capture_ = Some(Box<CaptureInfo>::make());
+        auto &entry = **capture_;
+        entry.layout = rstd::move(layout);
+        if (!handlers().is_empty() || return_path_.kind == ReturnKind::Closure)
+            return;
+
+        // Only a straight line of own binding initializers can precede closure publication.
+        const auto &slots = *entry.layout;
+        Vec<CaptureLayout::Initializer> writes;
+        usize bindings{};
+        rstd::uint64_t extra_steps{};
+        usize instructions{};
+        usize pc{};
+        while (operations_.len() - pc >= usize(2)) {
+            const auto &first = operations_[pc];
+            if (first.op == Op::CreateClosure && !first.flags &&
+                operations_[pc + usize(1)].op == Op::Return) {
+                return_path_.kind = ReturnKind::InitializedClosure;
+                return_path_.source = first.operand;
+                return_path_.instructions = instructions + usize(2);
+                entry.writes = rstd::move(writes);
+                entry.bindings = bindings;
+                entry.extra_steps = extra_steps;
+                return;
+            }
+            const bool assignment = first.op == Op::ResolveBinding;
+            if (assignment && (operations_.len() - pc < usize(4) ||
+                               (first.flags && first.flags != Operation::direct_binding_store)))
+                return;
+            const auto &input = operations_[pc + usize(assignment ? 1 : 0)];
+            const bool constant = input.op == Op::Constant;
+            auto source = input.operand;
+            if (!constant) {
+                if (input.op != Op::LoadBinding || input.flags)
+                    return;
+                auto parameter = slots.find(binding_names_[source]);
+                if (parameter.is_none() || *parameter >= slots.parameters())
+                    return;
+                source = *parameter;
+                ++extra_steps;
+            }
+            Option<usize> destination;
+            if (assignment) {
+                const auto &store = operations_[pc + usize(2)];
+                if (store.op != Op::StoreReferenceDrop || store.flags ||
+                    operations_[pc + usize(3)].op != Op::Drop)
+                    return;
+                destination = slots.find(binding_names_[first.operand]);
+                pc += usize(4);
+                instructions += usize(3);
+                extra_steps += 2; // Resolve the binding and discard the fused result.
+            } else {
+                const auto &bind = operations_[pc + usize(1)];
+                if (bind.op != Op::BindPattern || !bind.flags)
+                    return;
+                const auto *name = script().binding_identifier(PatternId{bind.operand});
+                if (!name)
+                    return;
+                destination = slots.find(*name);
+                pc += usize(2);
+                instructions += usize(2);
+                ++bindings;
+            }
+            if (destination.is_none() || *destination < slots.parameters() ||
+                slots.is_lexical(*destination) == assignment)
+                return;
+            writes.push(CaptureLayout::Initializer{*destination, source, constant});
+        }
+    }
+
     void classify_return() {
         if (suspension_ != SuspensionMode::None || !handlers().is_empty())
             return;
@@ -2385,6 +2468,24 @@ class Code {
     }
     inline auto can_forward_return() const -> bool {
         return return_path_.kind >= ReturnKind::Parameter;
+    }
+
+    template <class Charge>
+    inline auto forward_capture(Charge charge) const -> Option<ExpressionId> {
+        const auto &path = return_path_;
+        if (path.kind == ReturnKind::InitializedClosure) {
+            const auto &entry = **capture_;
+            if (charge(entry.bindings, path.instructions.to_primitive(), entry.extra_steps))
+                return Some(ExpressionId{path.source});
+            return None();
+        }
+        return forward_closure(
+            [&](rstd::uint64_t instructions) { return charge(usize(), instructions, 0); });
+    }
+    auto capture_initialization() const -> CaptureLayout::Initialization {
+        if (return_path_.kind != ReturnKind::InitializedClosure)
+            return {};
+        return {(**capture_).writes.as_slice(), constants()};
     }
 
     template <class Charge>
@@ -2688,6 +2789,9 @@ class Code {
     auto script() const -> const Script & { return *script_; }
     inline auto has_binding_context() const -> bool { return script_.is_some(); }
     auto needs_function_environment() const -> bool { return needs_function_environment_; }
+    auto capture_info() const -> const CaptureInfo * {
+        return capture_.is_some() ? &**capture_ : nullptr;
+    }
     auto suspension_mode() const -> SuspensionMode { return suspension_; }
     inline auto handlers() const -> slice<ExceptionHandler> { return handler_table_.entries.as_slice(); }
     auto handler_at(usize pc) const -> Option<usize> {

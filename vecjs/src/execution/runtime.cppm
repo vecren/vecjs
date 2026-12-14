@@ -2547,23 +2547,19 @@ class Runtime {
         if (stored && try_create_stored_generator(code, target_realm, frame))
             return Ok(false);
         const auto &function = code.script.function(code.function);
-        auto env = stored ? heap_.root(code.environment).unwrap()
-                          : make_call_environment(code, window.callee,
-                                                  global_this ? realm(target_realm).global().value()
-                                                              : window.receiver,
-                                                  Value{}, call.lexical_this, false);
-        auto direct = call.body->forward_closure([&](rstd::uint64_t instructions) {
-            const auto &scope = code.script.scope(function.scope);
-            return function.strict && scope.var_names.is_empty() &&
-                   scope.lexical_names.is_empty() && scope.functions.is_empty() &&
-                   can_initialize_simple_parameters(function) &&
-                   try_charge_simple_parameters(function.parameter_names.len(), instructions);
+        const auto *entry = call.body->capture_info();
+        const bool can_capture = entry && heap_.can_allocate_capture();
+        auto direct = call.body->forward_capture([&](usize bindings, rstd::uint64_t instructions,
+                                                     rstd::uint64_t extra) {
+            return can_capture && try_charge_simple_parameters(
+                                      entry->layout->parameters() + bindings, instructions, extra);
         });
+        auto capture = [&](CaptureLayout::Initialization init) {
+            return heap_.allocate_capture(entry->layout, code, frame.target, window.receiver,
+                                          window.arguments, call.lexical_this, init);
+        };
         if (direct.is_some()) {
-            heap_
-                .initialize_simple_parameters(env.value(), function.parameter_names.as_slice(),
-                                              window.arguments)
-                .unwrap();
+            const auto environment = capture(call.body->capture_initialization());
             auto parent = code.script_or_module.is_some()
                               ? Some(ScriptOrModule(*code.script_or_module))
                               : active_script_or_module();
@@ -2571,17 +2567,30 @@ class Runtime {
                                code.bytecode};
             const auto inner = code.script.expression(*direct).data.as_Function().function;
             ++bytecode_stats_.calls;
-            (void)make_function(rstd::move(scope), &window.callee, inner, env.value(), None(),
+            (void)make_function(rstd::move(scope), &window.callee, inner, environment, None(),
                                 true);
             return Ok(false);
         }
+        const bool captured =
+            can_capture && try_charge_simple_parameters(entry->layout->parameters());
+        auto env = [&] {
+            if (stored)
+                return heap_.root(code.environment).unwrap();
+            if (captured)
+                return heap_.root_active(capture({}));
+            return make_call_environment(code, window.callee,
+                                         global_this ? realm(target_realm).global().value()
+                                                     : window.receiver,
+                                         Value{}, call.lexical_this, false);
+        }();
         ContextGuard restore(
             *this, Some(RootedExecutionContext(rstd::move(env), Some(RealmId(target_realm)))));
         rstd_try(set_function_context(code, function));
-        if (!stored) {
+        if (!stored)
+            context_->set_variable(Some(EnvironmentRoot(context_->lexical()))).unwrap();
+        if (!stored && !captured) {
             // Binding callbacks can relocate the callable. Keep its script alive independently.
             const Script script(code.script);
-            context_->set_variable(Some(EnvironmentRoot(context_->lexical()))).unwrap();
             auto initialized = rstd_try(
                 initialize_function_bindings(script, function, window.callee, window.arguments));
             if (initialized.abrupt())
@@ -4281,21 +4290,20 @@ class Runtime {
                options_.max_depth - depth_ > BindingExecution::simple_parameter_depth &&
                !heap_.collection_due();
     }
-    auto try_charge_simple_parameters(usize length, rstd::uint64_t instructions = 0) -> bool {
+    auto try_charge_simple_parameters(usize length, rstd::uint64_t instructions = 0,
+                                      rstd::uint64_t extra = 0) -> bool {
         const auto count = length.to_primitive();
         constexpr auto cost = BindingExecution::simple_parameter_steps;
-        return can_bind_identifier() && count <= ~rstd::uint64_t(0) / cost &&
-               try_charge_steps(count * cost, instructions);
+        return can_bind_identifier() && count <= (~rstd::uint64_t(0) - extra) / cost &&
+               try_charge_steps(count * cost + extra, instructions);
     }
     auto needs_arguments_object(const FunctionInfo &function) const -> bool {
         return !is_arrow(function.kind) &&
                (!options_.bytecode || !options_.optimize_bytecode || function.may_use_arguments);
     }
     auto can_initialize_simple_parameters(const FunctionInfo &function) const -> bool {
-        return !needs_arguments_object(function) && function.simple_parameters &&
-               options_.bytecode && options_.optimize_bytecode &&
-               !function.has_parameter_expressions &&
-               function.parameters.len() == function.parameter_names.len();
+        return options_.bytecode && options_.optimize_bytecode &&
+               function.can_bind_parameters_directly();
     }
     auto initialize_parameters(const Script &script, const FunctionInfo &function,
                                const Value &callee, slice<Value> arguments)

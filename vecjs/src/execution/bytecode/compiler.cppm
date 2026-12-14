@@ -2,6 +2,7 @@ export module vecjs:execution.bytecode.compiler;
 
 export import :execution.bytecode.code;
 import :core.object;
+import :execution.environment.record;
 import :parse.ast;
 import rstd;
 
@@ -1327,6 +1328,10 @@ class BodyCompiler {
         if (code.is_err())
             return Err(code.unwrap_err());
         auto body = code.unwrap();
+        if (optimize && managed_scopes_ && function_.is_some() &&
+            body->needs_function_environment() && suspension_mode_ == SuspensionMode::None)
+            body.get()->set_capture_layout(
+                CaptureLayout::create(script_.function(*function_), root_scope()));
         if (generator)
             body.get()->stores_generator_parameters_ =
                 !managed_scopes_ || body.get()->layout_generator_scopes(*generator);
@@ -1375,11 +1380,8 @@ class BodyCompiler {
     }
     auto layout_generator_bindings(const FunctionInfo &function, const ScopeInfo &scope) -> bool {
         if (retains_script_ || !slots_.is_empty() || !function.strict ||
-            !function.simple_parameters || function.has_parameter_expressions ||
-            function.may_use_arguments ||
-            function.parameters.len() != function.parameter_names.len() ||
-            !scope.functions.is_empty() || !scope.var_names.is_empty() ||
-            (!managed_scopes_ && !scope.lexical_names.is_empty()))
+            !function.can_bind_parameters_directly() || !scope.functions.is_empty() ||
+            !scope.var_names.is_empty() || (!managed_scopes_ && !scope.lexical_names.is_empty()))
             return false;
         // Managed scopes need the verified control edges and capture analysis.
         if (managed_scopes_)
