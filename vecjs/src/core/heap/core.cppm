@@ -815,6 +815,18 @@ struct Object {
     Object(GeneratorInitializer init)
         : prototype(rstd::move(init.prototype)),
           data(ObjectData::Generator(GeneratorData{Some(rstd::move(init.body)), init.bytes})) {}
+    struct ArrayInitializer {
+        Option<ObjectId> prototype;
+        const JsString &key;
+        rstd::uint32_t length;
+        Vec<Value> elements;
+    };
+    Object(ArrayInitializer init)
+        : prototype(rstd::move(init.prototype)),
+          data(ObjectData::Array(ArrayElements::Packed(rstd::move(init.elements)))) {
+        property_storage.as_Local().table.append_initial(
+            {init.key, Value::Number(init.length), true, false, false}, usize(1));
+    }
     struct SingleInitializer {
         Option<ObjectId> prototype;
         const JsString &name;
@@ -1534,7 +1546,7 @@ class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
     CallableStorage callables_;
     DeclarativeRecord::BindingBuffers binding_buffers_;
-    JsString function_length_key_{JsString::from_utf8("length"_str)};
+    JsString length_key_{JsString::from_utf8("length"_str)};
     JsString function_name_key_{JsString::from_utf8("name"_str)};
     JsString iterator_value_{JsString::from_utf8("value"_str)};
     JsString iterator_done_{JsString::from_utf8("done"_str)};
@@ -1763,8 +1775,8 @@ class Heap {
                                    JsString name, usize length) -> Result<rstd::empty, HeapError> {
         auto id =
             rstd_try(create_callable(Callable::ECMAScript(rstd::move(code)), Some(prototype), [&] {
-                return PropertyStorage::Function(function_length_key_, function_name_key_,
-                                                 rstd::move(name), length);
+                return PropertyStorage::Function(length_key_, function_name_key_, rstd::move(name),
+                                                 length);
             }));
         slot.replace_Object(id);
         return Ok(rstd::empty{});
@@ -3235,17 +3247,32 @@ class Heap {
     }
     auto make_array(rstd::uint32_t length = 0, Option<ObjectId> prototype = None())
         -> Result<Root, HeapError> {
-        auto root = rstd_try(make_object(prototype));
-        auto id = root.value().as_Object().id;
-        rstd_try(storage_.get()->resolve(id))->data =
-            ObjectData::Array(ArrayElements::Packed(Vec<Value>()));
-        (void)rstd_try(ordinary_define(id, JsString::from_utf8("length"_str),
-                                       {.value = Some(Value::Number(length)),
-                                        .writable = Some(true),
-                                        .enumerable = Some(false),
-                                        .configurable = Some(false)}));
-        return Ok(rstd::move(root));
+        auto id = rstd_try(allocate_initialized(
+            Object::ArrayInitializer{rstd::move(prototype), length_key_, length, {}}));
+        return Ok(Root(storage_, Value::Object(id)));
     }
+
+  private:
+    // Values may include the output slot. Publish only after copying the whole input.
+    auto make_array_into(Value &slot, ObjectId prototype, slice<Value> elements)
+        -> Result<rstd::empty, HeapError> {
+        auto values = Vec<Value>::with_capacity(elements.len());
+        values.extend_from_slice(elements);
+        return make_array_into(slot, prototype, rstd::move(values));
+    }
+    auto make_array_into(Value &slot, ObjectId prototype, Vec<Value> &&values)
+        -> Result<rstd::empty, HeapError> {
+        rstd_assert(values.len() <= usize(0xffffffffu));
+        for (const auto &value : values)
+            rstd_try(storage_->validate(value));
+        auto id = rstd_try(allocate_initialized(Object::ArrayInitializer{
+            Some(prototype), length_key_, static_cast<rstd::uint32_t>(values.len().to_primitive()),
+            rstd::move(values)}));
+        slot.replace_Object(id);
+        return Ok(rstd::empty{});
+    }
+
+  public:
     auto make_boolean(bool value, Option<ObjectId> prototype = None()) -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =

@@ -586,12 +586,13 @@ class Frame {
             break;
         }
         case Op::MakeArray: {
-            const auto stack = active_values();
-            const auto elements = stack.get(stack.len() - argument, argument).unwrap();
-            auto result = rstd_try(context.make_array(elements, span));
-            if (result.abrupt())
-                return Ok(Some(rstd::move(result)));
-            replace_operands(argument, rstd::move(result).take_value());
+            const auto first = stack_top_ - argument;
+            const auto elements = active_values().get(first, argument).unwrap();
+            context.make_array(value_slot(first), elements);
+            if (argument == usize())
+                ++stack_top_;
+            else
+                truncate_stack(first + usize(1));
             break;
         }
         case Op::AppendArray:
@@ -987,9 +988,9 @@ class Frame {
             else if (instruction.flags != 0)
                 name = Some(
                     JsString(code_->constants()[usize(instruction.flags - 1)].as_String().value));
-            auto closure =
-                rstd_try(context.create_closure(code_->script(), ExpressionId{argument}, name));
-            push(rstd::move(closure).take_value());
+            context.create_closure(value_slot(stack_top_), code_->script(), ExpressionId{argument},
+                                   name);
+            ++stack_top_;
             break;
         }
         case Op::LoadImportMeta: {

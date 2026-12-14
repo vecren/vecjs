@@ -1703,6 +1703,14 @@ class Runtime {
         Option<ScriptOrModule> script_or_module;
         Rc<ScriptBytecode> bytecode;
     };
+    auto make_function_expression(Value *destination, Rc<ScriptBytecode> table, FunctionId function,
+                                  const Option<JsString> &name) -> Option<Root> {
+        const bool inferred = name.is_some() && table->script().function(function).name.is_none();
+        ClosureScope scope{realm(), context_->private_environment(), active_script_or_module(),
+                           rstd::move(table)};
+        return make_function(rstd::move(scope), destination, function, context_->lexical().value(),
+                             inferred ? Some(JsString(*name)) : None(), !inferred);
+    }
     auto make_function(const Script &script, FunctionId function, EnvironmentId capture,
                        Option<JsString> inferred_name = None(), bool named_expression = false,
                        Option<ObjectId> home_object = None(),
@@ -2549,26 +2557,42 @@ class Runtime {
         const auto &function = code.script.function(code.function);
         const auto *entry = call.body->capture_info();
         const bool can_capture = entry && heap_.can_allocate_capture();
-        auto direct = call.body->forward_capture([&](usize bindings, rstd::uint64_t instructions,
-                                                     rstd::uint64_t extra) {
-            return can_capture && try_charge_simple_parameters(
-                                      entry->layout->parameters() + bindings, instructions, extra);
-        });
+        const bool direct =
+            can_capture &&
+            call.body->try_forward_capture(
+                [&](usize bindings, rstd::uint64_t instructions, rstd::uint64_t extra) {
+                    return try_charge_simple_parameters(entry->layout->parameters() + bindings,
+                                                        instructions, extra);
+                });
         auto capture = [&](CaptureLayout::Initialization init) {
             return heap_.allocate_capture(entry->layout, code, frame.target, window.receiver,
                                           window.arguments, call.lexical_this, init);
         };
-        if (direct.is_some()) {
+        if (direct) {
             const auto environment = capture(call.body->capture_initialization());
-            auto parent = code.script_or_module.is_some()
-                              ? Some(ScriptOrModule(*code.script_or_module))
-                              : active_script_or_module();
-            ClosureScope scope{realm(target_realm), code.private_environment, rstd::move(parent),
-                               code.bytecode};
-            const auto inner = code.script.expression(*direct).data.as_Function().function;
+            auto &owner = realm(target_realm);
+            auto create = [&](Value &slot, FunctionId inner) {
+                auto parent = code.script_or_module.is_some()
+                                  ? Some(ScriptOrModule(*code.script_or_module))
+                                  : active_script_or_module();
+                ClosureScope scope{owner, code.private_environment, rstd::move(parent),
+                                   code.bytecode};
+                (void)make_function(rstd::move(scope), &slot, inner, environment, None(), true);
+            };
             ++bytecode_stats_.calls;
-            (void)make_function(rstd::move(scope), &window.callee, inner, environment, None(),
-                                true);
+            if (entry->array.is_empty()) {
+                create(window.callee, entry->function);
+            } else {
+                // These creations cannot reenter JS or collect between allocation and publication.
+                auto values = Vec<Value>::with_capacity(entry->array.len());
+                for (auto inner : entry->array) {
+                    values.push(Value{});
+                    create(values[values.len() - usize(1)], inner);
+                }
+                heap_
+                    .make_array_into(window.callee, id(owner.array_prototype()), rstd::move(values))
+                    .unwrap();
+            }
             return Ok(false);
         }
         const bool captured =
@@ -3371,6 +3395,7 @@ class Runtime {
         GlobalEnvironment::BindingScope linked_scope{};
         builtins::math::BinaryExpression common{};
         ObjectId binary_target{};
+        Rc<ScriptBytecode> closure_table{};
 
         inline auto binding_environment() -> GlobalEnvironment & {
             return linked_environment ? *linked_environment : runtime.realm().environment();
@@ -3472,9 +3497,12 @@ class Runtime {
             set_binding_start(entered);
             return entered;
         }
-        auto create_closure(const Script &script, ExpressionId expression,
-                            const Option<JsString> &name) -> Result<Completion, Diagnostic> {
-            return runtime.evaluate_leaf(script, expression, name);
+        void create_closure(Value &slot, const Script &script, ExpressionId expression,
+                            const Option<JsString> &name) {
+            const auto function = script.expression(expression).data.as_Function().function;
+            if (!closure_table)
+                closure_table = runtime.script_bytecode(script);
+            (void)runtime.make_function_expression(&slot, closure_table, function, name);
         }
 
         auto load_this(Span) -> Result<Completion, Diagnostic> {
@@ -3998,11 +4026,9 @@ class Runtime {
                     : runtime.invoke(callee, receiver, arguments, span));
             return Ok(finish_bytecode_call(callee, rstd::move(completion)));
         }
-        auto make_array(slice<Value> elements, Span) -> Result<Completion, Diagnostic> {
-            auto array = runtime.make_array_literal();
-            for (usize i{}; i < elements.len(); ++i)
-                runtime.append_array_literal(array.value(), i.to_primitive(), elements[i]);
-            return Ok(Completion::normal(array.value()));
+        void make_array(Value &slot, slice<Value> elements) {
+            runtime.heap_.make_array_into(slot, id(runtime.realm().array_prototype()), elements)
+                .unwrap();
         }
         void make_single(Value &slot, const JsString &key, const Value &value) {
             runtime.heap_.make_single_into(slot, id(runtime.realm().object_prototype()), key, value)
@@ -4680,12 +4706,9 @@ class Runtime {
         case ExpressionData::Tag::ImportMeta:
             return import_meta(script.expression(expression).span);
         case ExpressionData::Tag::Function: {
-            auto function = data.as_Function().function;
-            bool inferred = name.is_some() && script.function(function).name.is_none();
-            return Ok(Completion::normal(
-                make_function(script, function, context_->lexical().value(),
-                              inferred ? Some(JsString(*name)) : None(), !inferred)
-                    .value()));
+            auto root = make_function_expression(nullptr, script_bytecode(script),
+                                                 data.as_Function().function, name);
+            return Ok(Completion::normal(root.unwrap().value()));
         }
         case ExpressionData::Tag::This:
             return Ok(this_value());

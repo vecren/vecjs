@@ -1206,8 +1206,7 @@ auto may_capture_scope(const Instruction &instruction, const Script &script) -> 
     }
 }
 
-auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script, bool generator)
-    -> void {
+auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script) -> void {
     Vec<usize> scopes;
     Vec<usize> iterations;
     usize captured_until{};
@@ -1233,8 +1232,8 @@ auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script,
                     next.flags = Operation::reuse_iteration;
             }
             auto &entry = instructions[begin];
-            if (generator && !iterations.is_empty() && captured_until <= begin &&
-                entry.op == Op::EnterScope && !entry.flags) {
+            if (!iterations.is_empty() && captured_until <= begin && entry.op == Op::EnterScope &&
+                !entry.flags) {
                 const auto &scope = script.scope(ScopeId{entry.operand});
                 bool local = !scope.lexical_names.is_empty();
                 for (const auto &decl : scope.lexical_names)
@@ -1797,6 +1796,8 @@ class Code {
 
     struct CaptureInfo {
         Rc<CaptureLayout> layout;
+        FunctionId function{};
+        Vec<FunctionId> array;
         Vec<CaptureLayout::Initializer> writes;
         usize bindings{};
         rstd::uint64_t extra_steps{};
@@ -2240,8 +2241,15 @@ class Code {
         capture_ = Some(Box<CaptureInfo>::make());
         auto &entry = **capture_;
         entry.layout = rstd::move(layout);
-        if (!handlers().is_empty() || return_path_.kind == ReturnKind::Closure)
+        if (!handlers().is_empty())
             return;
+        auto closure = [&](usize expression) {
+            return script().expression(ExpressionId{expression}).data.as_Function().function;
+        };
+        if (return_path_.kind == ReturnKind::Closure) {
+            entry.function = closure(return_path_.source);
+            return;
+        }
 
         // Only a straight line of own binding initializers can precede closure publication.
         const auto &slots = *entry.layout;
@@ -2252,11 +2260,27 @@ class Code {
         usize pc{};
         while (operations_.len() - pc >= usize(2)) {
             const auto &first = operations_[pc];
-            if (first.op == Op::CreateClosure && !first.flags &&
-                operations_[pc + usize(1)].op == Op::Return) {
+            if (first.op == Op::CreateClosure && !first.flags) {
+                auto end = pc + usize(1);
+                while (end < operations_.len() && operations_[end].op == Op::CreateClosure &&
+                       !operations_[end].flags)
+                    ++end;
+                const auto count = end - pc;
+                if (end < operations_.len() && count == usize(1) &&
+                    operations_[end].op == Op::Return) {
+                    entry.function = closure(first.operand);
+                } else {
+                    if (operations_.len() - end < usize(2) ||
+                        operations_[end].op != Op::MakeArray || operations_[end].operand != count ||
+                        operations_[end + usize(1)].op != Op::Return)
+                        return;
+                    entry.array.reserve(count);
+                    for (auto i = pc; i < end; ++i)
+                        entry.array.push(closure(operations_[i].operand));
+                    ++instructions;
+                }
                 return_path_.kind = ReturnKind::InitializedClosure;
-                return_path_.source = first.operand;
-                return_path_.instructions = instructions + usize(2);
+                return_path_.instructions = instructions + count + usize(1);
                 entry.writes = rstd::move(writes);
                 entry.bindings = bindings;
                 entry.extra_steps = extra_steps;
@@ -2430,7 +2454,7 @@ class Code {
             property.string_kind = property.key.string_property_kind();
         if (optimize && layout.has_iterations &&
             (suspension == SuspensionMode::None || suspension == SuspensionMode::Yield))
-            mark_local_iterations(instructions, *parsed, suspension == SuspensionMode::Yield);
+            mark_local_iterations(instructions, *parsed);
         Vec<Rc<LiteralLayout>> layouts;
         if (optimize)
             mark_fusions(instructions, handler_table, slots.as_slice(), constants.as_slice(),
@@ -2470,17 +2494,13 @@ class Code {
         return return_path_.kind >= ReturnKind::Parameter;
     }
 
-    template <class Charge>
-    inline auto forward_capture(Charge charge) const -> Option<ExpressionId> {
+    template <class Charge> inline auto try_forward_capture(Charge charge) const -> bool {
         const auto &path = return_path_;
-        if (path.kind == ReturnKind::InitializedClosure) {
-            const auto &entry = **capture_;
-            if (charge(entry.bindings, path.instructions.to_primitive(), entry.extra_steps))
-                return Some(ExpressionId{path.source});
-            return None();
-        }
-        return forward_closure(
-            [&](rstd::uint64_t instructions) { return charge(usize(), instructions, 0); });
+        if (capture_.is_none() ||
+            (path.kind != ReturnKind::InitializedClosure && path.kind != ReturnKind::Closure))
+            return false;
+        const auto &entry = **capture_;
+        return charge(entry.bindings, path.instructions.to_primitive(), entry.extra_steps);
     }
     auto capture_initialization() const -> CaptureLayout::Initialization {
         if (return_path_.kind != ReturnKind::InitializedClosure)
