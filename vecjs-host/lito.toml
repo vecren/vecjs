@@ -2,11 +2,21 @@
 name = "vecjs-host"
 version.workspace = true
 license.workspace = true
+lito-version = "0.8.18"
 
 [lib]
 name = "vecjs-host"
 module = "vecjs.host"
 archive = "vecjs.host"
+
+[[bin]]
+name = "vecjs"
+required-features = ["cli"]
+sources = ["src/main.cpp"]
+link-stdlib = false
+
+[features.cli]
+default = false
 
 [features.http]
 default = false
@@ -20,13 +30,14 @@ options = ["-Wall", "-Wextra", "-Werror=return-type"]
 [dependencies]
 bindgento-values = { version = "0.1.0", pub = true }
 vecjs = { workspace = true, pub = true }
+rstd-argparse = { workspace = true, condition = "feature.cli" }
+rstd-nostd = { workspace = true, usage = "link", condition = "!build.link-stdlib" }
 rstd-serde = { version = "0.1.19", condition = "feature.serde", pub = true }
 ncrequest = { version = "0.2.0", condition = "feature.http", pub = true }
 licrypto = { version = "0.2.0", condition = "feature.http" }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.5" }
-rstd-nostd = { workspace = true, usage = "link" }
 
 [[test]]
 name = "jsx"
