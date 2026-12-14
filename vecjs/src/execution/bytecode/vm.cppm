@@ -956,6 +956,33 @@ class Frame {
             scopes_[scopes_.len() - usize(1)] =
                 context.next_iteration(code_->script(), ScopeId{argument});
             break;
+        case Op::LoadBindingSlotForCall: {
+            if (!context.try_charge_fused_steps(instruction.flags)) [[unlikely]]
+                rstd_try(context.charge_lookup(span, instruction.flags));
+            const auto *callee = slot_input(argument, initialized_.data(), values_.data());
+            if (!callee)
+                return Ok(Some(context.uninitialized_local(code_->slots()[argument].name)));
+            push(*callee);
+            push(Value{});
+            break;
+        }
+        case Op::LoadOuterBinding:
+        case Op::LoadOuterBindingForCall: {
+            // Account for the skipped lexical environment before the remaining lookup.
+            if (!context.try_charge_fused_steps(1)) [[unlikely]]
+                rstd_try(context.charge_lookup(span, 1));
+            auto &destination = value_slot(stack_top_);
+            auto *receiver = instruction.op == Op::LoadOuterBindingForCall
+                                 ? &value_slot(stack_top_ + usize(1))
+                                 : nullptr;
+            if (context.try_load_binding(*code_, argument, destination, receiver, nullptr) ==
+                    BindingLoad::Miss &&
+                rstd_try(
+                    context.load_binding(*code_, argument, span, destination, receiver, false)))
+                return Ok(Some(Completion::throw_(rstd::move(destination))));
+            stack_top_ += receiver ? usize(2) : usize(1);
+            break;
+        }
         case Op::ResetScopeSlots:
             for (unsigned i{}; i < instruction.flags; ++i) {
                 const auto slot = argument + usize(i);

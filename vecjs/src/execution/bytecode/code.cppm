@@ -138,6 +138,9 @@ enum class Op {
     UpdateBindingSlot,
     ResetScopeSlots,
     LocalIteration,
+    LoadBindingSlotForCall,
+    LoadOuterBinding,
+    LoadOuterBindingForCall,
 };
 
 struct Instruction {
@@ -382,9 +385,12 @@ constexpr InstructionInfo instruction_info[] = {
     {"UpdateBindingSlot"_str, Operand::Slot, usize(0), usize(0)},
     {"ResetScopeSlots"_str, Operand::Slot, usize(0), usize(0)},
     {"LocalIteration"_str, Operand::None, usize(0), usize(0)},
+    {"LoadBindingSlotForCall"_str, Operand::Slot, usize(0), usize(2)},
+    {"LoadOuterBinding"_str, Operand::Binding, usize(0), usize(1)},
+    {"LoadOuterBindingForCall"_str, Operand::Binding, usize(0), usize(2)},
 };
 static_assert(sizeof(instruction_info) / sizeof(InstructionInfo) ==
-              static_cast<unsigned>(Op::LocalIteration) + 1);
+              static_cast<unsigned>(Op::LoadOuterBindingForCall) + 1);
 
 auto has_lexical_slot(SlotKind kind) -> bool {
     return kind == SlotKind::Let || kind == SlotKind::Const;
@@ -1206,10 +1212,131 @@ auto may_capture_scope(const Instruction &instruction, const Script &script) -> 
     }
 }
 
-auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script) -> void {
+struct ScopeSlots {
+    usize first;
+    usize end;
+    static auto supports(const ScopeInfo &scope) -> bool {
+        if (!scope.functions.is_empty())
+            return false;
+        for (const auto &decl : scope.lexical_names)
+            if (decl.kind != DeclarationKind::Let && decl.kind != DeclarationKind::Const)
+                return false;
+        return true;
+    }
+    static auto append(Vec<Slot> &slots, const ScopeInfo &scope, usize first)
+        -> Option<ScopeSlots> {
+        const auto limit = usize(u32::MAX.to_primitive());
+        if (slots.len() > limit || scope.lexical_names.len() > limit - slots.len())
+            return None();
+        for (const auto &decl : scope.lexical_names)
+            slots.push(Slot{JsString(decl.name),
+                            decl.kind == DeclarationKind::Let ? SlotKind::Let : SlotKind::Const});
+        return Some(ScopeSlots{first, slots.len()});
+    }
+    auto find(const Vec<Slot> &slots, const JsString &name) const -> usize {
+        for (auto i = first; i < end; ++i)
+            if (slots[i].name == name)
+                return i;
+        return slots.len();
+    }
+    auto reset(Span span) const -> Operation {
+        const auto count = end - first;
+        if (count == usize(1))
+            return {Op::ResetSlot, 0, first, span};
+        return {Op::ResetScopeSlots, unsigned(count.to_primitive()), first, span};
+    }
+};
+
+auto layout_iteration_block(Vec<Instruction> &body, const Script &script, const ScopeInfo &scope,
+                            usize begin, usize end, Vec<Slot> &slots, slice<JsString> names)
+    -> bool {
+    // A forward-only leaf cannot reinitialize a binding or bypass cleanup on a back edge.
+    usize initialized{};
+    for (auto pc = begin + usize(1); pc < end; ++pc) {
+        const auto &ins = body[pc];
+        switch (ins.op) {
+        case Op::BindPattern: {
+            const auto *name = script.binding_identifier(PatternId{ins.operand});
+            if (!ins.flags || !name || initialized == scope.lexical_names.len() ||
+                scope.lexical_names[initialized].name != *name)
+                return false;
+            ++initialized;
+            break;
+        }
+        case Op::LoadBinding:
+        case Op::LoadBindingForCall:
+            if (ins.flags)
+                return false;
+            break;
+        case Op::Jump:
+        case Op::JumpIfFalse:
+        case Op::JumpIfNullish:
+        case Op::JumpIfNullishCallee:
+            if (ins.operand <= pc || ins.operand > end)
+                return false;
+            break;
+        case Op::Constant:
+        case Op::LoadProperty:
+        case Op::LoadNamedProperty:
+        case Op::LoadPropertyForCall:
+        case Op::LoadNamedPropertyForCall:
+        case Op::LoadSlot:
+        case Op::StoreSlot:
+        case Op::MakeArray:
+        case Op::Call:
+        case Op::Construct:
+        case Op::Drop:
+        case Op::Dup:
+        case Op::Swap:
+        case Op::Unary:
+        case Op::Binary:
+        case Op::Relation:
+        case Op::Throw:
+        case Op::Return:
+            break;
+        default:
+            return false;
+        }
+    }
+    auto block = ScopeSlots::append(slots, scope, slots.len());
+    if (block.is_none())
+        return false;
+    const auto depth = body[begin].scope_depth;
+    auto reset = [&](Instruction &ins) {
+        const auto op = block->reset(ins.span);
+        ins = Instruction{op.op, op.operand, op.span, op.flags, depth};
+    };
+    reset(body[begin]);
+    reset(body[end]);
+    auto next = block->first;
+    for (auto pc = begin + usize(1); pc < end; ++pc) {
+        auto &ins = body[pc];
+        ins.scope_depth = depth;
+        if (ins.op == Op::BindPattern) {
+            ins.op = Op::InitBindingSlot;
+            ins.flags = unsigned(next.to_primitive());
+            ++next;
+        } else if (ins.op == Op::LoadBinding || ins.op == Op::LoadBindingForCall) {
+            const bool call = ins.op == Op::LoadBindingForCall;
+            const auto slot = block->find(slots, names[ins.operand]);
+            if (slot == slots.len()) {
+                ins.op = call ? Op::LoadOuterBindingForCall : Op::LoadOuterBinding;
+            } else {
+                ins.op = call ? Op::LoadBindingSlotForCall : Op::LoadBindingSlot;
+                ins.operand = slot;
+                ins.flags = 1;
+            }
+        }
+    }
+    return true;
+}
+
+auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script, Vec<Slot> &slots,
+                           slice<JsString> names, bool allow_slots) -> void {
     Vec<usize> scopes;
     Vec<usize> iterations;
     usize captured_until{};
+    usize last_entry{};
     for (usize pc{}; pc < instructions.len(); ++pc) {
         const auto &instruction = instructions[pc];
         if (may_capture_scope(instruction, script))
@@ -1218,6 +1345,7 @@ auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script)
         case Op::EnterScope:
         case Op::EnterWith:
         case Op::EnterCatch:
+            last_entry = pc;
             scopes.push(usize(pc));
             break;
         case Op::NextIteration:
@@ -1235,12 +1363,12 @@ auto mark_local_iterations(Vec<Instruction> &instructions, const Script &script)
             if (!iterations.is_empty() && captured_until <= begin && entry.op == Op::EnterScope &&
                 !entry.flags) {
                 const auto &scope = script.scope(ScopeId{entry.operand});
-                bool local = !scope.lexical_names.is_empty();
-                for (const auto &decl : scope.lexical_names)
-                    if (decl.kind != DeclarationKind::Let && decl.kind != DeclarationKind::Const)
-                        local = false;
-                if (local)
-                    entry.flags = Operation::reuse_block;
+                if (scope.lexical_names.is_empty() || !ScopeSlots::supports(scope))
+                    break;
+                if (allow_slots && begin == last_entry &&
+                    layout_iteration_block(instructions, script, scope, begin, pc, slots, names))
+                    break;
+                entry.flags = Operation::reuse_block;
             }
             break;
         }
@@ -2097,39 +2225,17 @@ class Code {
     auto layout_generator_scopes(const FunctionInfo &function) -> bool {
         if (!handlers().is_empty())
             return false;
-        struct Scope {
-            usize first;
-            usize end;
-            auto find(const Vec<Slot> &slots, const JsString &name) const -> usize {
-                for (auto i = first; i < end; ++i)
-                    if (slots[i].name == name)
-                        return i;
-                return slots.len();
-            }
-            auto reset(Span span) const -> Operation {
-                const auto count = end - first;
-                if (count == usize(1))
-                    return {Op::ResetSlot, 0, first, span};
-                return {Op::ResetScopeSlots, unsigned(count.to_primitive()), first, span};
-            }
-        };
         Vec<Slot> slots;
-        Vec<Scope> scopes;
+        Vec<ScopeSlots> scopes;
         for (const auto &parameter : function.parameter_names)
             slots.push(Slot{JsString(parameter.name), SlotKind::Parameter});
         auto open = [&](const ScopeInfo &scope, usize first) {
-            if (!scope.functions.is_empty())
+            if (!ScopeSlots::supports(scope))
                 return false;
-            for (const auto &decl : scope.lexical_names) {
-                if (decl.kind != DeclarationKind::Let && decl.kind != DeclarationKind::Const)
-                    return false;
-                slots.push(Slot{JsString(decl.name), decl.kind == DeclarationKind::Let
-                                                         ? SlotKind::Let
-                                                         : SlotKind::Const});
-            }
-            if (slots.len() > usize(u32::MAX.to_primitive()))
+            auto block = ScopeSlots::append(slots, scope, first);
+            if (block.is_none())
                 return false;
-            scopes.push(Scope{first, slots.len()});
+            scopes.push(rstd::move(*block));
             return true;
         };
         if (!open(script().scope(function.scope), usize()))
@@ -2453,8 +2559,13 @@ class Code {
         for (auto &property : named_properties)
             property.string_kind = property.key.string_property_kind();
         if (optimize && layout.has_iterations &&
-            (suspension == SuspensionMode::None || suspension == SuspensionMode::Yield))
-            mark_local_iterations(instructions, *parsed);
+            (suspension == SuspensionMode::None || suspension == SuspensionMode::Yield)) {
+            const auto count = slots.len();
+            mark_local_iterations(instructions, *parsed, slots, binding_names.as_slice(),
+                                  suspension == SuspensionMode::None &&
+                                      handler_table.entries.is_empty());
+            layout.lexical_slots |= slots.len() != count;
+        }
         Vec<Rc<LiteralLayout>> layouts;
         if (optimize)
             mark_fusions(instructions, handler_table, slots.as_slice(), constants.as_slice(),
@@ -2868,7 +2979,8 @@ auto disassemble(const Code &code) -> String {
                 output.push_str(rstd::format(" flags={}", u32(instruction.flags)).as_str());
             if (instruction.op == Op::ResetScopeSlots)
                 output.push_str(rstd::format(" count={}", u32(instruction.flags)).as_str());
-            if (instruction.op == Op::LoadBindingSlot ||
+            if (instruction.op == Op::LoadBindingSlotForCall ||
+                instruction.op == Op::LoadBindingSlot ||
                 instruction.op == Op::LoadBindingSlotNumber)
                 output.push_str(rstd::format(" lookups={}", u32(instruction.flags)).as_str());
             break;
