@@ -288,12 +288,15 @@ class InterpreterExecution {
         auto environment = [](EnvironmentId) {};
         trace(value, environment);
     }
-    template <class V, class E> void trace(V &value, E &environment) const {
+
+  private:
+    template <class V, class E> void trace_prefix(usize count, V &value, E &environment) const {
         if (tail_call_.is_some())
             tail_call_->trace(value);
         completion_.trace(value);
         operand_.trace(value, environment);
-        for (const auto &frame : frames_) {
+        for (usize i{}; i < count; ++i) {
+            const auto &frame = frames_[i];
             if (frame.state.is_Statement())
                 frame.state.as_Statement().value.trace(value, environment);
             else if (frame.state.is_Expression())
@@ -305,6 +308,18 @@ class InterpreterExecution {
             else
                 frame.state.as_Bytecode().value.trace(value, environment);
         }
+    }
+    struct FrameRoots {
+        const InterpreterExecution &owner;
+        usize count;
+        template <class V, class E> void trace(V &value, E &environment) const {
+            owner.trace_prefix(count, value, environment);
+        }
+    };
+
+  public:
+    template <class V, class E> void trace(V &value, E &environment) const {
+        trace_prefix(frames_.len(), value, environment);
     }
     template <class Context> auto step(Context &context) -> Result<bool, Diagnostic> {
         if (failure_.is_some())
@@ -320,9 +335,17 @@ class InterpreterExecution {
         auto result = [&]() -> Result<rstd::empty, Diagnostic> {
             if (frames_[frames_.len() - usize(1)].state.is_Bytecode())
                 return advance(context);
-            auto roots = context.retain(*this);
+            FrameRoots frames{*this, frames_.len()};
+            auto roots = [&] {
+                if constexpr (requires { context.retain_frames(frames); })
+                    return context.retain_frames(frames);
+                else
+                    return context.retain(*this);
+            }();
             if constexpr (requires { context.collect_if_needed(); })
                 context.collect_if_needed();
+            // The top frame takes its own snapshot before mutating. Only its callers stay parked.
+            --frames.count;
             return advance(context);
         }();
         running_ = false;

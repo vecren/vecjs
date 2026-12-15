@@ -4876,6 +4876,9 @@ class Runtime {
         template <class State> auto retain(const State &state) -> ScopedRoots {
             return runtime.heap_.retain_scoped(state);
         }
+        template <class Frames> auto retain_frames(const Frames &frames) -> ActiveRoots {
+            return runtime.heap_.retain_active(frames);
+        }
         auto advance_bytecode(bytecode::Execution &state) -> Result<Completion, Diagnostic> {
             if (auto error = activation_error(state.context(), 0, state.span()); error.is_some()) {
                 error->set_source(state.source());
