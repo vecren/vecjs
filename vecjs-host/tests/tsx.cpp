@@ -28,6 +28,26 @@ void expect_number(ref<str> source, ParseOptions options, double value) {
     }
 }
 
+TEST(VecjsTSX, DefaultBytecodeAndInterpreterOverride) {
+    auto script = parse_script("const n: number = 41; () => n + 1"_str, tsx).unwrap();
+    Runtime runtime;
+    auto result = runtime.run(script).unwrap();
+    ASSERT_TRUE(!result.completion().abrupt());
+    auto stats = runtime.bytecode_stats();
+    EXPECT_TRUE(stats.script_calls > 0);
+    auto called = runtime.call(*result.completion().value(), {}, {}).unwrap();
+    EXPECT_TRUE(same_value(*called.completion().value(), Value::Number(42)));
+    EXPECT_TRUE(runtime.bytecode_stats().calls > stats.calls);
+
+    Runtime interpreter;
+    RunOptions options{.bytecode = false};
+    auto closure = interpreter.run(script, options).unwrap();
+    ASSERT_TRUE(!closure.completion().abrupt());
+    auto interpreted = interpreter.call(*closure.completion().value(), {}, {}, options).unwrap();
+    EXPECT_TRUE(same_value(*interpreted.completion().value(), Value::Number(42)));
+    EXPECT_TRUE(interpreter.bytecode_stats().instructions == 0);
+}
+
 TEST(VecjsTSX, TypedComponentAndCallbacks) {
     expect_number(R"(
         interface Base { readonly initial: number }

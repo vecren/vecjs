@@ -44,7 +44,7 @@ export namespace vecjs {
 struct RunOptions {
     unsigned max_depth{256};
     rstd::uint64_t max_steps{1000000};
-    bool bytecode{};
+    bool bytecode{true};
     bool optimize_bytecode{true};
     // Disable when creating closures to let the host inspect uncaptured bindings.
     bool compact_closures{true};

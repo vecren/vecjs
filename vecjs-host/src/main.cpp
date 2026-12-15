@@ -73,15 +73,20 @@ int main(int argc, char **argv) {
     command.add_arg(Arg<bool>::flag("check"_str).long_name("check"_str).help("Check syntax"_str));
     command.add_arg(
         Arg<bool>::flag("module"_str).long_name("module"_str).help("Run as a module"_str));
-    auto bytecode_key =
-        command.add_arg(Arg<bool>::flag("bytecode"_str)
-                            .long_name("bytecode"_str)
-                            .help("Use bytecode for supported scripts and functions"_str));
+    auto bytecode_key = command.add_arg(
+        Arg<bool>::flag("bytecode"_str)
+            .long_name("bytecode"_str)
+            .help("Use bytecode for supported scripts and functions (default)"_str));
+    auto interpreter_key =
+        command.add_arg(Arg<bool>::flag("no-bytecode"_str)
+                            .long_name("no-bytecode"_str)
+                            .help("Use the interpreter instead of bytecode"_str));
     auto unoptimized_key =
         command.add_arg(Arg<bool>::flag("no-bytecode-optimize"_str)
                             .long_name("no-bytecode-optimize"_str)
                             .help("Execute bytecode without compilation optimizations"_str));
-    command.requires_arg(unoptimized_key, bytecode_key);
+    command.conflicts(interpreter_key, bytecode_key);
+    command.conflicts(interpreter_key, unoptimized_key);
     auto root_key = command.add_arg(Arg<OsString>::value("module-root"_str, os_string_parser())
                                         .long_name("module-root"_str)
                                         .value_name("DIR"_str)
@@ -153,8 +158,12 @@ int main(int argc, char **argv) {
     FileModuleLoader loader(rstd::move(*root));
     Runtime runtime;
     RunOptions options;
-    options.bytecode = matches.contains("bytecode"_str);
-    options.optimize_bytecode = !matches.contains("no-bytecode-optimize"_str);
+    if (matches.contains("no-bytecode"_str))
+        options.bytecode = false;
+    else if (matches.contains("bytecode"_str))
+        options.bytecode = true;
+    if (matches.contains("no-bytecode-optimize"_str))
+        options.optimize_bytecode = false;
     ImportHostState imports(loader, options);
     Vec<JsString> attributes;
     attributes.push(JsString::from_utf8("type"_str));
