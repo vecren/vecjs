@@ -1,2 +1,11 @@
+<release version="0.1.1" date="2026-12-15">
+  <description>
+    <ul>
+      <li>Build the vecjs binary by default in vecjs-host. Remove the cli feature from existing build commands and manifests.</li>
+      <li>Use lifetchto for HTTP requests in HttpClientHost. The JavaScript and TypeScript APIs are unchanged.</li>
+      <li>Update C++ calls to HttpClientHost::make to pass lifetchto::http::ClientConfig as the third argument. Pass a custom buffer allocator separately as the fourth argument.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-12-11">
 </release>
