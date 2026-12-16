@@ -1,3 +1,12 @@
+<release version="0.1.2" date="2026-12-16">
+  <description>
+    <ul>
+      <li>Enable bytecode by default for supported scripts and functions. Use --no-bytecode or set RunOptions::bytecode to false to select the interpreter.</li>
+      <li>Allow --no-bytecode-optimize without an explicit --bytecode flag.</li>
+      <li>Keep values and environments in suspended interpreter frames alive during garbage collection.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-12-15">
   <description>
     <ul>
