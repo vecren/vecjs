@@ -1751,6 +1751,20 @@ class Heap {
         return Ok(rstd::empty{});
     }
 
+    auto append_host_reference(ObjectId owner, const HostBrand &brand, Value reference)
+        -> Result<rstd::empty, HeapError> {
+        auto *object = rstd_try(storage_.get()->resolve(owner));
+        auto &data = object->data;
+        if (!data.is_Host() || data.as_Host().brand != brand)
+            return Err(HeapError::InvalidHostObject);
+        rstd_try(storage_->validate(reference));
+        auto &edges = data.as_Host().references;
+        auto before = edges.capacity();
+        edges.push(rstd::move(reference));
+        storage_.get()->account_allocation((edges.capacity() - before) * usize(sizeof(Value)));
+        return Ok(rstd::empty{});
+    }
+
     // The caller keeps the slot stable and publishes it to the tracer before any collection.
     auto make_object_into(Value &slot, Option<ObjectId> prototype = None())
         -> Result<rstd::empty, HeapError> {
