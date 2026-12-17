@@ -42,6 +42,7 @@ struct ModuleAttribute {
 struct ModuleRequest {
     JsString specifier;
     Vec<ModuleAttribute> attributes;
+    Span span{};
     auto matches(const JsString &name, slice<ModuleAttribute> other) const -> bool {
         if (specifier != name || attributes.len() != other.len())
             return false;
@@ -311,6 +312,7 @@ class Script {
         bool strict{};
         bool module{};
         bool top_level_await{};
+        Option<Span> first_dynamic_import;
         Vec<ModuleRequest> module_requests;
         Vec<ImportEntry> import_entries;
         Vec<ExportEntry> export_entries;
@@ -395,6 +397,8 @@ class Script {
     auto strict() const -> bool { return data_->strict; }
     auto is_module() const -> bool { return data_->module; }
     auto has_top_level_await() const -> bool { return data_->top_level_await; }
+    auto first_dynamic_import() const -> Option<Span> { return data_->first_dynamic_import; }
+    auto has_dynamic_import() const -> bool { return data_->first_dynamic_import.is_some(); }
     auto module_requests() const -> slice<ModuleRequest> {
         return data_->module_requests.as_slice();
     }
@@ -406,6 +410,10 @@ enum class DynamicFunctionKind { Ordinary, Generator, Async, AsyncGenerator };
 struct ParsedFunction {
     Script script;
     FunctionId function;
+};
+struct TransformedModule {
+    Script script;
+    JsString code;
 };
 enum class SourceSyntax { JavaScript, JSX, TypeScript, TSX };
 struct ParseOptions {
@@ -435,5 +443,9 @@ auto parse_script(Source source, ParseOptions options = {}) -> Result<Script, Di
 auto parse_script(ref<str> source, ParseOptions options = {}) -> Result<Script, Diagnostic>;
 auto parse_module(Source source, ParseOptions options = {}) -> Result<Script, Diagnostic>;
 auto parse_module(ref<str> source, ParseOptions options = {}) -> Result<Script, Diagnostic>;
+auto transform_module(Source source, ParseOptions options = {})
+    -> Result<TransformedModule, Diagnostic>;
+auto transform_module(ref<str> source, ParseOptions options = {})
+    -> Result<TransformedModule, Diagnostic>;
 
 } // namespace vecjs

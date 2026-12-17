@@ -42,6 +42,10 @@ class ModuleGraph {
         ModuleId module;
         JsString name;
     };
+    struct Lookup {
+        Vec<Visit> visited;
+        bool unconnected{};
+    };
     Vec<Node> nodes_;
 
     static auto host_error(ref<str> message) -> Diagnostic {
@@ -52,12 +56,16 @@ class ModuleGraph {
             return Err(host_error("invalid module id"_str));
         return Ok(&nodes_[id.index]);
     }
-    auto dependency(ModuleId id, usize request) const -> Result<ModuleId, Diagnostic> {
+    auto dependency(ModuleId id, usize request, Lookup *lookup = nullptr) const
+        -> Result<ModuleId, Diagnostic> {
         const auto *source = rstd_try(node(id));
         if (request >= source->dependencies.len())
             return Err(host_error("invalid module request"_str));
-        if (source->dependencies[request].is_none())
+        if (source->dependencies[request].is_none()) {
+            if (lookup)
+                lookup->unconnected = true;
             return Err(host_error("module request is not connected"_str));
+        }
         return Ok(*source->dependencies[request]);
     }
     static auto connected_module(ref<Option<ModuleId>> dependency) -> ModuleId {
@@ -118,12 +126,12 @@ class ModuleGraph {
         }
         return Ok(rstd::move(names));
     }
-    auto resolve(ModuleId id, const JsString &name, Vec<Visit> &visited) const
+    auto resolve(ModuleId id, const JsString &name, Lookup &lookup) const
         -> Result<ExportResolution, Diagnostic> {
-        for (const auto &current : visited)
+        for (const auto &current : lookup.visited)
             if (current.module == id && current.name == name)
                 return Ok(ExportResolution::Missing());
-        visited.push(Visit{id, JsString(name)});
+        lookup.visited.push(Visit{id, JsString(name)});
         const auto *module = rstd_try(node(id));
         if (module->host_exports.is_some()) {
             for (const auto &entry : *module->host_exports)
@@ -144,10 +152,10 @@ class ModuleGraph {
                 if (import.local_name != entry.local_name)
                     continue;
                 if (import.kind == ImportNameKind::Namespace)
-                    return Ok(
-                        ExportResolution::Namespace(rstd_try(dependency(id, import.request))));
-                return resolve(rstd_try(dependency(id, import.request)), import.import_name,
-                               visited);
+                    return Ok(ExportResolution::Namespace(
+                        rstd_try(dependency(id, import.request, &lookup))));
+                return resolve(rstd_try(dependency(id, import.request, &lookup)),
+                               import.import_name, lookup);
             }
             return Ok(ExportResolution::Binding(id, JsString(entry.local_name)));
         }
@@ -155,10 +163,11 @@ class ModuleGraph {
             if (entry.export_name != name)
                 continue;
             if (entry.kind == ExportKind::Namespace)
-                return Ok(ExportResolution::Namespace(rstd_try(dependency(id, *entry.request))));
+                return Ok(
+                    ExportResolution::Namespace(rstd_try(dependency(id, *entry.request, &lookup))));
             if (entry.kind == ExportKind::Indirect)
-                return resolve(rstd_try(dependency(id, *entry.request)), entry.import_name,
-                               visited);
+                return resolve(rstd_try(dependency(id, *entry.request, &lookup)), entry.import_name,
+                               lookup);
         }
         if (name == JsString::from_utf8("default"_str))
             return Ok(ExportResolution::Missing());
@@ -167,7 +176,7 @@ class ModuleGraph {
             if (entry.kind != ExportKind::Star)
                 continue;
             auto candidate =
-                rstd_try(resolve(rstd_try(dependency(id, *entry.request)), name, visited));
+                rstd_try(resolve(rstd_try(dependency(id, *entry.request, &lookup)), name, lookup));
             if (candidate.is_Ambiguous())
                 return Ok(ExportResolution::Ambiguous());
             if (candidate.is_Missing())
@@ -188,6 +197,45 @@ class ModuleGraph {
         return star.is_some() ? Ok(rstd::move(*star)) : Ok(ExportResolution::Missing());
     }
 
+    auto validate_bindings(ModuleId id, bool allow_unconnected) const
+        -> Result<rstd::empty, Diagnostic> {
+        const auto *module = rstd_try(node(id));
+        if (!module->script)
+            return Ok(rstd::empty{});
+        const auto &script = *module->script;
+        auto check = [&](ModuleId target, const JsString &name, usize request,
+                         ref<str> message) -> Result<rstd::empty, Diagnostic> {
+            Lookup lookup;
+            auto result = resolve(target, name, lookup);
+            if (!result) {
+                if (allow_unconnected && lookup.unconnected)
+                    return Ok(rstd::empty{});
+                return Err(result.unwrap_err());
+            }
+            if (result->is_Missing() || result->is_Ambiguous()) {
+                Diagnostic error{DiagnosticKind::SyntaxError,
+                                 script.module_requests()[request].span, message};
+                error.set_source(script.source());
+                return Err(rstd::move(error));
+            }
+            return Ok(rstd::empty{});
+        };
+        for (const auto &import : script.import_entries()) {
+            if (import.kind == ImportNameKind::Namespace)
+                continue;
+            if (allow_unconnected && !module->dependencies[import.request])
+                continue;
+            auto target = rstd_try(dependency(id, import.request));
+            rstd_try(check(target, import.import_name, import.request,
+                           "unresolvable module import"_str));
+        }
+        for (const auto &entry : script.export_entries())
+            if (entry.kind == ExportKind::Indirect)
+                rstd_try(
+                    check(id, entry.export_name, *entry.request, "unresolvable module export"_str));
+        return Ok(rstd::empty{});
+    }
+
   public:
     ModuleGraph() = default;
     ModuleGraph(const ModuleGraph &) = delete;
@@ -206,20 +254,23 @@ class ModuleGraph {
             Node{Some(rstd::move(script)), None<json::Document>(), rstd::move(dependencies)});
         return Ok(id);
     }
-    auto add_json(const JsString &source) -> Result<ModuleId, Diagnostic> {
-        auto parsed = json::parse_text(source);
+    auto add_json(const Source &source) -> Result<ModuleId, Diagnostic> {
+        auto parsed = json::parse_text(source.text());
         if (parsed.is_err()) {
             auto error = parsed.unwrap_err();
-            return Err(
-                Diagnostic{error.kind == json::ErrorKind::Limit ? DiagnosticKind::ResourceLimit
-                                                                : DiagnosticKind::SyntaxError,
-                           {},
-                           error.kind == json::ErrorKind::Limit ? "JSON text limit exceeded"_str
-                                                                : "invalid JSON module"_str});
+            bool limit = error.kind == json::ErrorKind::Limit;
+            Diagnostic failure{limit ? DiagnosticKind::ResourceLimit : DiagnosticKind::SyntaxError,
+                               {error.offset, error.offset},
+                               limit ? "JSON text limit exceeded"_str : "invalid JSON module"_str};
+            failure.set_source(source);
+            return Err(rstd::move(failure));
         }
         auto id = ModuleId{this, nodes_.len()};
         nodes_.push(Node{None<Script>(), Some(parsed.unwrap()), {}});
         return Ok(id);
+    }
+    auto add_json(const JsString &source) -> Result<ModuleId, Diagnostic> {
+        return add_json(Source(source));
     }
     auto add_host(Vec<HostModuleExport> exports) -> Result<ModuleId, Diagnostic> {
         for (usize i{}; i < exports.len(); ++i) {
@@ -279,8 +330,14 @@ class ModuleGraph {
     }
     auto resolve_export(ModuleId id, const JsString &name) const
         -> Result<ExportResolution, Diagnostic> {
-        Vec<Visit> visited;
-        return resolve(id, name, visited);
+        Lookup lookup;
+        return resolve(id, name, lookup);
+    }
+    // Build graphs may leave requests to host-provided modules disconnected.
+    auto validate_available_bindings() const -> Result<rstd::empty, Diagnostic> {
+        for (usize index{}; index < nodes_.len(); ++index)
+            rstd_try(validate_bindings(ModuleId{this, index}, true));
+        return Ok(rstd::empty{});
     }
     auto validate(ModuleId root) const -> Result<rstd::empty, Diagnostic> {
         Vec<ModuleId> roots;
@@ -291,27 +348,7 @@ class ModuleGraph {
             [visited = rstd::move(visited)](ModuleId id) mutable { return visited(id.index); }));
         while (auto next = work.next()) {
             auto id = rstd_try(rstd::move(*next));
-            const auto *module = rstd_try(node(id));
-            if (module->json_document.is_some() || module->host_exports.is_some())
-                continue;
-            const auto &source = *module->script;
-            for (const auto &import : source.import_entries()) {
-                if (import.kind == ImportNameKind::Namespace)
-                    continue;
-                auto resolution = rstd_try(
-                    resolve_export(rstd_try(dependency(id, import.request)), import.import_name));
-                if (resolution.is_Missing() || resolution.is_Ambiguous())
-                    return Err(Diagnostic{
-                        DiagnosticKind::SyntaxError, {}, "unresolvable module import"_str});
-            }
-            for (const auto &entry : source.export_entries()) {
-                if (entry.kind != ExportKind::Indirect)
-                    continue;
-                auto resolution = rstd_try(resolve_export(id, entry.export_name));
-                if (resolution.is_Missing() || resolution.is_Ambiguous())
-                    return Err(Diagnostic{
-                        DiagnosticKind::SyntaxError, {}, "unresolvable module export"_str});
-            }
+            rstd_try(validate_bindings(id, false));
         }
         return Ok(rstd::empty{});
     }

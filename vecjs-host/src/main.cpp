@@ -66,10 +66,147 @@ static int argument_error(const ArgumentParser &parser, const ParseError &error)
     return 64;
 }
 
+static auto parse_arguments(Command command, Vec<OsString> args)
+    -> Result<rstd::argparse::Matches, int> {
+    auto parser = rstd::move(command).build().unwrap();
+    auto parsed = parser.parse_from(rstd::move(args));
+    if (parsed.is_err())
+        return Err(argument_error(parser, parsed.unwrap_err()));
+    auto outcome = parsed.unwrap();
+    if (outcome.is_Display()) {
+        const auto &request = outcome.as_Display().request;
+        if (request.target() == OutputTarget::Tag::Stdout)
+            rstd::io::print("{}", request.text());
+        else
+            rstd::io::eprint("{}", request.text());
+        return Err(request.exit_code().to_primitive());
+    }
+    return Ok(rstd::move(outcome).as_Parsed().value);
+}
+
+static int write_output(ref<Path> entry, Option<ref<OsString>> output, ref<str> contents) {
+    if (!output) {
+        auto stream = rstd::io::stdout();
+        auto written = rstd::io::write_all(stream, contents.as_bytes());
+        if (written.is_err()) {
+            rstd::io::eprintln("could not write output: {}", written.unwrap_err());
+            return 74;
+        }
+        return 0;
+    }
+    auto path = ref<Path>((**output).as_os_str());
+    if (auto existing = FileModuleLoader::canonical_path(path);
+        existing && existing == FileModuleLoader::canonical_path(entry)) {
+        rstd::io::eprintln("refusing to overwrite entry module {}", entry);
+        return 64;
+    }
+    auto written = rstd::fs::write_atomic_if_changed(path, contents.as_bytes());
+    if (written.is_err()) {
+        rstd::io::eprintln("{}: {}", path, written.unwrap_err());
+        return 74;
+    }
+    return 0;
+}
+
+static int compile_entry(Vec<OsString> args, bool package) {
+    using rstd::argparse::ArgKey;
+    auto command = Command::make(package ? "vecjs build"_str : "vecjs transform"_str);
+    command.about(package
+                      ? "Build a self-contained .vjs module package with optional host imports"_str
+                      : "Transform a single JS, JSX, TS or TSX module to JavaScript"_str);
+    auto file_key = command.add_arg(
+        Arg<OsString>::value("entry"_str, os_string_parser()).value_name("FILE"_str).required());
+    auto out_key = command.add_arg(Arg<OsString>::value("outfile"_str, os_string_parser())
+                                       .long_name("outfile"_str)
+                                       .short_name(u8('o'))
+                                       .value_name("PATH"_str)
+                                       .help("Write to PATH instead of stdout"_str));
+    auto jsx_key = command.add_arg(Arg<String>::value("jsx-runtime"_str, string_parser())
+                                       .long_name("jsx-runtime"_str)
+                                       .value_name("MODULE"_str)
+                                       .help("Import jsx(type, props, site) from MODULE"_str));
+    Option<ArgKey<OsString>> root_key, pnp_key;
+    Option<ArgKey<String>> external_key;
+    if (package) {
+        root_key = Some(command.add_arg(
+            Arg<OsString>::value("module-root"_str, os_string_parser())
+                .long_name("module-root"_str)
+                .value_name("DIR"_str)
+                .help("Limit local modules to DIR (default: entry directory)"_str)));
+        pnp_key = Some(command.add_arg(Arg<OsString>::value("pnp"_str, os_string_parser())
+                                           .long_name("pnp"_str)
+                                           .value_name("FILE"_str)
+                                           .help("Resolve packages with a PnP data file"_str)));
+        external_key = Some(
+            command.add_arg(Arg<String>::value("external"_str, string_parser())
+                                .long_name("external"_str)
+                                .value_name("MODULE"_str)
+                                .append()
+                                .help("Leave an exact host import for runtime (repeatable)"_str)));
+    }
+    auto parsed = parse_arguments(rstd::move(command), rstd::move(args));
+    if (parsed.is_err())
+        return parsed.unwrap_err();
+    auto matches = parsed.unwrap();
+    auto file = matches.get_one(file_key).unwrap();
+    auto entry = ref<Path>((**file).as_os_str());
+    auto output = matches.get_one(out_key).unwrap();
+    auto runtime = matches.get_one(jsx_key).unwrap();
+    auto factory = runtime ? (**runtime).as_str() : ""_str;
+    if (!package) {
+        auto input = load_source(entry);
+        if (input.is_err())
+            return input.unwrap_err();
+        auto source = input.unwrap();
+        auto transformed =
+            transform_module(source.clone(), file_parse_options(source.name(), factory));
+        if (transformed.is_err())
+            return report(source, transformed.unwrap_err());
+        return write_output(entry, output, transformed->code.to_utf8_lossy().as_str());
+    }
+
+    auto base = matches.get_one(*root_key).unwrap();
+    auto root =
+        base ? ref<Path>((**base).as_os_str()) : entry.parent().unwrap_or(ref<Path>("."_str));
+    if (root.as_os_str().is_empty())
+        root = ref<Path>("."_str);
+    Vec<JsString> external;
+    if (auto values = matches.get_many(*external_key).unwrap())
+        while (auto name = values->next())
+            external.push(JsString::from_utf8((**name).as_str()));
+    host::BuildOptions options{.jsx_runtime = factory, .external = external.as_slice()};
+    Option<host::PnpResolver> resolver;
+    if (auto path = matches.get_one(*pnp_key).unwrap()) {
+        auto pnp = host::PnpResolver::open(ref<Path>((**path).as_os_str()), Some(root));
+        if (pnp.is_err()) {
+            rstd::io::eprintln("{}: {}", (**path).as_os_str().display(), pnp.unwrap_err());
+            return 5;
+        }
+        resolver = Some(pnp.unwrap());
+        options.resolver = resolver->resolver();
+    }
+    auto built = host::build_package(entry, root, options);
+    if (built.is_err()) {
+        rstd::io::eprintln("{}", built.unwrap_err());
+        return 5;
+    }
+    return write_output(entry, output, built->as_str());
+}
+
 int main(int argc, char **argv) {
     rstd::env::args_init(argc, argv);
+    auto args = rstd::env::args_os().collect<Vec<OsString>>();
+    if (args.len() > usize(1)) {
+        const auto action = args[usize(1)].as_os_str().to_str();
+        if (action && (*action == "build"_str || *action == "transform"_str)) {
+            const bool package = *action == "build"_str;
+            args.remove(usize());
+            return compile_entry(rstd::move(args), package);
+        }
+    }
     auto command = Command::make("vecjs"_str);
-    command.about("Run JavaScript scripts and modules"_str);
+    command.about(
+        "Run scripts or modules. Use vecjs transform --help or vecjs build --help to compile"_str);
     command.add_arg(Arg<bool>::flag("check"_str).long_name("check"_str).help("Check syntax"_str));
     command.add_arg(
         Arg<bool>::flag("module"_str).long_name("module"_str).help("Run as a module"_str));
@@ -101,29 +238,22 @@ int main(int argc, char **argv) {
                                         .help("Read JavaScript from a file"_str));
     command.add_group(
         ArgGroup::make("input"_str).arg(source_key).arg(file_key).required().multiple(false));
-    auto parser = rstd::move(command).build().unwrap();
-    auto parsed_arguments = parser.parse_env();
-    if (parsed_arguments.is_err())
-        return argument_error(parser, parsed_arguments.unwrap_err());
-    auto outcome = parsed_arguments.unwrap();
-    if (outcome.is_Display()) {
-        const auto &request = outcome.as_Display().request;
-        if (request.target() == OutputTarget::Tag::Stdout)
-            rstd::io::print("{}", request.text());
-        else
-            rstd::io::eprint("{}", request.text());
-        return request.exit_code().to_primitive();
-    }
-    auto matches = rstd::move(outcome).as_Parsed().value;
+    auto parsed_args = parse_arguments(rstd::move(command), rstd::move(args));
+    if (parsed_args.is_err())
+        return parsed_args.unwrap_err();
+    auto matches = parsed_args.unwrap();
     auto check = matches.contains("check"_str);
     auto module = matches.contains("module"_str);
     auto module_root = matches.get_one(root_key).unwrap();
     auto input_source = matches.get_one(source_key).unwrap();
     auto file_path = matches.get_one(file_key).unwrap();
     auto inline_source = input_source.is_some();
+    const bool package = file_path && host::is_module_package(ref<Path>((**file_path).as_os_str()));
     Option<Source> input;
     if (inline_source)
         input = Some(Source(JsString::from_utf8((**input_source).as_str())));
+    else if (package)
+        input = Some(Source(JsString(), (**file_path).as_os_str().to_string_lossy()));
     else {
         auto loaded = load_source(ref<Path>((**file_path).as_os_str()));
         if (loaded.is_err())
@@ -131,14 +261,17 @@ int main(int argc, char **argv) {
         input = Some(loaded.unwrap());
     }
     auto source = input.unwrap();
-    auto syntax = file_parse_options(source.name());
-    auto parsed =
-        module ? parse_module(source.clone(), syntax) : parse_script(source.clone(), syntax);
-    if (parsed.is_err())
-        return report(source, parsed.unwrap_err());
-    if (check)
-        return 0;
-    auto script = parsed.unwrap();
+    Option<Script> script;
+    if (!package) {
+        auto syntax = file_parse_options(source.name());
+        auto parsed =
+            module ? parse_module(source.clone(), syntax) : parse_script(source.clone(), syntax);
+        if (parsed.is_err())
+            return report(source, parsed.unwrap_err());
+        if (check)
+            return 0;
+        script = Some(parsed.unwrap());
+    }
     auto root = module_root.is_some()
                     ? FileModuleLoader::canonical_directory(ref<Path>((**module_root).as_os_str()))
                 : inline_source ? FileModuleLoader::canonical_directory(ref<Path>("."_str))
@@ -170,10 +303,13 @@ int main(int argc, char **argv) {
     runtime.set_supported_import_attributes(rstd::move(attributes));
     runtime.set_import_hook(load_dynamic_import, &imports);
     Option<Root> result_value, module_evaluation;
-    if (module) {
-        auto loaded = loader.load(rstd::move(*path), Script(script));
+    if (module || package) {
+        auto loaded = package ? loader.load_entry(ref<Path>((**file_path).as_os_str()))
+                              : loader.load(rstd::move(*path), Script(*script));
         if (loaded.is_err())
             return report(source, loaded.unwrap_err().diagnostic);
+        if (check)
+            return 0;
         auto graph = runtime.link_module_graph(loader.graph(), loaded.unwrap());
         if (graph.is_err())
             return report(source, graph.unwrap_err());
@@ -189,8 +325,8 @@ int main(int argc, char **argv) {
             return thrown(runtime, *execution.completion().value());
         module_evaluation = Some(runtime.heap().root(*execution.completion().value()).unwrap());
     } else {
-        loader.set_script_root(rstd::move(*path), Script(script));
-        auto result = runtime.run(script, options);
+        loader.set_script_root(rstd::move(*path), Script(*script));
+        auto result = runtime.run(*script, options);
         if (result.is_err())
             return report(source, result.unwrap_err());
         auto execution = result.unwrap();

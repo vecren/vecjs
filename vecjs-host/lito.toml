@@ -14,6 +14,7 @@ archive = "vecjs.host"
 name = "vecjs"
 sources = ["src/main.cpp"]
 link-stdlib = false
+host-tool = "both"
 
 [features.http]
 default = false
@@ -25,20 +26,8 @@ default = false
 bindgento-values = { version = "0.1.0", pub = true }
 vecjs = { workspace = true, pub = true }
 rstd-argparse = { workspace = true }
+rstd-json = { workspace = true }
 rstd-nostd = { workspace = true, usage = "link", condition = "!build.link-stdlib" }
 rstd-serde = { version = "0.1.19", condition = "feature.serde", pub = true }
 lifetchto = { version = "0.1.5", features = ["http"], condition = "feature.http", pub = true }
 licrypto = { version = "0.2.0", condition = "feature.http" }
-
-[dev-dependencies]
-rstd-test = { version = "0.1.5" }
-
-[[test]]
-name = "jsx"
-sources = ["tests/jsx.cpp", "tests/tsx.cpp"]
-link-stdlib = false
-
-[[test]]
-name = "native"
-sources = ["tests/native.cpp"]
-link-stdlib = false

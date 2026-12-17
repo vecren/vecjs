@@ -71,40 +71,61 @@ inline auto report(const Source &fallback, Diagnostic error) -> int {
                                                      : 3;
 }
 
-inline auto load_source(ref<Path> path, usize maximum_bytes = usize(1024 * 1024))
-    -> Result<Source, int> {
+} // namespace vecjs::host
+
+namespace vecjs::host::detail {
+struct ReadFailure {
+    int code;
+    String message;
+};
+
+inline auto read_utf8(ref<Path> path, usize maximum_bytes) -> Result<String, ReadFailure> {
     auto opened = rstd::fs::File::open(path);
-    if (opened.is_err()) {
-        rstd::io::eprintln("{}: {}", path.as_os_str().display(), opened.unwrap_err());
-        return Err(66);
-    }
+    if (opened.is_err())
+        return Err(ReadFailure{66, rstd::format("{}", opened.unwrap_err())});
     auto file = opened.unwrap();
     Vec<u8> bytes;
     rstd::byte buffer[4096];
     for (;;) {
         auto read = file.read(mut_ref<u8[]>::from_raw_parts(buffer, usize(4096)));
-        if (read.is_err()) {
-            rstd::io::eprintln("could not read source");
-            return Err(74);
-        }
+        if (read.is_err())
+            return Err(
+                ReadFailure{74, rstd::format("could not read source: {}", read.unwrap_err())});
         auto count = read.unwrap();
         if (count == usize())
             break;
-        if (count > maximum_bytes - bytes.len()) {
-            rstd::io::eprintln("module source limit exceeded");
-            return Err(74);
-        }
+        if (count > maximum_bytes - bytes.len())
+            return Err(ReadFailure{74, "module source limit exceeded"_Str});
         bytes.extend_from_slice(slice<u8>::from_raw_parts(buffer, count));
     }
     auto result = String::from_utf8(rstd::move(bytes));
-    if (result.is_err()) {
-        rstd::io::eprintln("source must be valid UTF-8");
-        return Err(2);
-    }
+    if (result.is_err())
+        return Err(ReadFailure{2, "source must be valid UTF-8"_Str});
+    return Ok(result.unwrap());
+}
+
+inline auto read_source(ref<Path> path, usize maximum_bytes = usize(1024 * 1024))
+    -> Result<Source, ReadFailure> {
+    auto result = read_utf8(path, maximum_bytes);
+    if (!result)
+        return Err(result.unwrap_err());
     auto file_name = path.to_str();
     String name;
     if (file_name.is_some())
         name = String::make(*file_name);
     return Ok(Source(JsString::from_utf8(result.unwrap().as_str()), rstd::move(name)));
+}
+} // namespace vecjs::host::detail
+
+export namespace vecjs::host {
+inline auto load_source(ref<Path> path, usize maximum_bytes = usize(1024 * 1024))
+    -> Result<Source, int> {
+    auto result = detail::read_source(path, maximum_bytes);
+    if (!result) {
+        auto failure = result.unwrap_err();
+        rstd::io::eprintln("{}: {}", path.as_os_str().display(), failure.message);
+        return Err(int(failure.code));
+    }
+    return Ok(result.unwrap());
 }
 } // namespace vecjs::host

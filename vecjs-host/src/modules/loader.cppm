@@ -5,19 +5,20 @@ export module vecjs.host:modules.loader;
 
 import vecjs;
 import :io;
+import :modules.package;
+import :modules.paths;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
 using namespace vecjs;
 using rstd::path::Path;
-using rstd::path::PathBuf;
 
 export namespace vecjs::host {
 struct ModuleLoadFailure {
     Diagnostic diagnostic;
 };
 
-class FileModuleLoader {
+class FileModuleLoader : private detail::ModulePaths {
     struct File {
         JsString path;
         ModuleId id;
@@ -49,68 +50,13 @@ class FileModuleLoader {
         ModuleId module;
     };
     Vec<Builtin> builtins_;
-    JsString root_;
+    Option<File> package_;
     String jsx_runtime_;
     Option<Script> script_root_;
     JsString script_path_;
     usize expanded_{};
 
-    static auto host_error(ref<str> message) -> Diagnostic {
-        return {DiagnosticKind::HostError, {}, message};
-    }
-    static auto canonical(ref<Path> path) -> Option<JsString> {
-        auto resolved = rstd::fs::canonicalize(path);
-        if (resolved.is_err())
-            return None<JsString>();
-        auto buffer = resolved.unwrap();
-        auto text = buffer.as_path().to_str();
-        if (text.is_none())
-            return None<JsString>();
-        return Some(JsString::from_utf8(*text));
-    }
-    auto inside_root(const JsString &path) const -> bool {
-        auto path_bytes = path.to_utf8_lossy();
-        auto root_bytes = root_.to_utf8_lossy();
-        auto candidate = ref<Path>(path_bytes.as_str());
-        auto root = ref<Path>(root_bytes.as_str());
-        return candidate.starts_with(root) && !(candidate == root);
-    }
-    auto requested_path(const JsString &referrer, const JsString &specifier) const
-        -> Result<JsString, Diagnostic> {
-        if (!specifier.is_well_formed())
-            return Err(host_error("module specifier is not well formed"_str));
-        auto utf8 = specifier.to_utf8_lossy();
-        auto name = utf8.as_str();
-        if (!name.starts_with("./"_str) && !name.starts_with("../"_str))
-            return Err(Diagnostic{DiagnosticKind::UnsupportedFeature,
-                                  {},
-                                  "only relative JavaScript module requests are supported"_str});
-        for (auto unit : specifier.units())
-            if (unit == u16(0))
-                return Err(host_error("module specifier contains NUL"_str));
-        auto path = referrer.to_utf8_lossy();
-        auto parent = ref<Path>(path.as_str()).parent().unwrap();
-        auto joined = PathBuf::from(parent).join(ref<Path>(name));
-        auto resolved = canonical(joined.as_path());
-        if (resolved.is_none())
-            return Err(host_error("module request could not be resolved"_str));
-        if (!inside_root(*resolved))
-            return Err(host_error("module request leaves the module root"_str));
-        return Ok(rstd::move(*resolved));
-    }
-    static auto request_is_json(slice<ModuleAttribute> attributes) -> Result<bool, Diagnostic> {
-        bool json = false;
-        for (const auto &attribute : attributes) {
-            if (attribute.key != JsString::from_utf8("type"_str))
-                return Err(Diagnostic{DiagnosticKind::UnsupportedFeature,
-                                      {},
-                                      "unsupported module import attribute"_str});
-            if (attribute.value != JsString::from_utf8("json"_str))
-                return Err(host_error("unsupported module type"_str));
-            json = true;
-        }
-        return Ok(json);
-    }
+    auto load_package(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure>;
     auto known_file(const JsString &path, bool json) const -> Option<ModuleId> {
         for (const auto &file : files_)
             if (file.path == path && file.json == json)
@@ -127,7 +73,7 @@ class FileModuleLoader {
         auto source = loaded.unwrap();
         Result<ModuleId, Diagnostic> added = Err(host_error("module loading failed"_str));
         if (json)
-            added = graph_.add_json(source.text());
+            added = graph_.add_json(source);
         else {
             auto options = file_parse_options(source.name(), jsx_runtime_.as_str());
             auto parsed = parse_module(rstd::move(source), options);
@@ -143,6 +89,9 @@ class FileModuleLoader {
     }
     auto load_at_path(const JsString &referrer_path, const JsString &specifier,
                       slice<ModuleAttribute> attributes) -> Result<ModuleId, ModuleLoadFailure> {
+        if (package_)
+            return Err(ModuleLoadFailure{
+                host_error("dynamic import is unavailable in module packages"_str)});
         if (auto known = builtin(specifier); known.is_some()) {
             if (!attributes.is_empty())
                 return Err(ModuleLoadFailure{
@@ -167,13 +116,7 @@ class FileModuleLoader {
         return None<ModuleId>();
     }
     auto validate_builtin(const JsString &specifier) const -> Result<rstd::empty, Diagnostic> {
-        auto name = specifier.to_utf8_lossy();
-        if (!specifier.is_well_formed() || name.as_str().is_empty() ||
-            name.as_str().starts_with("."_str) || name.as_str().starts_with("/"_str))
-            return Err(host_error("invalid builtin module specifier"_str));
-        for (auto unit : specifier.units())
-            if (unit == u16())
-                return Err(host_error("builtin module specifier contains NUL"_str));
+        rstd_try(validate_builtin_name(specifier));
         if (builtin(specifier).is_some())
             return Err(host_error("builtin module is already registered"_str));
         return Ok(rstd::empty{});
@@ -226,7 +169,7 @@ class FileModuleLoader {
 
   public:
     explicit FileModuleLoader(JsString root, ref<str> jsx_runtime = ""_str)
-        : root_(rstd::move(root)), jsx_runtime_(String::make(jsx_runtime)) {}
+        : ModulePaths(rstd::move(root)), jsx_runtime_(String::make(jsx_runtime)) {}
     FileModuleLoader(const FileModuleLoader &) = delete;
     FileModuleLoader(FileModuleLoader &&) = delete;
     auto graph() const -> const ModuleGraph & { return graph_; }
@@ -244,18 +187,9 @@ class FileModuleLoader {
         builtins_.push(Builtin{rstd::move(specifier), module});
         return Ok(module);
     }
-    static auto canonical_path(ref<Path> path) -> Option<JsString> { return canonical(path); }
-    static auto canonical_directory(ref<Path> path) -> Option<JsString> {
-        auto metadata = rstd::fs::metadata(path);
-        if (metadata.is_err() || !metadata.unwrap().is_dir())
-            return None<JsString>();
-        return canonical(path);
-    }
-    static auto parent_directory(const JsString &path) -> JsString {
-        auto native_path = path.to_utf8_lossy();
-        auto parent = ref<Path>(native_path.as_str()).parent().unwrap_or(ref<Path>("/"_str));
-        return JsString::from_utf8(parent.to_str().unwrap());
-    }
+    using ModulePaths::canonical_directory;
+    using ModulePaths::canonical_path;
+    using ModulePaths::parent_directory;
     static auto inline_path(const JsString &root) -> JsString {
         return root.concat(JsString::from_utf8("/<eval>"_str));
     }
@@ -265,6 +199,8 @@ class FileModuleLoader {
     }
 
     auto load(JsString root_path, Script script) -> Result<ModuleId, ModuleLoadFailure> {
+        if (package_)
+            return Err(ModuleLoadFailure{host_error("module package is already loaded"_str)});
         if (!inside_root(root_path))
             return Err(
                 ModuleLoadFailure{host_error("entry module is outside the module root"_str)});
@@ -283,6 +219,25 @@ class FileModuleLoader {
         if (resolved.is_none() || !inside_root(*resolved))
             return Err(
                 ModuleLoadFailure{host_error("entry module is outside the module root"_str)});
+        if (package_) {
+            if (package_->path == *resolved)
+                return Ok(ModuleId(package_->id));
+            return Err(ModuleLoadFailure{host_error("module package is already loaded"_str)});
+        }
+        if (is_module_package(path)) {
+            if (script_root_)
+                return Err(
+                    ModuleLoadFailure{host_error("module package needs a fresh loader"_str)});
+            for (const auto &file : files_)
+                if (!builtin(file.path))
+                    return Err(
+                        ModuleLoadFailure{host_error("module package needs a fresh loader"_str)});
+            rstd_try(expand());
+            auto canonical_name = resolved->to_utf8_lossy();
+            auto module = rstd_try(load_package(ref<Path>(canonical_name.as_str())));
+            package_ = Some(File{rstd::move(*resolved), module, false});
+            return Ok(module);
+        }
         auto module = rstd_try(load_file(rstd::move(*resolved), false));
         rstd_try(expand());
         return Ok(module);

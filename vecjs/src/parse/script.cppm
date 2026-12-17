@@ -4,6 +4,7 @@ module;
 module vecjs:parse.script;
 import :parse.ast;
 import :parse.lexer;
+import :parse.transform;
 import rstd;
 
 using rstd::rc::make_rc;
@@ -18,6 +19,7 @@ class Parser {
     Token current_;
     usize previous_end_;
     ParseOptions options_;
+    ModuleTransform *transform_{};
     bool jsx_imported_{};
     unsigned depth_{};
     bool strict_{};
@@ -108,6 +110,8 @@ class Parser {
             current_ = lookahead_.take().unwrap();
         else
             current_ = rstd_try(lexer_.next(goal));
+        if (transform_ && current_.data.is_Identifier())
+            transform_->identifier(current_.data.as_Identifier().value);
         return Ok(rstd::empty{});
     }
     auto is(Punctuator op) const -> bool {
@@ -471,9 +475,13 @@ class Parser {
             rstd_try(advance(type_goal()));
         }
     }
-    auto type_annotation() -> Result<rstd::empty, Diagnostic> {
+    auto type_annotation(bool speculative = false) -> Result<rstd::empty, Diagnostic> {
+        auto begin = current_.span.begin;
         rstd_try(expect(Punctuator::Colon, type_goal()));
-        return type_expression();
+        rstd_try(type_expression());
+        if (transform_ && !speculative)
+            transform_->erase({begin, previous_end_});
+        return Ok(rstd::empty{});
     }
     // A relational expression or conditional can start with the same tokens as a type.
     auto try_type_before(Punctuator following) -> Result<rstd::empty, Diagnostic> {
@@ -482,9 +490,15 @@ class Parser {
         Token token{current_.span, current_.line_before,
                     TokenData::Punctuator(current_.data.as_Punctuator().value)};
         auto previous = previous_end_;
-        auto parsed = is(Punctuator::Less) ? type_list(false) : type_annotation();
-        if (parsed.is_ok() && is(following))
+        auto parsed = is(Punctuator::Less) ? type_list(false) : type_annotation(true);
+        if (parsed.is_ok() && is(following)) {
+            if (transform_)
+                transform_->erase({following == Punctuator::Arrow && token.line_before
+                                       ? previous
+                                       : token.span.begin,
+                                   previous_end_});
             return Ok(rstd::empty{});
+        }
         if (parsed.is_err()) {
             auto diagnostic = parsed.unwrap_err();
             if (diagnostic.kind == DiagnosticKind::ResourceLimit)
@@ -496,7 +510,7 @@ class Parser {
         previous_end_ = previous;
         return Ok(rstd::empty{});
     }
-    auto type_declaration() -> Result<bool, Diagnostic> {
+    auto type_declaration(usize begin) -> Result<bool, Diagnostic> {
         bool alias = keyword("type"_str);
         if (!alias && !keyword("interface"_str))
             return Ok(false);
@@ -520,6 +534,8 @@ class Parser {
             }
             rstd_try(type_object(LexicalGoal::RegExp));
         }
+        if (transform_)
+            transform_->declaration({begin, previous_end_});
         return Ok(true);
     }
     auto add(usize begin, ExpressionData data) -> ExpressionId {
@@ -701,8 +717,12 @@ class Parser {
         auto outer_yields = yields_;
         auto outer_awaits = awaits_;
         auto outer_await_identifiers = await_identifiers_;
-        if (options_.typescript() && is(Punctuator::Less))
+        if (options_.typescript() && is(Punctuator::Less)) {
+            auto start = current_.span.begin;
             rstd_try(type_list(true));
+            if (transform_)
+                transform_->erase({start, previous_end_});
+        }
         rstd_try(expect(Punctuator::LeftParen, LexicalGoal::RegExp));
         auto outer_scope = scope_;
         auto outer_strict = strict_;
@@ -735,8 +755,11 @@ class Parser {
             auto span = script_.pattern(parameter).span;
             simple &= script_.pattern(parameter).data.is_Target();
             if (options_.typescript()) {
-                if (is(Punctuator::Question))
+                if (is(Punctuator::Question)) {
+                    if (transform_)
+                        transform_->erase(current_.span);
                     rstd_try(advance(LexicalGoal::Div));
+                }
                 if (is(Punctuator::Colon))
                     rstd_try(type_annotation());
             }
@@ -985,6 +1008,8 @@ class Parser {
                 if (is(Punctuator::Less))
                     rstd_try(try_type_before(Punctuator::LeftParen));
                 else if (!optional && !current_.line_before && is(Punctuator::Not)) {
+                    if (transform_)
+                        transform_->erase(current_.span);
                     rstd_try(advance(LexicalGoal::Div));
                     continue;
                 }
@@ -1405,7 +1430,8 @@ class Parser {
                 return Err(error("automatic JSX runtime imports require a module"_str));
             auto local = JsString::from_utf8("*jsx*"_str);
             if (!jsx_imported_) {
-                auto request = record_module_request(JsString::from_utf8(options_.jsx_runtime), {});
+                auto request = record_module_request(JsString::from_utf8(options_.jsx_runtime), {},
+                                                     {begin, previous_end_});
                 auto &module = *script_.data_.get();
                 module.scopes[usize()].lexical_names.push(
                     DeclaredName{local, {begin, previous_end_}, DeclarationKind::Import});
@@ -1439,14 +1465,20 @@ class Parser {
         auto first = rstd_try(jsx_name());
         path.push(JsString(first));
         auto initial = first.at(usize()).to_primitive();
-        bool intrinsic = initial >= 'a' && initial <= 'z';
+        bool non_identifier = false;
         for (auto unit : first.units())
-            intrinsic |= unit == u16('-') || unit == u16(':');
-        if (intrinsic && !is(Punctuator::Dot))
+            non_identifier |= unit == u16('-') || unit == u16(':');
+        if ((non_identifier || (initial >= 'a' && initial <= 'z')) && !is(Punctuator::Dot))
             return Ok(add(start, ExpressionData::Literal(Value::String(rstd::move(first)))));
-        auto type = first == JsString::from_utf8("this"_str)
-                        ? add(start, ExpressionData::This())
-                        : add(start, ExpressionData::Identifier(rstd::move(first)));
+        bool receiver = first.equals_ascii("this"_str);
+        if (transform_ && is(Punctuator::Dot) && !receiver &&
+            (non_identifier || reserved_word(first) || strict_reserved_word(first) ||
+             first.equals_ascii("await"_str)))
+            return Err(Diagnostic{DiagnosticKind::UnsupportedFeature,
+                                  {start, previous_end_},
+                                  "cannot emit this JSX tag as a JavaScript identifier"_str});
+        auto type = receiver ? add(start, ExpressionData::This())
+                             : add(start, ExpressionData::Identifier(rstd::move(first)));
         while (is(Punctuator::Dot)) {
             rstd_try(advance(LexicalGoal::JSXTag));
             auto key_begin = current_.span.begin;
@@ -1460,28 +1492,44 @@ class Parser {
     auto jsx_attribute() -> Result<ObjectEntry, Diagnostic> {
         auto begin = current_.span.begin;
         if (is(Punctuator::LeftBrace)) {
+            if (transform_)
+                transform_->replace(current_.span, {});
             rstd_try(advance(LexicalGoal::Div));
             if (!is(Punctuator::Spread))
                 return Err(error("expected JSX spread attribute"_str));
             auto item = rstd_try(expression_element());
+            if (transform_)
+                transform_->replace(current_.span, ","_Str);
             rstd_try(expect(Punctuator::RightBrace, LexicalGoal::JSXTag));
             return Ok(ObjectEntry::Spread(item.expression, item.span));
         }
         auto name = rstd_try(jsx_name());
+        if (transform_)
+            transform_->attribute({begin, previous_end_}, name);
         auto key = add(begin, ExpressionData::Literal(Value::String(rstd::move(name))));
         ExpressionId value;
-        if (!is(Punctuator::Assign))
+        if (!is(Punctuator::Assign)) {
             value = add(begin, ExpressionData::Literal(Value::Boolean(true)));
-        else {
+            if (transform_)
+                transform_->insert(previous_end_, "true"_Str);
+        } else {
+            if (transform_)
+                transform_->replace(current_.span, {});
             rstd_try(advance(LexicalGoal::JSXTag));
             auto start = current_.span.begin;
             if (current_.data.is_String()) {
                 auto text = current_.data.as_String().value;
+                if (transform_)
+                    transform_->text(current_.span, text);
                 rstd_try(advance(LexicalGoal::JSXTag));
                 value = add(start, ExpressionData::Literal(Value::String(rstd::move(text))));
             } else if (is(Punctuator::LeftBrace)) {
+                if (transform_)
+                    transform_->replace(current_.span, "("_Str);
                 rstd_try(advance(LexicalGoal::RegExp));
                 value = rstd_try(expression_with_in(2));
+                if (transform_)
+                    transform_->replace(current_.span, ")"_Str);
                 rstd_try(expect(Punctuator::RightBrace, LexicalGoal::JSXTag));
             } else if (is(Punctuator::Less)) {
                 rstd_try(advance(LexicalGoal::JSXTag));
@@ -1489,38 +1537,64 @@ class Parser {
             } else
                 return Err(error("expected JSX attribute value"_str));
         }
+        if (transform_)
+            transform_->insert(previous_end_, ","_Str);
         return Ok(ObjectEntry::Property(ObjectEntryKind::Data, key, value, false));
     }
-    auto jsx_children(const Vec<JsString> &path, Vec<ObjectEntry> &props)
+    auto jsx_children(const Vec<JsString> &path, Vec<ObjectEntry> &props, usize site)
         -> Result<rstd::empty, Diagnostic> {
+        auto marker = transform_ ? transform_->children(current_.span) : usize();
+        rstd_try(advance(LexicalGoal::JSXChild));
         auto begin = current_.span.begin;
         Vec<Option<ExpressionElement>> children;
+        usize closing{};
         for (;;) {
             auto start = current_.span.begin;
+            auto separate = [&] {
+                if (transform_ && !children.is_empty())
+                    transform_->insert(start, ","_Str);
+            };
             ExpressionId value;
             if (current_.data.is_String()) {
                 auto text = current_.data.as_String().value;
                 rstd_try(advance(LexicalGoal::JSXChild));
-                if (text.length() == usize())
+                if (text.length() == usize()) {
+                    if (transform_)
+                        transform_->replace({start, previous_end_}, {});
                     continue;
+                }
+                separate();
+                if (transform_)
+                    transform_->text({start, previous_end_}, text);
                 value = add(start, ExpressionData::Literal(Value::String(rstd::move(text))));
             } else if (is(Punctuator::LeftBrace)) {
                 rstd_try(advance(LexicalGoal::RegExp));
                 if (is(Punctuator::RightBrace)) {
+                    if (transform_)
+                        transform_->replace({start, current_.span.end}, {});
                     rstd_try(advance(LexicalGoal::JSXChild));
                     continue;
                 }
+                separate();
+                if (transform_)
+                    transform_->replace({start, previous_end_}, "("_Str);
                 value = rstd_try(expression_with_in(1));
+                if (transform_)
+                    transform_->replace(current_.span, ")"_Str);
                 rstd_try(expect(Punctuator::RightBrace, LexicalGoal::JSXChild));
             } else if (is(Punctuator::Less)) {
                 rstd_try(advance(LexicalGoal::JSXTag));
-                if (is(Punctuator::Slash))
+                if (is(Punctuator::Slash)) {
+                    closing = start;
                     break;
+                }
+                separate();
                 value = rstd_try(jsx_element(start, LexicalGoal::JSXChild));
             } else
                 return Err(error("unterminated JSX element"_str));
             children.push(Some(ExpressionElement{value, false, {start, previous_end_}}));
         }
+        auto count = children.len();
         if (!children.is_empty()) {
             auto key = add(
                 begin, ExpressionData::Literal(Value::String(JsString::from_utf8("children"_str))));
@@ -1540,6 +1614,10 @@ class Parser {
         }
         if (!is(Punctuator::Greater))
             return Err(error("expected end of JSX closing tag"_str));
+        if (transform_) {
+            transform_->finish_children(marker, count);
+            transform_->close({closing, current_.span.end}, site, count > usize(1));
+        }
         return Ok(rstd::empty{});
     }
     auto jsx_element(usize begin, LexicalGoal after) -> Result<ExpressionId, Diagnostic> {
@@ -1553,14 +1631,19 @@ class Parser {
         auto type = rstd_try(jsx_type(path, begin));
         if (options_.typescript() && is(Punctuator::Less))
             rstd_try(type_list(false, LexicalGoal::JSXTag));
+        if (transform_)
+            transform_->open({begin, previous_end_}, path,
+                             script_.expression(type).data.is_Literal());
         Vec<ObjectEntry> props;
         while (!is(Punctuator::Greater) && !is(Punctuator::Slash))
             props.push(rstd_try(jsx_attribute()));
-        if (is(Punctuator::Slash))
+        if (is(Punctuator::Slash)) {
+            auto slash = current_.span.begin;
             rstd_try(advance(LexicalGoal::JSXTag));
-        else {
-            rstd_try(advance(LexicalGoal::JSXChild));
-            rstd_try(jsx_children(path, props));
+            if (transform_)
+                transform_->close({slash, current_.span.end}, begin, false);
+        } else {
+            rstd_try(jsx_children(path, props, begin));
         }
         rstd_try(expect(Punctuator::Greater, after));
         auto object = add(begin, ExpressionData::Object(rstd::move(props), false));
@@ -1612,8 +1695,11 @@ class Parser {
             return Ok(add(begin, ExpressionData::SuperProperty(key)));
         }
         if (keyword("import"_str)) {
+            auto keyword_span = current_.span;
             rstd_try(advance(LexicalGoal::Div));
             if (is(Punctuator::LeftParen)) {
+                if (!script_.has_dynamic_import())
+                    script_.data_.get()->first_dynamic_import = Some(keyword_span);
                 rstd_try(advance(LexicalGoal::RegExp));
                 if (is(Punctuator::RightParen) || is(Punctuator::Spread))
                     return Err(error("expected import specifier"_str));
@@ -1977,8 +2063,12 @@ class Parser {
                 (keyword("as"_str) || keyword("satisfies"_str))) {
                 if (minimum > 10)
                     break;
+                auto start = current_.span.begin;
                 rstd_try(advance(LexicalGoal::Div));
                 rstd_try(type_expression());
+                if (transform_)
+                    transform_->assertion(script_.expression(left).span.begin,
+                                          {start, previous_end_});
                 continue;
             }
             if (keyword("instanceof"_str) || (allow_in_ && keyword("in"_str))) {
@@ -2010,10 +2100,14 @@ class Parser {
                 else
                     rstd_try(assignment_target(left));
             }
+            auto operator_span = current_.span;
             rstd_try(advance(LexicalGoal::RegExp));
             if (op == Punctuator::Question) {
-                if (arrow_item && is(Punctuator::Colon))
+                if (arrow_item && is(Punctuator::Colon)) {
+                    if (transform_)
+                        transform_->erase(operator_span);
                     break;
+                }
                 auto consequent = rstd_try(expression_with_in(2));
                 rstd_try(expect(Punctuator::Colon, LexicalGoal::RegExp));
                 auto alternate = rstd_try(expression(2));
@@ -2067,8 +2161,13 @@ class Parser {
     auto semicolon() -> Result<rstd::empty, Diagnostic> {
         if (is(Punctuator::Semicolon))
             return advance(LexicalGoal::RegExp);
-        if (current_.data.is_End() || is(Punctuator::RightBrace) || current_.line_before)
+        if (current_.data.is_End() || is(Punctuator::RightBrace))
             return Ok(rstd::empty{});
+        if (current_.line_before) {
+            if (transform_)
+                transform_->implicit_semicolon({previous_end_, current_.span.begin});
+            return Ok(rstd::empty{});
+        }
         return Err(error("expected semicolon or line terminator"_str));
     }
     auto lexical_start() -> Result<bool, Diagnostic> {
@@ -2147,14 +2246,15 @@ class Parser {
         rstd_try(expect(Punctuator::RightBrace, LexicalGoal::Div));
         return Ok(rstd::move(attributes));
     }
-    auto record_module_request(JsString specifier, Vec<ModuleAttribute> attributes) -> usize {
+    auto record_module_request(JsString specifier, Vec<ModuleAttribute> attributes, Span span)
+        -> usize {
         const auto &requests = script_.data_->module_requests;
         for (usize index{}; index < requests.len(); ++index)
             if (requests[index].matches(specifier, attributes.as_slice()))
                 return index;
         auto index = requests.len();
         script_.data_.get()->module_requests.push(
-            ModuleRequest{rstd::move(specifier), rstd::move(attributes)});
+            ModuleRequest{rstd::move(specifier), rstd::move(attributes), span});
         return index;
     }
     auto type_modifier(bool whole_clause) -> Result<bool, Diagnostic> {
@@ -2173,6 +2273,7 @@ class Parser {
         return Ok(true);
     }
     auto module_import() -> Result<rstd::empty, Diagnostic> {
+        auto begin = current_.span.begin;
         rstd_try(advance(LexicalGoal::RegExp));
         Vec<ImportEntry> entries;
         bool type_only = rstd_try(type_modifier(true));
@@ -2209,6 +2310,7 @@ class Parser {
             } else if (is(Punctuator::LeftBrace)) {
                 rstd_try(advance(LexicalGoal::Div));
                 while (!is(Punctuator::RightBrace)) {
+                    auto start = current_.span.begin;
                     bool erased_name = type_only || rstd_try(type_modifier(false));
                     erased |= erased_name;
                     JsString imported;
@@ -2242,6 +2344,9 @@ class Parser {
                         entries.push(ImportEntry{usize(), ImportNameKind::Named, rstd::move(source),
                                                  rstd::move(imported)});
                     }
+                    if (transform_ && erased_name && !type_only)
+                        transform_->erase(
+                            {start, is(Punctuator::Comma) ? current_.span.end : previous_end_});
                     if (!is(Punctuator::Comma))
                         break;
                     rstd_try(advance(LexicalGoal::Div));
@@ -2253,12 +2358,17 @@ class Parser {
                 return Err(error("expected from in import declaration"_str));
             rstd_try(advance(LexicalGoal::RegExp));
         }
+        auto specifier_span = current_.span;
         auto specifier = rstd_try(module_string());
         auto attributes = rstd_try(module_attributes());
         rstd_try(semicolon());
-        if (erased && entries.is_empty())
+        if (erased && entries.is_empty()) {
+            if (transform_)
+                transform_->declaration({begin, previous_end_});
             return Ok(rstd::empty{});
-        auto request = record_module_request(rstd::move(specifier), rstd::move(attributes));
+        }
+        auto request =
+            record_module_request(rstd::move(specifier), rstd::move(attributes), specifier_span);
         for (auto &entry : entries) {
             entry.request = request;
             script_.data_.get()->import_entries.push(rstd::move(entry));
@@ -2280,7 +2390,7 @@ class Parser {
     auto module_export() -> Result<Option<StatementId>, Diagnostic> {
         auto begin = current_.span.begin;
         rstd_try(advance(LexicalGoal::RegExp));
-        if (options_.typescript() && rstd_try(type_declaration()))
+        if (options_.typescript() && rstd_try(type_declaration(begin)))
             return Ok(None<StatementId>());
         bool type_only = rstd_try(type_modifier(true));
         if (keyword("default"_str)) {
@@ -2344,12 +2454,17 @@ class Parser {
             if (!keyword("from"_str))
                 return Err(error("expected from in export declaration"_str));
             rstd_try(advance(LexicalGoal::RegExp));
+            auto specifier_span = current_.span;
             auto specifier = rstd_try(module_string());
             auto attributes = rstd_try(module_attributes());
             rstd_try(semicolon());
-            if (type_only)
+            if (type_only) {
+                if (transform_)
+                    transform_->declaration({begin, previous_end_});
                 return Ok(None<StatementId>());
-            auto request = record_module_request(rstd::move(specifier), rstd::move(attributes));
+            }
+            auto request = record_module_request(rstd::move(specifier), rstd::move(attributes),
+                                                 specifier_span);
             script_.data_.get()->export_entries.push(
                 ExportEntry{named ? ExportKind::Namespace : ExportKind::Star, Some(request),
                             JsString{}, JsString{}, rstd::move(name), None<ExpressionId>()});
@@ -2361,6 +2476,7 @@ class Parser {
             bool local_string = false;
             bool erased = type_only;
             while (!is(Punctuator::RightBrace)) {
+                auto start = current_.span.begin;
                 bool erased_name = type_only || rstd_try(type_modifier(false));
                 erased |= erased_name;
                 local_string |= current_.data.is_String();
@@ -2374,6 +2490,9 @@ class Parser {
                     entries.push(ExportEntry{ExportKind::Local, None<usize>(), JsString{},
                                              rstd::move(local), rstd::move(exported),
                                              None<ExpressionId>()});
+                if (transform_ && erased_name && !type_only)
+                    transform_->erase(
+                        {start, is(Punctuator::Comma) ? current_.span.end : previous_end_});
                 if (!is(Punctuator::Comma))
                     break;
                 rstd_try(advance(LexicalGoal::Div));
@@ -2382,15 +2501,18 @@ class Parser {
             Option<usize> request;
             if (keyword("from"_str)) {
                 rstd_try(advance(LexicalGoal::RegExp));
+                auto specifier_span = current_.span;
                 auto specifier = rstd_try(module_string());
                 auto attributes = rstd_try(module_attributes());
                 if (!erased || !entries.is_empty())
-                    request =
-                        Some(record_module_request(rstd::move(specifier), rstd::move(attributes)));
+                    request = Some(record_module_request(rstd::move(specifier),
+                                                         rstd::move(attributes), specifier_span));
             }
             if (request.is_none() && local_string)
                 return Err(error("local export binding must be an identifier"_str));
             rstd_try(semicolon());
+            if (transform_ && erased && entries.is_empty())
+                transform_->declaration({begin, previous_end_});
             for (auto &entry : entries) {
                 if (request.is_some()) {
                     entry.kind = ExportKind::Indirect;
@@ -2428,7 +2550,7 @@ class Parser {
             return Err(error("parser nesting limit exceeded"_str, DiagnosticKind::ResourceLimit));
         DepthGuard guard(depth_);
         auto begin = current_.span.begin;
-        if (options_.typescript() && allow_lexical && rstd_try(type_declaration()))
+        if (options_.typescript() && allow_lexical && rstd_try(type_declaration(begin)))
             return Ok(add_statement(begin, StatementData::Empty()));
         if (is(Punctuator::Semicolon)) {
             rstd_try(advance(LexicalGoal::RegExp));
@@ -3023,10 +3145,13 @@ class Parser {
         mark_tail_calls();
         return Ok(ParsedFunction{rstd::move(script_), function});
     }
-    auto run() -> Result<Script, Diagnostic> {
+    auto run(ModuleTransform *transform = nullptr) -> Result<Script, Diagnostic> {
+        transform_ = transform;
         rstd_try(advance(LexicalGoal::RegExp));
         bool directives = true;
         while (!current_.data.is_End()) {
+            if (transform_)
+                transform_->module_item(current_.span.begin);
             if (script_.is_module() && keyword("import"_str)) {
                 auto *next = rstd_try(peek_token());
                 bool expression = next->data.is_Punctuator() &&
@@ -3110,5 +3235,22 @@ auto parse_module(Source source, ParseOptions options) -> Result<Script, Diagnos
 }
 auto parse_module(ref<str> source, ParseOptions options) -> Result<Script, Diagnostic> {
     return parse_module(Source(JsString::from_utf8(source)), options);
+}
+auto transform_module(Source source, ParseOptions options)
+    -> Result<TransformedModule, Diagnostic> {
+    ModuleTransform transform(options.jsx_runtime);
+    Parser parser(rstd::move(source), options, {}, true);
+    auto parsed = parser.run(options.typescript() || options.jsx() ? &transform : nullptr);
+    if (parsed.is_err()) {
+        auto diagnostic = parsed.unwrap_err();
+        diagnostic.set_source(parser.source());
+        return Err(rstd::move(diagnostic));
+    }
+    auto code = transform.finish(parsed->source());
+    return Ok(TransformedModule{parsed.unwrap(), rstd::move(code)});
+}
+auto transform_module(ref<str> source, ParseOptions options)
+    -> Result<TransformedModule, Diagnostic> {
+    return transform_module(Source(JsString::from_utf8(source)), options);
 }
 } // namespace vecjs
