@@ -79,6 +79,14 @@ auto source_map_json(SourceMap map) -> String;
 enum class EntryFormat { Script, Detect, CommonJs, Module };
 auto entry_format(ref<Path> path, ref<Path> root) -> EntryFormat;
 
+struct PackageStats {
+    usize parsed_scripts{};
+    usize restored_scripts{};
+};
+
+auto build_snapshot(ref<Path> entry, ref<Path> root, BuildOptions options = {})
+    -> Result<Vec<u8>, String>;
+
 auto build_package(ref<Path> entry, ref<Path> root, BuildOptions options = {})
     -> Result<String, String>;
 

@@ -6,4 +6,5 @@ export import :parse.ast;
 export import :parse.json;
 export import :parse.regexp;
 import :parse.number;
+import :parse.image;
 import :parse.script;

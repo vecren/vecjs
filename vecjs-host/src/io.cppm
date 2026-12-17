@@ -79,7 +79,7 @@ struct ReadFailure {
     String message;
 };
 
-inline auto read_utf8(ref<Path> path, usize maximum_bytes) -> Result<String, ReadFailure> {
+inline auto read_bytes(ref<Path> path, usize maximum_bytes) -> Result<Vec<u8>, ReadFailure> {
     auto opened = rstd::fs::File::open(path);
     if (opened.is_err())
         return Err(ReadFailure{66, rstd::format("{}", opened.unwrap_err())});
@@ -98,7 +98,14 @@ inline auto read_utf8(ref<Path> path, usize maximum_bytes) -> Result<String, Rea
             return Err(ReadFailure{74, "module source limit exceeded"_Str});
         bytes.extend_from_slice(slice<u8>::from_raw_parts(buffer, count));
     }
-    auto result = String::from_utf8(rstd::move(bytes));
+    return Ok(rstd::move(bytes));
+}
+
+inline auto read_utf8(ref<Path> path, usize maximum_bytes) -> Result<String, ReadFailure> {
+    auto bytes = read_bytes(path, maximum_bytes);
+    if (!bytes)
+        return Err(bytes.unwrap_err());
+    auto result = String::from_utf8(bytes.unwrap());
     if (result.is_err())
         return Err(ReadFailure{2, "source must be valid UTF-8"_Str});
     return Ok(result.unwrap());

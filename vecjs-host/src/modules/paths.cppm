@@ -1,6 +1,7 @@
 export module vecjs.host:modules.paths;
 
 import vecjs;
+import :modules.package;
 import :modules.commonjs_paths;
 
 using namespace rstd::prelude;
@@ -33,8 +34,8 @@ struct ModulePaths {
         auto root = ref<Path>(root_bytes.as_str());
         return candidate.starts_with(root) && !(candidate == root);
     }
-    auto requested_path(const JsString &referrer, const JsString &specifier) const
-        -> Result<JsString, Diagnostic> {
+    auto requested_path(const JsString &referrer, const JsString &specifier,
+                        BuildInputs *inputs = nullptr) const -> Result<JsString, Diagnostic> {
         if (!specifier.is_well_formed())
             return Err(host_error("module specifier is not well formed"_str));
         auto utf8 = specifier.to_utf8_lossy();
@@ -42,8 +43,9 @@ struct ModulePaths {
         if (!name.starts_with("./"_str) && !name.starts_with("../"_str)) {
             auto root = root_.to_utf8_lossy();
             auto importer = referrer.to_utf8_lossy();
-            auto target = packages::reference(ref<Path>(root.as_str()),
-                                              ref<Path>(importer.as_str()), name, false);
+            auto target =
+                packages::reference(ref<Path>(root.as_str()), ref<Path>(importer.as_str()), name,
+                                    false, nullptr, inputs);
             if (!target)
                 return Err(host_error("invalid package import or self-reference"_str));
             if (target->local)
@@ -59,10 +61,24 @@ struct ModulePaths {
         auto parent = ref<Path>(path.as_str()).parent().unwrap();
         auto joined = PathBuf::from(parent).join(ref<Path>(name));
         auto resolved = canonical(joined.as_path());
-        if (resolved.is_none())
+        if (resolved.is_none()) {
+            if (inputs) {
+                auto directory = joined.as_path().parent();
+                while (directory) {
+                    if (auto existing = canonical(*directory)) {
+                        if (*existing == root_ || inside_root(*existing))
+                            inputs->track(ref<Path>(existing->to_utf8_lossy().as_str()));
+                        break;
+                    }
+                    directory = directory->parent();
+                }
+            }
             return Err(host_error("module request could not be resolved"_str));
+        }
         if (!inside_root(*resolved))
             return Err(host_error("module request leaves the module root"_str));
+        if (inputs)
+            inputs->track(joined.as_path());
         return Ok(rstd::move(*resolved));
     }
     static auto request_is_json(slice<ModuleAttribute> attributes) -> Result<bool, Diagnostic> {

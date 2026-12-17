@@ -64,15 +64,22 @@ class FileModuleLoader : private detail::ModulePaths {
         ModuleId module;
     };
     Vec<Builtin> builtins_;
-    rstd::collections::HashMap<usize, String> images_;
+    struct CodeImage {
+        String encoded;
+        rstd::rc::Rc<Vec<u8>> bytes;
+    };
+    rstd::collections::HashMap<usize, CodeImage> images_;
+    PackageStats package_stats_;
+    BuildInputs *inputs_{};
     Option<File> package_;
     String jsx_runtime_;
     Option<Script> script_root_;
     JsString script_path_;
     usize expanded_{};
 
-    auto load_package_file(JsString path) -> Result<ModuleId, ModuleLoadFailure>;
-    auto decode_package(ref<str> text, JsString path) -> Result<ModuleId, ModuleLoadFailure>;
+    auto load_package_file(JsString path, bool trusted) -> Result<ModuleId, ModuleLoadFailure>;
+    auto decode_package(slice<u8> bytes, JsString path, bool trusted)
+        -> Result<ModuleId, ModuleLoadFailure>;
     auto known_file(const JsString &path, bool json, Role role = {}) const -> Option<ModuleId> {
         for (const auto &file : files_)
             if (file.path == path && file.json == json && file.role == role)
@@ -83,6 +90,8 @@ class FileModuleLoader : private detail::ModulePaths {
         -> Result<ModuleId, ModuleLoadFailure> {
         if (auto known = known_file(path, json, role); known.is_some())
             return Ok(*known);
+        if (inputs_ && role != Role::Runtime)
+            inputs_->track(ref<Path>(path.to_utf8_lossy().as_str()));
         detail::CommonJsUnit cjs;
         if (!json) {
             Option<Diagnostic> failure;
@@ -147,7 +156,7 @@ class FileModuleLoader : private detail::ModulePaths {
         auto json = request_is_json(attributes);
         if (json.is_err())
             return Err(ModuleLoadFailure{json.unwrap_err()});
-        auto path = requested_path(referrer_path, specifier);
+        auto path = requested_path(referrer_path, specifier, inputs_);
         if (path.is_err())
             return Err(ModuleLoadFailure{path.unwrap_err()});
         return load_file(path.unwrap(), json.unwrap());
@@ -232,8 +241,16 @@ class FileModuleLoader : private detail::ModulePaths {
 
   public:
     FileModuleLoader() : FileModuleLoader(JsString{}) {}
-    explicit FileModuleLoader(JsString root, ref<str> jsx_runtime = ""_str)
-        : ModulePaths(rstd::move(root)), cjs_(root_), jsx_runtime_(String::make(jsx_runtime)) {}
+    // inputs is borrowed until detach_inputs() or destruction.
+    explicit FileModuleLoader(JsString root, ref<str> jsx_runtime = ""_str,
+                              BuildInputs *inputs = nullptr)
+        : ModulePaths(rstd::move(root)), cjs_(root_, {}, {}, false, {}, inputs), inputs_(inputs),
+          jsx_runtime_(String::make(jsx_runtime)) {}
+    void detach_inputs() {
+        cjs_.detach_inputs();
+        inputs_ = nullptr;
+    }
+    auto package_stats() const -> PackageStats { return package_stats_; }
     FileModuleLoader(const FileModuleLoader &) = delete;
     FileModuleLoader(FileModuleLoader &&) = delete;
     auto graph() const -> const ModuleGraph & { return graph_; }
@@ -281,7 +298,8 @@ class FileModuleLoader : private detail::ModulePaths {
         return Ok(root_id);
     }
     auto restore_bytecode(Runtime &, LinkedModuleGraph &, bool trusted = false) const -> usize;
-    auto load_package(slice<u8> bytes) -> Result<ModuleId, ModuleLoadFailure>;
+    // Only enable trusted for authenticated build output. Snapshots can bypass parsing.
+    auto load_package(slice<u8> bytes, bool trusted = false) -> Result<ModuleId, ModuleLoadFailure>;
     auto load_ambiguous_script(const JsString &path, const Source &source,
                                const Option<Script> &script)
         -> Result<Option<ModuleId>, ModuleLoadFailure> {
@@ -304,7 +322,7 @@ class FileModuleLoader : private detail::ModulePaths {
         rstd_try(expand());
         return Ok(Some(ModuleId(module)));
     }
-    auto load_entry(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure> {
+    auto load_entry(ref<Path> path, bool trusted = false) -> Result<ModuleId, ModuleLoadFailure> {
         if (root_.length() == usize())
             return Err(ModuleLoadFailure{host_error("file module loading is disabled"_str)});
         auto resolved = canonical(path);
@@ -317,7 +335,7 @@ class FileModuleLoader : private detail::ModulePaths {
             return Err(ModuleLoadFailure{host_error("module package is already loaded"_str)});
         }
         if (is_module_package(path))
-            return load_package_file(rstd::move(*resolved));
+            return load_package_file(rstd::move(*resolved), trusted);
         auto module = rstd_try(load_file(rstd::move(*resolved), false, {}, true));
         rstd_try(expand());
         return Ok(module);

@@ -58,6 +58,7 @@ struct BytecodeStats {
     rstd::uint64_t script_calls{};
     rstd::uint64_t resumptions{};
     rstd::uint64_t restored{};
+    rstd::uint64_t indexed{};
 };
 struct AgentOptions {
     bool can_suspend{true};
@@ -3258,6 +3259,16 @@ class Runtime {
         if (body.prepared)
             return Ok(body.retain_code());
         const auto &script = table->script();
+        if (optimized && table->indexed_) {
+            auto restored = table->indexed_->restore(script, function);
+            if (restored) {
+                body.prepare(restored.unwrap(),
+                             function.is_some() ? &script.function(*function) : nullptr);
+                if (body.code.is_some())
+                    ++bytecode_stats_.restored;
+                return Ok(body.retain_code());
+            }
+        }
         auto compiled =
             rstd_try(function.is_some() ? bytecode::compile(script, *function, optimized)
                                         : bytecode::compile_script(script, optimized));
@@ -5676,6 +5687,27 @@ class Runtime {
         if (!owns_realm(module.realm_id()) || !module.has_source_text())
             return Err(Diagnostic{DiagnosticKind::HostError, {}, "invalid bytecode module"_str});
         return restore_bytecode(module.script(), image, true, trusted, &module.bytecode_);
+    }
+    // Only use indexed images from an authenticated build. Bodies are decoded on first use.
+    auto install_trusted_module_index(LinkedModuleGraph &graph, usize index, Rc<Vec<u8>> bytes)
+        -> Result<usize, Diagnostic> {
+        if (index >= graph.size() || !bytes)
+            return Err(
+                Diagnostic{DiagnosticKind::HostError, {}, "invalid linked module index"_str});
+        auto &module = graph.records()[index].instance;
+        if (!owns_realm(module.realm_id()) || !module.has_source_text())
+            return Err(Diagnostic{DiagnosticKind::HostError, {}, "invalid bytecode module"_str});
+        auto indexed = rstd_try(bytecode::image::Indexed::open(module.script(), rstd::move(bytes)));
+        auto table = script_bytecode(module.script());
+        module.bytecode_ = table;
+        if (table->indexed_)
+            return Ok(usize());
+        auto count = indexed.offsets.len() - usize(1);
+        table->indexed_ = make_rc<bytecode::image::Indexed>(rstd::move(indexed));
+        bytecode_stats_.indexed += count.to_primitive();
+        remember_bytecode(
+            BytecodeEntry{module.script(), None(), None(), rstd::move(table), Some(true)});
+        return Ok(rstd::move(count));
     }
     auto bytecode_stats() const -> BytecodeStats {
         auto stats = bytecode_stats_;

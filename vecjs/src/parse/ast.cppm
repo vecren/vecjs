@@ -324,6 +324,7 @@ class Script {
     Rc<Storage> data_;
     explicit Script(Source source) : data_(make_rc<Storage>(rstd::move(source))) {}
     friend class Parser;
+    friend class ScriptImage;
 
   public:
     Script(const Script &) = default;
@@ -407,6 +408,11 @@ class Script {
     auto import_entries() const -> slice<ImportEntry> { return data_->import_entries.as_slice(); }
     auto export_entries() const -> slice<ExportEntry> { return data_->export_entries.as_slice(); }
 };
+
+auto serialize_script(const Script &script) -> Result<Vec<u8>, Diagnostic>;
+// Only use snapshots authenticated by the host. Checksums do not establish source equivalence.
+auto restore_trusted_script(const Source &source, slice<u8> bytes, bool module = true)
+    -> Result<Script, Diagnostic>;
 
 enum class DynamicFunctionKind { Ordinary, Generator, Async, AsyncGenerator };
 struct ParsedFunction {

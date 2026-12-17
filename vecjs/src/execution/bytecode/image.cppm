@@ -4,6 +4,7 @@ module;
 export module vecjs:execution.bytecode.image;
 import :execution.bytecode.compiler;
 import :core.object;
+import :parse.image_io;
 import rstd;
 
 using rstd::rc::Rc;
@@ -16,6 +17,7 @@ namespace image {
 
 constexpr unsigned magic = 0x43424a56; // VJBC
 constexpr unsigned format = 1;
+constexpr unsigned indexed_format = 2;
 // Bump when opcode semantics, AST numbering or compiler layout rules change.
 constexpr unsigned compiler_abi = 1;
 
@@ -24,14 +26,7 @@ auto modes(const Script &script, bool optimize) -> unsigned {
            (unsigned(script.strict()) << 2) | (unsigned(script.has_top_level_await()) << 3);
 }
 
-template <class Unit> auto fingerprint(slice<Unit> input) -> rstd::uint64_t {
-    rstd::uint64_t hash = 0xcbf29ce484222325ull;
-    for (auto unit : input) {
-        hash ^= unit.to_primitive();
-        hash *= 0x100000001b3ull;
-    }
-    return hash;
-}
+using image_io::fingerprint;
 
 auto function_at(usize index) -> Option<FunctionId> {
     if (index == usize())
@@ -39,74 +34,18 @@ auto function_at(usize index) -> Option<FunctionId> {
     return Some(FunctionId{index - usize(1)});
 }
 
-class Writer {
-    void byte(unsigned value) { bytes.push(u8(static_cast<rstd::uint8_t>(value))); }
-    void integer(unsigned value) {
-        while (value >= 128) {
-            byte((value & 127) | 128);
-            value >>= 7;
-        }
-        byte(value);
-    }
-    void index(usize value) {
-        if (value > usize(u32::MAX.to_primitive()))
-            valid = false;
-        integer(static_cast<unsigned>(value.to_primitive()));
-    }
-    void span(Span value) {
-        index(value.begin);
-        index(value.end);
-    }
-    void string(const JsString &value) {
-        index(value.length());
-        for (auto unit : value.units())
-            fixed(unit.to_primitive(), 2);
-    }
-    void constant(const Value &value) {
-        byte(static_cast<unsigned>(value.tag()));
-        switch (value.tag()) {
-        case Value::Tag::Undefined:
-        case Value::Tag::Null:
-            break;
-        case Value::Tag::Boolean:
-            byte(value.as_Boolean().value);
-            break;
-        case Value::Tag::Number:
-            fixed(f64(value.as_Number().value).to_bits().to_primitive(), 8);
-            break;
-        case Value::Tag::BigInt: {
-            auto data = value.as_BigInt().value.transfer();
-            byte(data.negative);
-            index(data.magnitude.len());
-            for (auto limb : data.magnitude.as_slice())
-                fixed(limb, 4);
-            break;
-        }
-        case Value::Tag::String:
-            string(value.as_String().value);
-            break;
-        default:
-            valid = false;
-        }
-    }
-
+class Writer : public image_io::Writer {
   public:
-    Vec<u8> bytes;
-    bool valid{true};
-
-    void fixed(rstd::uint64_t value, unsigned width) {
-        for (unsigned i = 0; i < width; ++i, value >>= 8)
-            byte(static_cast<unsigned>(value & 255));
-    }
-    void header(const Script &script, bool optimize) {
+    void header(const Script &script, bool optimize, unsigned version = format) {
         fixed(magic, 4);
-        integer(format);
+        integer(version);
         integer(compiler_abi);
         byte(modes(script, optimize));
         index(script.source().text().length());
         fixed(fingerprint(script.source().text().units()), 8);
         index(script.function_count());
     }
+    void length(usize size) { index(size); }
     void body(const Option<Assembly> &body) {
         if (body.is_none()) {
             byte(0);
@@ -154,102 +93,40 @@ class Writer {
     }
 };
 
-class Reader {
-    slice<u8> bytes_;
-    usize offset_{};
-    bool valid_{true};
-
-    auto remaining() const -> usize { return bytes_.len() - offset_; }
-    auto byte() -> unsigned {
-        if (offset_ == bytes_.len()) {
-            valid_ = false;
-            return 0;
-        }
-        return bytes_[offset_++].to_primitive();
-    }
-    auto fixed(unsigned width) -> rstd::uint64_t {
-        rstd::uint64_t result{};
-        for (unsigned i = 0; i < width; ++i)
-            result |= rstd::uint64_t(byte()) << (i * 8);
-        return result;
-    }
-    auto boolean() -> bool {
-        const auto value = byte();
-        if (value > 1)
-            valid_ = false;
-        return value == 1;
-    }
-    auto integer() -> unsigned {
-        unsigned value{};
-        for (unsigned shift = 0; shift <= 28; shift += 7) {
-            const auto next = byte();
-            if ((shift == 28 && next > 15) || (shift && next == 0)) {
-                valid_ = false;
-                return 0;
-            }
-            value |= (next & 127) << shift;
-            if (next < 128)
-                break;
-        }
-        return value;
-    }
-    auto index() -> usize { return usize(integer()); }
-    auto count(unsigned minimum_width) -> usize {
-        const auto size = index();
-        if (!valid_ || size > remaining() / usize(minimum_width)) {
-            valid_ = false;
-            return {};
-        }
-        return size;
-    }
-    auto span() -> Span { return {index(), index()}; }
-    auto string() -> JsString {
-        auto size = count(2);
-        Vec<u16> units;
-        units.reserve(size);
-        for (usize i{}; i < size; ++i)
-            units.push(u16(static_cast<rstd::uint16_t>(fixed(2))));
-        return JsString::from_units(rstd::move(units));
-    }
-    auto constant() -> Value {
-        switch (static_cast<Value::Tag>(byte())) {
-        case Value::Tag::Undefined:
-            return {};
-        case Value::Tag::Null:
-            return Value::Null();
-        case Value::Tag::Boolean:
-            return Value::Boolean(boolean());
-        case Value::Tag::Number:
-            return Value::Number(f64::from_bits(u64(fixed(8))).to_primitive());
-        case Value::Tag::BigInt: {
-            JsBigInt::Transfer data;
-            data.negative = boolean();
-            const auto size = count(4);
-            for (usize i{}; i < size; ++i)
-                data.magnitude.push(static_cast<rstd::uint32_t>(fixed(4)));
-            if (size == usize() ? data.negative : data.magnitude[size - usize(1)] == 0) {
-                valid_ = false;
-                return {};
-            }
-            return Value::BigInt(JsBigInt::from_transfer(rstd::move(data)));
-        }
-        case Value::Tag::String:
-            return Value::String(string());
-        default:
-            valid_ = false;
-            return {};
-        }
-    }
-
+class Reader : public image_io::Reader {
   public:
-    explicit Reader(slice<u8> bytes) : bytes_(bytes) {}
+    using image_io::Reader::Reader;
+    using image_io::Reader::remaining;
+    bool indexed{};
     auto header(const Script &script, bool optimize) -> bool {
-        if (fixed(4) != magic || integer() != format || integer() != compiler_abi ||
+        if (fixed(4) != magic)
+            return false;
+        auto version = integer();
+        indexed = version == indexed_format;
+        if ((!indexed && version != format) || integer() != compiler_abi ||
             byte() != modes(script, optimize) || index() != script.source().text().length() ||
             fixed(8) != fingerprint(script.source().text().units()) ||
             index() != script.function_count() || !valid_)
             return false;
         return remaining() > script.function_count();
+    }
+    auto directory(const Script &script, usize size) -> Result<Vec<usize>, Diagnostic> {
+        auto fail = [&] { return invalid(script.source(), {}, "invalid bytecode index"_str); };
+        auto offsets = Vec<usize>::with_capacity(script.function_count() + usize(2));
+        usize total{};
+        for (usize i{}; i <= script.function_count(); ++i) {
+            auto length = index();
+            if (!valid_ || length == usize() || length > size - total)
+                return Err(fail());
+            offsets.push(usize(total));
+            total += length;
+        }
+        if (total != remaining())
+            return Err(fail());
+        offsets.push(usize(total));
+        for (usize i{}; i < offsets.len(); ++i)
+            offsets[i] += size - total;
+        return Ok(rstd::move(offsets));
     }
     auto matches(const Option<Assembly> &body) -> bool {
         Writer candidate;
@@ -261,8 +138,6 @@ class Reader {
                 return false;
         return true;
     }
-    auto valid() const -> bool { return valid_; }
-    auto done() const -> bool { return valid_ && remaining() == usize(); }
     auto body() -> Option<Assembly> {
         const auto flags = byte();
         if (flags == 0)
@@ -308,24 +183,51 @@ class Reader {
 
 using Bodies = Vec<Option<Rc<Code>>>;
 
+struct Indexed {
+    Rc<Vec<u8>> bytes;
+    Vec<usize> offsets;
+
+    static auto open(const Script &script, Rc<Vec<u8>> bytes) -> Result<Indexed, Diagnostic> {
+        auto payload = image_io::checked_payload(bytes->as_slice());
+        if (!payload)
+            return Err(invalid(script.source(), {}, "bytecode checksum mismatch"_str));
+        Reader reader(*payload);
+        if (!reader.header(script, true) || !reader.indexed)
+            return Err(invalid(script.source(), {}, "incompatible bytecode image"_str));
+        auto offsets = rstd_try(reader.directory(script, payload->len()));
+        return Ok(Indexed{rstd::move(bytes), rstd::move(offsets)});
+    }
+    auto restore(const Script &script, Option<FunctionId> function) const
+        -> Result<Option<Rc<Code>>, Diagnostic> {
+        auto i = function.is_some() ? function->index + usize(1) : usize();
+        auto start = offsets[i];
+        Reader reader(bytes->as_slice().subslice(start, offsets[i + usize(1)] - start));
+        auto body = reader.body();
+        if (!reader.done())
+            return Err(invalid(script.source(), {}, "invalid bytecode body"_str));
+        return BodyCompiler::assemble(script, function, true, rstd::move(body));
+    }
+};
+
 auto load(const Script &script, slice<u8> bytes, bool optimize, bool trusted)
     -> Result<Bodies, Diagnostic> {
     if (bytes.len() < usize(8))
         return Err(invalid(script.source(), {}, "truncated bytecode image"_str));
-    const auto size = bytes.len() - usize(8);
-    auto payload = slice<u8>::from_raw_parts(bytes.as_raw_ptr(), size);
-    auto checksum = fingerprint(payload);
-    for (unsigned i = 0; i < 8; ++i, checksum >>= 8)
-        if (bytes[size + usize(i)].to_primitive() != (checksum & 255))
-            return Err(invalid(script.source(), {}, "bytecode checksum mismatch"_str));
-    Reader reader(payload);
+    auto payload = image_io::checked_payload(bytes);
+    if (!payload)
+        return Err(invalid(script.source(), {}, "bytecode checksum mismatch"_str));
+    Reader reader(*payload);
     if (!reader.header(script, optimize))
         return Err(invalid(script.source(), {}, "incompatible bytecode image"_str));
+    Vec<usize> offsets;
+    if (reader.indexed)
+        offsets = rstd_try(reader.directory(script, payload->len()));
     Bodies bodies;
     for (usize i{}; i <= script.function_count(); ++i) {
         const auto function = function_at(i);
         auto body = trusted ? reader.body() : BodyCompiler::lower(script, function, optimize);
-        if (!reader.valid() || (!trusted && !reader.matches(body)))
+        if (!reader.valid() || (!trusted && !reader.matches(body)) ||
+            (reader.indexed && payload->len() - reader.remaining() != offsets[i + usize(1)]))
             return Err(invalid(script.source(), {}, "invalid bytecode body"_str));
         auto compiled =
             rstd_try(BodyCompiler::assemble(script, function, optimize, rstd::move(body)));
@@ -340,6 +242,22 @@ auto load(const Script &script, slice<u8> bytes, bool optimize, bool trusted)
 } // namespace vecjs::bytecode
 
 export namespace vecjs::bytecode {
+
+auto serialize_indexed(const Script &script) -> Result<Vec<u8>, Diagnostic> {
+    image::Writer output;
+    output.header(script, true, image::indexed_format);
+    image::Writer bodies;
+    for (usize i{}; i <= script.function_count(); ++i) {
+        auto start = bodies.bytes.len();
+        bodies.body(BodyCompiler::lower(script, image::function_at(i), true));
+        output.length(bodies.bytes.len() - start);
+        if (!output.valid || !bodies.valid)
+            return Err(invalid(script.source(), {}, "bytecode body cannot be serialized"_str));
+    }
+    output.bytes.extend_from_slice(bodies.bytes.as_slice());
+    output.fixed(image::fingerprint(output.bytes.as_slice()), 8);
+    return Ok(rstd::move(output.bytes));
+}
 
 auto serialize(const Script &script, bool optimize = true) -> Result<Vec<u8>, Diagnostic> {
     image::Writer output;

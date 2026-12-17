@@ -24,6 +24,8 @@ constexpr usize max_name{4096};
 constexpr usize max_requests{65536};
 constexpr usize max_code{4 * 1024 * 1024};
 constexpr usize max_package{64 * 1024 * 1024};
+constexpr auto snapshot_magic = "VJS2"_bytes;
+constexpr usize header_bytes{8};
 
 auto index_value(usize index) -> Json {
     return Json::Number(rstd::json::Number::from_u64(u64(index.to_primitive())));
@@ -82,6 +84,7 @@ class PackageBuilder : private detail::ModulePaths {
     };
 
     BuildOptions options_;
+    Vec<u8> *payload_{};
     detail::CommonJsCompiler cjs_;
     ModuleGraph graph_;
     Vec<File> files_;
@@ -101,7 +104,7 @@ class PackageBuilder : private detail::ModulePaths {
     auto resolve(const JsString &from, const JsString &specifier) const
         -> Result<JsString, String> {
         if (!options_.resolver.resolve) {
-            auto target = requested_path(from, specifier);
+            auto target = requested_path(from, specifier, options_.inputs);
             if (!target)
                 return Err(String::make(target.unwrap_err().message));
             return Ok(target.unwrap());
@@ -203,7 +206,11 @@ class PackageBuilder : private detail::ModulePaths {
         if (unit.code.len() > max_code || unit.code.len() > max_package - bytes_)
             return Err(rstd::format("{}: module package size limit exceeded", logical));
         bytes_ += unit.code.len();
-        if (options_.precompile && !unit.json) {
+        if (payload_) {
+            record["sourceBytes"_str] = index_value(unit.code.len());
+            payload_->extend_from_slice(unit.code.as_str().as_bytes());
+        }
+        if ((payload_ || options_.precompile) && !unit.json) {
             auto script = graph_.script(unit.id).unwrap();
             auto generated = JsString::from_utf8(unit.code.as_str());
             // Persist offsets and function ids from the exact JavaScript the loader will parse.
@@ -214,21 +221,37 @@ class PackageBuilder : private detail::ModulePaths {
                     return Err(diagnostic(source, parsed.unwrap_err()));
                 script = parsed.unwrap();
             }
-            auto image = bytecode::serialize(script);
+            auto image =
+                payload_ ? bytecode::serialize_indexed(script) : bytecode::serialize(script);
             if (!image)
                 return Err(diagnostic(script.source(), image.unwrap_err()));
-            auto encoded = licrypto::base64_encode(image->as_slice());
-            if (encoded.len() > max_package - bytes_)
-                return Err("module package size limit exceeded"_Str);
-            bytes_ += encoded.len();
-            record["bytecode"_str] = Json::String(rstd::move(encoded));
+            if (payload_) {
+                auto syntax = serialize_script(script);
+                if (!syntax)
+                    return Err(diagnostic(script.source(), syntax.unwrap_err()));
+                if (syntax->len() > max_package - bytes_ ||
+                    image->len() > max_package - bytes_ - syntax->len())
+                    return Err("module package size limit exceeded"_Str);
+                bytes_ += syntax->len() + image->len();
+                record["scriptBytes"_str] = index_value(syntax->len());
+                record["bytecodeBytes"_str] = index_value(image->len());
+                payload_->extend_from_slice(syntax->as_slice());
+                payload_->extend_from_slice(image->as_slice());
+            } else {
+                auto encoded = licrypto::base64_encode(image->as_slice());
+                if (encoded.len() > max_package - bytes_)
+                    return Err("module package size limit exceeded"_Str);
+                bytes_ += encoded.len();
+                record["bytecode"_str] = Json::String(rstd::move(encoded));
+            }
         }
         if (unit.role == detail::CommonJsRole::Factory)
             logical.push_str(".factory.js"_str);
         if (logical.len() > max_name)
             return Err("module name exceeds package limit"_Str);
         record["name"_str] = Json::String(rstd::move(logical));
-        record["source"_str] = Json::String(rstd::move(unit.code));
+        if (!payload_)
+            record["source"_str] = Json::String(rstd::move(unit.code));
         return Ok(rstd::empty{});
     }
 
@@ -315,8 +338,8 @@ class PackageBuilder : private detail::ModulePaths {
     }
 
   public:
-    PackageBuilder(JsString root, BuildOptions options)
-        : ModulePaths(rstd::move(root)), options_(options),
+    PackageBuilder(JsString root, BuildOptions options, Vec<u8> *payload = nullptr)
+        : ModulePaths(rstd::move(root)), options_(options), payload_(payload),
           cjs_(root_, options.resolver, options.external, true, options.require_targets,
                options.inputs) {}
 
@@ -342,11 +365,12 @@ class PackageBuilder : private detail::ModulePaths {
             rstd_try(emit(i, modules[i]));
         Json package;
         package["format"_str] = Json::String("vecjs"_Str);
-        package["version"_str] = index_value(usize(1));
+        package["version"_str] = index_value(usize(payload_ ? 2 : 1));
         package["entry"_str] = index_value(first);
         package["modules"_str] = Json::Array(rstd::move(modules));
         auto output = rstd::json::to_string(package);
-        if (output.len() > max_package)
+        if (output.len() > max_package ||
+            (payload_ && payload_->len() > max_package - output.len()))
             return Err("module package size limit exceeded"_Str);
         return Ok(rstd::move(output));
     }
@@ -365,26 +389,69 @@ auto build_package(ref<Path> entry, ref<Path> root, BuildOptions options)
     return PackageBuilder(rstd::move(*directory), options).build(entry);
 }
 
-auto FileModuleLoader::load_package_file(JsString path) -> Result<ModuleId, ModuleLoadFailure> {
+auto build_snapshot(ref<Path> entry, ref<Path> root, BuildOptions options)
+    -> Result<Vec<u8>, String> {
+    auto directory = FileModuleLoader::canonical_directory(root);
+    if (!directory)
+        return Err("invalid module root"_Str);
+    Vec<u8> bytes;
+    bytes.extend_from_slice(snapshot_magic);
+    for (unsigned i = 0; i < 4; ++i)
+        bytes.push(u8{});
+    auto manifest = rstd_try(PackageBuilder(rstd::move(*directory), options, &bytes).build(entry));
+    // The little-endian manifest offset lets the builder append binary sections in one pass.
+    auto offset = bytes.len().to_primitive();
+    for (unsigned i = 0; i < 4; ++i)
+        bytes[usize(4 + i)] = u8((offset >> (8 * i)) & 255);
+    bytes.extend_from_slice(manifest.as_str().as_bytes());
+    return Ok(rstd::move(bytes));
+}
+
+auto FileModuleLoader::load_package_file(JsString path, bool trusted)
+    -> Result<ModuleId, ModuleLoadFailure> {
     auto name = path.to_utf8_lossy();
-    auto file = detail::read_utf8(ref<Path>(name.as_str()), max_package);
+    if (inputs_)
+        inputs_->track(ref<Path>(name.as_str()));
+    auto file = detail::read_bytes(ref<Path>(name.as_str()), max_package);
     if (!file)
         return Err(ModuleLoadFailure{host_error("module package could not be read"_str)});
-    return decode_package(file->as_str(), rstd::move(path));
+    return decode_package(file->as_slice(), rstd::move(path), trusted);
 }
 
-auto FileModuleLoader::load_package(slice<u8> bytes) -> Result<ModuleId, ModuleLoadFailure> {
-    if (bytes.len() > max_package)
-        return Err(ModuleLoadFailure{host_error("module package size limit exceeded"_str)});
-    auto text = rstd::str_::from_utf8(bytes);
-    if (!text)
-        return Err(ModuleLoadFailure{host_error("module package must be valid UTF-8"_str)});
-    return decode_package(*text, {});
+auto FileModuleLoader::load_package(slice<u8> bytes, bool trusted)
+    -> Result<ModuleId, ModuleLoadFailure> {
+    return decode_package(bytes, {}, trusted);
 }
 
-auto FileModuleLoader::decode_package(ref<str> text, JsString path)
+auto FileModuleLoader::decode_package(slice<u8> bytes, JsString path, bool trusted)
     -> Result<ModuleId, ModuleLoadFailure> {
     auto fail = [](ref<str> message) { return ModuleLoadFailure{host_error(message)}; };
+    if (bytes.len() > max_package)
+        return Err(fail("module package size limit exceeded"_str));
+    const bool snapshot =
+        bytes.len() >= header_bytes && bytes.subslice(usize(), usize(4)) == snapshot_magic;
+    slice<u8> payload{};
+    if (snapshot) {
+        unsigned start{};
+        for (unsigned i = 0; i < 4; ++i)
+            start |= static_cast<unsigned>(bytes[usize(4 + i)].to_primitive()) << (8 * i);
+        auto offset = usize(start);
+        if (offset < header_bytes || offset > bytes.len())
+            return Err(fail("invalid module package manifest offset"_str));
+        payload = bytes.subslice(header_bytes, offset - header_bytes);
+        bytes = bytes.subslice(offset, bytes.len() - offset);
+    }
+    auto manifest = rstd::str_::from_utf8(bytes);
+    if (!manifest)
+        return Err(fail("module package must be valid UTF-8"_str));
+    auto section = [&](const Json &length) -> Result<slice<u8>, ModuleLoadFailure> {
+        auto size = index_in(length, payload.len() + usize(1));
+        if (!size)
+            return Err(fail("invalid module package section"_str));
+        auto data = payload.subslice(usize(), *size);
+        payload = payload.subslice(*size, payload.len() - *size);
+        return Ok(data);
+    };
     if (package_)
         return Err(fail("module package is already loaded"_str));
     if (script_root_)
@@ -394,12 +461,13 @@ auto FileModuleLoader::decode_package(ref<str> text, JsString path)
             return Err(fail("module package needs a fresh loader"_str));
     rstd_try(expand());
     auto parsed = rstd::json::from_str(
-        text,
+        *manifest,
         {.reject_duplicate_keys = true, .reject_integer_overflow = true, .max_depth = usize(8)});
     if (!parsed)
         return Err(fail("invalid module package JSON"_str));
     const auto &package = *parsed;
-    if (!(package["format"_str] == "vecjs"_str) || package["version"_str].as_u64() != Some(u64(1)))
+    if (!(package["format"_str] == "vecjs"_str) ||
+        package["version"_str].as_u64() != Some(u64(snapshot ? 2 : 1)))
         return Err(fail("unsupported module package format or version"_str));
     auto records = package["modules"_str].as_array();
     if (!records || (*records)->len() > max_modules)
@@ -409,36 +477,68 @@ auto FileModuleLoader::decode_package(ref<str> text, JsString path)
         return Err(fail("invalid module package entry"_str));
 
     // Register every source before connecting edges so cycles keep standard ESM semantics.
-    rstd::collections::HashMap<usize, String> images;
+    rstd::collections::HashMap<usize, CodeImage> images;
+    PackageStats stats;
     auto ids = Vec<ModuleId>::with_capacity((*records)->len());
     for (const auto &record : **records) {
         auto name = record["name"_str].as_str();
         auto source = record["source"_str].as_str();
+        if (snapshot) {
+            auto contents = rstd_try(section(record["sourceBytes"_str]));
+            auto utf8 = rstd::str_::from_utf8(contents);
+            if (!utf8 || source || record.get("bytecode"_str))
+                return Err(fail("invalid module snapshot source"_str));
+            source = Some(*utf8);
+        }
         if (!name || name->is_empty() || name->len() > max_name ||
             !ref<Path>(*name).is_safe_relative() || !source || source->len() > max_code)
             return Err(fail("invalid module package source"_str));
         Source text(JsString::from_utf8(*source), String::make(*name));
         if (record["type"_str] == "json"_str) {
-            if (record.get("imports"_str) || record.get("jsonImports"_str))
+            if (record.get("imports"_str) || record.get("jsonImports"_str) ||
+                (snapshot && (record.get("scriptBytes"_str) || record.get("bytecodeBytes"_str))))
                 return Err(fail("JSON module cannot have requests"_str));
             auto added = graph_.add_json(text);
             if (!added)
                 return Err(ModuleLoadFailure{added.unwrap_err()});
             ids.push(added.unwrap());
         } else if (record["type"_str] == "js"_str) {
-            auto script = parse_module(rstd::move(text));
+            slice<u8> syntax{}, code{};
+            if (snapshot) {
+                syntax = rstd_try(section(record["scriptBytes"_str]));
+                code = rstd_try(section(record["bytecodeBytes"_str]));
+            }
+            auto load = [&]() -> Result<Script, Diagnostic> {
+                if (trusted && !syntax.is_empty()) {
+                    auto restored = restore_trusted_script(text, syntax);
+                    if (restored) {
+                        ++stats.restored_scripts;
+                        return restored;
+                    }
+                }
+                ++stats.parsed_scripts;
+                return parse_module(rstd::move(text));
+            };
+            auto script = load();
             if (!script)
                 return Err(ModuleLoadFailure{script.unwrap_err()});
             if (auto error = dynamic_import_error(*script))
                 return Err(ModuleLoadFailure{rstd::move(*error)});
             auto id = graph_.add(script.unwrap()).unwrap();
             ids.push(ModuleId(id));
-            if (auto encoded = record["bytecode"_str].as_str())
-                (void)images.insert(usize(id.index), String::make(*encoded));
+            if (!code.is_empty()) {
+                Vec<u8> owned;
+                owned.extend_from_slice(code);
+                (void)images.insert(usize(id.index),
+                                    CodeImage{{}, rstd::rc::make_rc<Vec<u8>>(rstd::move(owned))});
+            } else if (auto encoded = record["bytecode"_str].as_str())
+                (void)images.insert(usize(id.index), CodeImage{String::make(*encoded), {}});
         } else {
             return Err(fail("invalid module package source type"_str));
         }
     }
+    if (!payload.is_empty())
+        return Err(fail("unexpected trailing module data"_str));
     if (graph_.is_json(ids[*entry]).unwrap())
         return Err(fail("module package entry must be JavaScript"_str));
 
@@ -493,6 +593,7 @@ auto FileModuleLoader::decode_package(ref<str> text, JsString path)
                 return Err(ModuleLoadFailure{connected.unwrap_err()});
         }
     }
+    package_stats_ = stats;
     images_ = rstd::move(images);
     package_ = Some(File{rstd::move(path), ids[*entry], false});
     return Ok(ModuleId(ids[*entry]));
@@ -510,10 +611,25 @@ auto FileModuleLoader::restore_bytecode(Runtime &runtime, LinkedModuleGraph &gra
         auto image = images_.get(id.index);
         if (!image)
             continue;
-        auto bytes = licrypto::base64_decode((**image).as_str());
-        if (!bytes)
+        const auto &stored = (**image).bytes;
+        if (trusted && stored) {
+            auto installed = runtime.install_trusted_module_index(graph, i, stored);
+            if (installed)
+                restored += *installed;
             continue;
-        auto result = runtime.install_module_bytecode(graph, i, bytes->as_slice(), trusted);
+        }
+        slice<u8> bytes{};
+        Vec<u8> decoded;
+        if (stored)
+            bytes = stored->as_slice();
+        else {
+            auto data = licrypto::base64_decode((**image).encoded.as_str());
+            if (!data)
+                continue;
+            decoded = data.unwrap();
+            bytes = decoded.as_slice();
+        }
+        auto result = runtime.install_module_bytecode(graph, i, bytes, trusted);
         if (result)
             restored += *result;
     }

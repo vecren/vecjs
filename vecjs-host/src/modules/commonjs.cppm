@@ -61,6 +61,7 @@ class CommonJsCompiler {
         : root_(rstd::move(root)), resolver_(resolver), external_(external), portable_(portable),
           targets_(targets), inputs_(inputs) {}
     void register_builtin(const JsString &specifier) { builtins_.push(JsString(specifier)); }
+    void detach_inputs() { inputs_ = nullptr; }
     void enable_dynamic_host() { dynamic_host_ = true; }
     auto prepare_entry(const JsString &path, const Source &source, const Option<Script> &script,
                        Option<Diagnostic> &failure) -> Result<CommonJsUnit, String>;

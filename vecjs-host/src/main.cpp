@@ -93,10 +93,10 @@ static bool overwrites_entry(ref<Path> entry, ref<Path> output) {
     return true;
 }
 
-static int write_output(Option<ref<Path>> output, ref<str> contents) {
+static int write_output(Option<ref<Path>> output, slice<u8> contents) {
     if (!output) {
         auto stream = rstd::io::stdout();
-        auto written = rstd::io::write_all(stream, contents.as_bytes());
+        auto written = rstd::io::write_all(stream, contents);
         if (written.is_err()) {
             rstd::io::eprintln("could not write output: {}", written.unwrap_err());
             return 74;
@@ -104,7 +104,7 @@ static int write_output(Option<ref<Path>> output, ref<str> contents) {
         return 0;
     }
     auto path = *output;
-    auto written = rstd::fs::write_atomic_if_changed(path, contents.as_bytes());
+    auto written = rstd::fs::write_atomic_if_changed(path, contents);
     if (written.is_err()) {
         rstd::io::eprintln("{}: {}", path, written.unwrap_err());
         return 74;
@@ -115,7 +115,7 @@ static int write_output(Option<ref<Path>> output, ref<str> contents) {
 static int write_transform(ref<Path> entry, Option<ref<Path>> output, TransformedModule module) {
     auto code = module.code.to_utf8_lossy();
     if (!module.sourcemap)
-        return write_output(output, code.as_str());
+        return write_output(output, code.as_str().as_bytes());
     auto sourcemap = host::source_map_json(module.sourcemap.unwrap());
     code.push_str("\n//# sourceMappingURL="_str);
     if (output) {
@@ -126,7 +126,7 @@ static int write_transform(ref<Path> entry, Option<ref<Path>> output, Transforme
         auto path = ref<Path>(map.as_str());
         if (overwrites_entry(entry, path))
             return 64;
-        if (auto result = write_output(Some(path), sourcemap.as_str()))
+        if (auto result = write_output(Some(path), sourcemap.as_str().as_bytes()))
             return result;
         auto filename = path.file_name().unwrap().to_str().unwrap();
         constexpr auto hex = "0123456789ABCDEF"_bytes;
@@ -146,7 +146,7 @@ static int write_transform(ref<Path> entry, Option<ref<Path>> output, Transforme
         code.push_str(licrypto::base64_encode(sourcemap.as_str()).as_str());
     }
     code.push_ascii('\n');
-    return write_output(output, code.as_str());
+    return write_output(output, code.as_str().as_bytes());
 }
 
 static int compile_entry(Vec<OsString> args, bool package, bool watch) {
@@ -186,6 +186,10 @@ static int compile_entry(Vec<OsString> args, bool package, bool watch) {
                 Arg<bool>::flag("watch"_str)
                     .long_name("watch"_str)
                     .help("Rebuild the output package on input changes without executing it"_str));
+        command.add_arg(
+            Arg<bool>::flag("snapshot"_str)
+                .long_name("snapshot"_str)
+                .help("Build a binary .vjs with Script metadata, bytecode and source"_str));
         command.add_arg(Arg<bool>::flag("precompile"_str)
                             .long_name("precompile"_str)
                             .help("Include portable bytecode caches in the package"_str));
@@ -261,7 +265,8 @@ static int compile_entry(Vec<OsString> args, bool package, bool watch) {
         while (auto value = values->next())
             targets.push(JsString::from_utf8((**value).as_str()));
     auto path = matches.get_one(*pnp_key).unwrap();
-    auto build = [&](host::BuildInputs *inputs) -> Result<String, String> {
+    const bool snapshot = matches.contains("snapshot"_str);
+    auto build = [&](host::BuildInputs *inputs) -> Result<Vec<u8>, String> {
         host::BuildOptions options{.jsx_runtime = factory,
                                    .external = external.as_slice(),
                                    .minify = minify,
@@ -281,7 +286,12 @@ static int compile_entry(Vec<OsString> args, bool package, bool watch) {
             resolver = Some(pnp.unwrap());
             options.resolver = resolver->resolver();
         }
-        return host::build_package(entry, root, options);
+        if (snapshot)
+            return host::build_snapshot(entry, root, options);
+        auto built = host::build_package(entry, root, options);
+        if (!built)
+            return Err(built.unwrap_err());
+        return Ok(built.unwrap().into_bytes());
     };
     host::HotSession session;
     String last_error;
@@ -300,19 +310,18 @@ static int compile_entry(Vec<OsString> args, bool package, bool watch) {
             continue;
         }
         if (!watching)
-            return write_output(output, built->as_str());
+            return write_output(output, built->as_slice());
         if (output && inputs.contains(*output)) {
             rstd::io::eprintln("refusing to overwrite a build input {}", *output);
             return 64;
         }
         last_error = {};
-        auto update =
-            watch ? session.update(built->as_str().as_bytes()) : Result<bool, String>(Ok(true));
+        auto update = watch ? session.update(built->as_slice()) : Result<bool, String>(Ok(true));
         if (!update)
             rstd::io::eprintln("update rejected: {}", update.unwrap_err());
         else if (*update) {
             if (output)
-                if (auto error = write_output(output, built->as_str()))
+                if (auto error = write_output(output, built->as_slice()))
                     return error;
             if (watch)
                 rstd::io::eprintln("vecjs watch: revision {}", session.revision());
@@ -343,6 +352,10 @@ int main(int argc, char **argv) {
     command.add_arg(Arg<bool>::flag("check"_str).long_name("check"_str).help("Check syntax"_str));
     command.add_arg(
         Arg<bool>::flag("module"_str).long_name("module"_str).help("Run as a module"_str));
+    command.add_arg(
+        Arg<bool>::flag("trust-snapshot"_str)
+            .long_name("trust-snapshot"_str)
+            .help("Restore Script and bytecode only from authenticated .vjs build output"_str));
     command.add_arg(
         Arg<bool>::flag("trust-bytecode"_str)
             .long_name("trust-bytecode"_str)
@@ -388,6 +401,7 @@ int main(int argc, char **argv) {
     auto input_source = matches.get_one(source_key).unwrap();
     auto file_path = matches.get_one(file_key).unwrap();
     auto inline_source = input_source.is_some();
+    const bool trust_snapshot = matches.contains("trust-snapshot"_str);
     const bool package = file_path && host::is_module_package(ref<Path>((**file_path).as_os_str()));
     auto format = host::EntryFormat::Script;
     if (file_path && !package) {
@@ -466,8 +480,9 @@ int main(int argc, char **argv) {
     }
     if (module || load_entry || detected) {
         auto loaded = detected ? Result<ModuleId, host::ModuleLoadFailure>(Ok(ModuleId(*detected)))
-                      : load_entry ? loader.load_entry(ref<Path>((**file_path).as_os_str()))
-                                   : loader.load(rstd::move(*path), Script(*script));
+                      : load_entry
+                          ? loader.load_entry(ref<Path>((**file_path).as_os_str()), trust_snapshot)
+                          : loader.load(rstd::move(*path), Script(*script));
         if (loaded.is_err())
             return loaded.unwrap_err().report(source);
         if (check)
@@ -476,7 +491,8 @@ int main(int argc, char **argv) {
         if (graph.is_err())
             return report(source, graph.unwrap_err());
         if (options.bytecode && options.optimize_bytecode && package)
-            loader.restore_bytecode(runtime, *graph, matches.contains("trust-bytecode"_str));
+            loader.restore_bytecode(runtime, *graph,
+                                    trust_snapshot || matches.contains("trust-bytecode"_str));
         auto registered = imports.add_graph(graph.unwrap());
         if (registered.is_err())
             return report(source, registered.unwrap_err());
@@ -521,9 +537,15 @@ int main(int argc, char **argv) {
                 source, {DiagnosticKind::HostError, {}, "module evaluation did not complete"_str});
     }
     if (matches.contains("bytecode-stats"_str)) {
+        if (package) {
+            auto loaded = loader.package_stats();
+            rstd::io::eprintln("scripts restored={} parsed={}", loaded.restored_scripts,
+                               loaded.parsed_scripts);
+        }
         auto stats = runtime.bytecode_stats();
-        rstd::io::eprintln("bytecode restored={} compiled={} calls={}", u64(stats.restored),
-                           u64(stats.compiled), u64(stats.calls));
+        rstd::io::eprintln("bytecode restored={} compiled={} calls={} indexed={}",
+                           u64(stats.restored), u64(stats.compiled), u64(stats.calls),
+                           u64(stats.indexed));
     }
     auto output = rstd::io::stdout();
     display(output, result_value.is_some() ? result_value->value() : Value{});

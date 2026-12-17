@@ -8,6 +8,7 @@ export import :core.function.native_closure;
 export import :core.function.host;
 export import :execution.realm.id;
 import :execution.bytecode.code;
+import :execution.bytecode.image;
 import rstd;
 
 using rstd::rc::make_rc;
@@ -64,6 +65,7 @@ class ScriptBytecode {
     };
 
     Script script_;
+    mutable Rc<bytecode::image::Indexed> indexed_;
     mutable Vec<Modes> functions_;
     mutable Modes top_level_;
 
