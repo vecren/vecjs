@@ -572,7 +572,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     if (first.abrupt())
         return Ok(rstd::move(first));
     auto position = first.value()->as_Number().value;
-    if (function == NativeFunction::StringSlice || function == NativeFunction::StringSubstring) {
+    if (function == NativeFunction::StringSlice || function == NativeFunction::StringSubstring ||
+        function == NativeFunction::StringSubstr) {
         double end = count;
         if (!argument(args, 1).is_Undefined()) {
             auto last = rstd_try(coercion::to_integer(context, argument(args, 1), span));
@@ -583,6 +584,10 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         if (function == NativeFunction::StringSubstring)
             return normal(Value::String(substring(value, position, end)));
         auto start = clamp_index(position < 0 ? count + position : position, count);
+        if (function == NativeFunction::StringSubstr) {
+            auto finish = clamp_index(start.to_primitive() + (end > 0 ? end : 0), count);
+            return normal(Value::String(value.substring(start, finish)));
+        }
         auto finish = clamp_index(end < 0 ? count + end : end, count);
         if (finish < start)
             return normal(Value::String(JsString{}));
@@ -617,6 +622,7 @@ template <class Context> void initialize(Context &context, ObjectId prototype) {
     method(context, prototype, NativeFunction::StringSlice, "slice"_str, 2);
     method(context, prototype, NativeFunction::StringStartsWith, "startsWith"_str, 1);
     method(context, prototype, NativeFunction::StringSubstring, "substring"_str, 2);
+    method(context, prototype, NativeFunction::StringSubstr, "substr"_str, 2);
     method(context, prototype, NativeFunction::StringSearch, "search"_str, 1);
     method(context, prototype, NativeFunction::StringMatch, "match"_str, 1);
     method(context, prototype, NativeFunction::StringReplace, "replace"_str, 2);

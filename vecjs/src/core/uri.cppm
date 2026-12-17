@@ -33,6 +33,25 @@ inline void append_octet(Vec<u16> &out, unsigned byte) {
 }
 } // namespace vecjs::uri
 export namespace vecjs::uri {
+inline auto escape(const JsString &input) -> JsString {
+    constexpr char hex[] = "0123456789ABCDEF";
+    Vec<u16> out;
+    for (auto unit : input.units()) {
+        unsigned c = unit.to_primitive();
+        if (rstd::try_from<u8>(c).ok().is_some_and(is_alnum) ||
+            c == '@' || c == '*' || c == '_' || c == '+' || c == '-' || c == '.' || c == '/')
+            out.push(u16(c));
+        else if (c <= 255)
+            append_octet(out, c);
+        else {
+            out.push(u16('%'));
+            out.push(u16('u'));
+            for (int shift = 12; shift >= 0; shift -= 4)
+                out.push(u16(hex[(c >> shift) & 15]));
+        }
+    }
+    return JsString::from_units(rstd::move(out));
+}
 inline auto encode(const JsString &input, bool component) -> Result<JsString, Error> {
     const auto units = input.units();
     Vec<u16> out;
