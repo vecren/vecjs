@@ -61,6 +61,7 @@ struct BytecodeStats {
     rstd::uint64_t resumptions{};
     rstd::uint64_t restored{};
     rstd::uint64_t indexed{};
+    rstd::uint64_t steps{};
 };
 struct AgentOptions {
     bool can_suspend{true};
@@ -5728,6 +5729,7 @@ class Runtime {
         auto stats = bytecode_stats_;
         // Completed budgets are already included. Each instruction consumes exactly one step.
         const auto used = options_.max_steps - remaining_steps_ - paused_steps_;
+        stats.steps += used;
         stats.instructions += used - non_instruction_steps_;
         return stats;
     }
