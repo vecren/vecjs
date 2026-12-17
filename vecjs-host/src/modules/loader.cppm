@@ -56,7 +56,8 @@ class FileModuleLoader : private detail::ModulePaths {
     JsString script_path_;
     usize expanded_{};
 
-    auto load_package(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure>;
+    auto load_package_file(JsString path) -> Result<ModuleId, ModuleLoadFailure>;
+    auto decode_package(ref<str> text, JsString path) -> Result<ModuleId, ModuleLoadFailure>;
     auto known_file(const JsString &path, bool json) const -> Option<ModuleId> {
         for (const auto &file : files_)
             if (file.path == path && file.json == json)
@@ -101,6 +102,8 @@ class FileModuleLoader : private detail::ModulePaths {
         if (builtin(referrer_path).is_some())
             return Err(ModuleLoadFailure{
                 host_error("builtin modules may only import registered modules"_str)});
+        if (root_.length() == usize())
+            return Err(ModuleLoadFailure{host_error("file module loading is disabled"_str)});
         auto json = request_is_json(attributes);
         if (json.is_err())
             return Err(ModuleLoadFailure{json.unwrap_err()});
@@ -168,6 +171,7 @@ class FileModuleLoader : private detail::ModulePaths {
     }
 
   public:
+    FileModuleLoader() : FileModuleLoader(JsString{}) {}
     explicit FileModuleLoader(JsString root, ref<str> jsx_runtime = ""_str)
         : ModulePaths(rstd::move(root)), jsx_runtime_(String::make(jsx_runtime)) {}
     FileModuleLoader(const FileModuleLoader &) = delete;
@@ -201,7 +205,7 @@ class FileModuleLoader : private detail::ModulePaths {
     auto load(JsString root_path, Script script) -> Result<ModuleId, ModuleLoadFailure> {
         if (package_)
             return Err(ModuleLoadFailure{host_error("module package is already loaded"_str)});
-        if (!inside_root(root_path))
+        if (root_.length() == usize() || !inside_root(root_path))
             return Err(
                 ModuleLoadFailure{host_error("entry module is outside the module root"_str)});
         if (auto known = known_file(root_path, false); known.is_some())
@@ -214,7 +218,10 @@ class FileModuleLoader : private detail::ModulePaths {
         rstd_try(expand());
         return Ok(root_id);
     }
+    auto load_package(slice<u8> bytes) -> Result<ModuleId, ModuleLoadFailure>;
     auto load_entry(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure> {
+        if (root_.length() == usize())
+            return Err(ModuleLoadFailure{host_error("file module loading is disabled"_str)});
         auto resolved = canonical(path);
         if (resolved.is_none() || !inside_root(*resolved))
             return Err(
@@ -224,20 +231,8 @@ class FileModuleLoader : private detail::ModulePaths {
                 return Ok(ModuleId(package_->id));
             return Err(ModuleLoadFailure{host_error("module package is already loaded"_str)});
         }
-        if (is_module_package(path)) {
-            if (script_root_)
-                return Err(
-                    ModuleLoadFailure{host_error("module package needs a fresh loader"_str)});
-            for (const auto &file : files_)
-                if (!builtin(file.path))
-                    return Err(
-                        ModuleLoadFailure{host_error("module package needs a fresh loader"_str)});
-            rstd_try(expand());
-            auto canonical_name = resolved->to_utf8_lossy();
-            auto module = rstd_try(load_package(ref<Path>(canonical_name.as_str())));
-            package_ = Some(File{rstd::move(*resolved), module, false});
-            return Ok(module);
-        }
+        if (is_module_package(path))
+            return load_package_file(rstd::move(*resolved));
         auto module = rstd_try(load_file(rstd::move(*resolved), false));
         rstd_try(expand());
         return Ok(module);

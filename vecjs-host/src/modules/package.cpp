@@ -234,13 +234,36 @@ auto build_package(ref<Path> entry, ref<Path> root, BuildOptions options)
     return PackageBuilder(rstd::move(*directory), options).build(entry);
 }
 
-auto FileModuleLoader::load_package(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure> {
-    auto fail = [](ref<str> message) { return ModuleLoadFailure{host_error(message)}; };
-    auto file = detail::read_utf8(path, max_package);
+auto FileModuleLoader::load_package_file(JsString path) -> Result<ModuleId, ModuleLoadFailure> {
+    auto name = path.to_utf8_lossy();
+    auto file = detail::read_utf8(ref<Path>(name.as_str()), max_package);
     if (!file)
-        return Err(fail("module package could not be read"_str));
+        return Err(ModuleLoadFailure{host_error("module package could not be read"_str)});
+    return decode_package(file->as_str(), rstd::move(path));
+}
+
+auto FileModuleLoader::load_package(slice<u8> bytes) -> Result<ModuleId, ModuleLoadFailure> {
+    if (bytes.len() > max_package)
+        return Err(ModuleLoadFailure{host_error("module package size limit exceeded"_str)});
+    auto text = rstd::str_::from_utf8(bytes);
+    if (!text)
+        return Err(ModuleLoadFailure{host_error("module package must be valid UTF-8"_str)});
+    return decode_package(*text, {});
+}
+
+auto FileModuleLoader::decode_package(ref<str> text, JsString path)
+    -> Result<ModuleId, ModuleLoadFailure> {
+    auto fail = [](ref<str> message) { return ModuleLoadFailure{host_error(message)}; };
+    if (package_)
+        return Err(fail("module package is already loaded"_str));
+    if (script_root_)
+        return Err(fail("module package needs a fresh loader"_str));
+    for (const auto &file : files_)
+        if (!builtin(file.path))
+            return Err(fail("module package needs a fresh loader"_str));
+    rstd_try(expand());
     auto parsed = rstd::json::from_str(
-        file.unwrap().as_str(),
+        text,
         {.reject_duplicate_keys = true, .reject_integer_overflow = true, .max_depth = usize(8)});
     if (!parsed)
         return Err(fail("invalid module package JSON"_str));
@@ -328,6 +351,7 @@ auto FileModuleLoader::load_package(ref<Path> path) -> Result<ModuleId, ModuleLo
                 return Err(ModuleLoadFailure{connected.unwrap_err()});
         }
     }
+    package_ = Some(File{rstd::move(path), ids[*entry], false});
     return Ok(ModuleId(ids[*entry]));
 }
 } // namespace vecjs::host
