@@ -1299,6 +1299,19 @@ class Runtime {
             auto reference = Reference::property(object, key.value(), true);
             return runtime.put_reference(reference, rstd::move(value), span);
         }
+        auto try_move_array_element(ObjectId id, double from, double to) -> bool {
+            // HasProperty, Get and Set each cost one lookup for an existing own element.
+            constexpr auto steps = 3;
+            if (runtime.agent_.control.is_some() || runtime.remaining_steps_ < steps ||
+                !runtime.heap_.borrow_dense_array_element(id, to))
+                return false;
+            const auto *value = runtime.heap_.borrow_dense_array_element(id, from);
+            if (!value || !runtime.heap_.try_store_array_element(id, to, *value, 1))
+                return false;
+            if (!runtime.try_charge_steps(steps))
+                rstd::panic("array move exceeded available steps");
+            return true;
+        }
         auto own_property(Value object, const PropertyKey &key, Span span)
             -> Result<OwnPropertyResult, Diagnostic> {
             auto snapshot = runtime.heap_.proxy(object.as_Object().id).unwrap();

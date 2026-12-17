@@ -324,11 +324,18 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     auto finished = rstd_try(array_factory::finish(context, target.value(), deleted, span));
     if (finished.abrupt())
         return Ok(rstd::move(finished));
+    auto move_index = [&](double from, double to) -> Result<Completion, Diagnostic> {
+        rstd_try(context.tick(span));
+        const auto id = object.as_Object().id;
+        if constexpr (requires { context.try_move_array_element(id, from, to); }) {
+            if (context.try_move_array_element(id, from, to))
+                return Ok(Completion::normal());
+        }
+        return array_operations::move_element(context, object, from, to, span);
+    };
     if (item_count < deleted) {
         for (double index = first; index < remaining; ++index) {
-            rstd_try(context.tick(span));
-            auto moved = rstd_try(array_operations::move_element(context, object, index + deleted,
-                                                                 index + item_count, span));
+            auto moved = rstd_try(move_index(index + deleted, index + item_count));
             if (moved.abrupt())
                 return Ok(rstd::move(moved));
         }
@@ -340,9 +347,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         }
     } else if (item_count > deleted) {
         for (double index = remaining; index > first; --index) {
-            rstd_try(context.tick(span));
-            auto moved = rstd_try(array_operations::move_element(
-                context, object, index + deleted - 1, index + item_count - 1, span));
+            auto moved = rstd_try(move_index(index + deleted - 1, index + item_count - 1));
             if (moved.abrupt())
                 return Ok(rstd::move(moved));
         }
