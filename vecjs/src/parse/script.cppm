@@ -105,6 +105,8 @@ class Parser {
         return {kind, current_.span, message};
     }
     auto advance(LexicalGoal goal) -> Result<rstd::empty, Diagnostic> {
+        if (transform_ && current_.span.begin != current_.span.end)
+            transform_->token(current_.span);
         previous_end_ = current_.span.end;
         if (lookahead_.is_some())
             current_ = lookahead_.take().unwrap();
@@ -2246,15 +2248,18 @@ class Parser {
         rstd_try(expect(Punctuator::RightBrace, LexicalGoal::Div));
         return Ok(rstd::move(attributes));
     }
-    auto record_module_request(JsString specifier, Vec<ModuleAttribute> attributes, Span span)
-        -> usize {
-        const auto &requests = script_.data_->module_requests;
+    auto record_module_request(JsString specifier, Vec<ModuleAttribute> attributes, Span span,
+                               bool namespace_only = false) -> usize {
+        auto &requests = script_.data_.get()->module_requests;
         for (usize index{}; index < requests.len(); ++index)
-            if (requests[index].matches(specifier, attributes.as_slice()))
+            if (requests[index].matches(specifier, attributes.as_slice())) {
+                // Bare imports and empty re-exports have no binding entries.
+                requests[index].namespace_only &= namespace_only;
                 return index;
+            }
         auto index = requests.len();
-        script_.data_.get()->module_requests.push(
-            ModuleRequest{rstd::move(specifier), rstd::move(attributes), span});
+        requests.push(
+            ModuleRequest{rstd::move(specifier), rstd::move(attributes), span, namespace_only});
         return index;
     }
     auto type_modifier(bool whole_clause) -> Result<bool, Diagnostic> {
@@ -2367,8 +2372,10 @@ class Parser {
                 transform_->declaration({begin, previous_end_});
             return Ok(rstd::empty{});
         }
-        auto request =
-            record_module_request(rstd::move(specifier), rstd::move(attributes), specifier_span);
+        bool namespace_only =
+            entries.len() == usize(1) && entries[usize()].kind == ImportNameKind::Namespace;
+        auto request = record_module_request(rstd::move(specifier), rstd::move(attributes),
+                                             specifier_span, namespace_only);
         for (auto &entry : entries) {
             entry.request = request;
             script_.data_.get()->import_entries.push(rstd::move(entry));
@@ -3149,9 +3156,12 @@ class Parser {
         transform_ = transform;
         rstd_try(advance(LexicalGoal::RegExp));
         bool directives = true;
-        while (!current_.data.is_End()) {
+        for (;;) {
             if (transform_)
-                transform_->module_item(current_.span.begin);
+                transform_->module_item(current_.span.begin, script_.data_->expressions.len(),
+                                        script_.export_entries().len(), script_.statements().len());
+            if (current_.data.is_End())
+                break;
             if (script_.is_module() && keyword("import"_str)) {
                 auto *next = rstd_try(peek_token());
                 bool expression = next->data.is_Punctuator() &&
@@ -3183,7 +3193,8 @@ class Parser {
 };
 
 auto parse_dynamic_function(JsString parameters, JsString body, ParseOptions options,
-                            DynamicFunctionKind kind) -> Result<ParsedFunction, Diagnostic> {
+                            DynamicFunctionKind kind, const Source *diagnostic_body)
+    -> Result<ParsedFunction, Diagnostic> {
     auto source = JsString::from_utf8(
                       kind == DynamicFunctionKind::AsyncGenerator ? "async function* anonymous("_str
                       : kind == DynamicFunctionKind::Async        ? "async function anonymous("_str
@@ -3196,12 +3207,23 @@ auto parse_dynamic_function(JsString parameters, JsString body, ParseOptions opt
                  .concat(body)
                  .concat(JsString::from_utf8("\n"_str));
     auto body_end = source.length();
+    auto body_begin = body_end - usize(1) - body.length();
     source = source.concat(JsString::from_utf8("}"_str));
     Parser parser(Source(rstd::move(source), rstd::format("<Function>")), options);
     auto result = parser.dynamic_function(parameters_end, body_end);
     if (result.is_err()) {
         auto diagnostic = result.unwrap_err();
-        diagnostic.set_source(parser.source());
+        if (diagnostic_body) {
+            auto offset = [&](usize position) -> usize {
+                if (position <= body_begin)
+                    return usize();
+                return position >= body_end ? body.length() : position - body_begin;
+            };
+            diagnostic.span = {offset(diagnostic.span.begin), offset(diagnostic.span.end)};
+            diagnostic.source = {};
+            diagnostic.set_source(*diagnostic_body);
+        } else
+            diagnostic.set_source(parser.source());
         return Err(rstd::move(diagnostic));
     }
     return result;
@@ -3236,21 +3258,35 @@ auto parse_module(Source source, ParseOptions options) -> Result<Script, Diagnos
 auto parse_module(ref<str> source, ParseOptions options) -> Result<Script, Diagnostic> {
     return parse_module(Source(JsString::from_utf8(source)), options);
 }
-auto transform_module(Source source, ParseOptions options)
-    -> Result<TransformedModule, Diagnostic> {
-    ModuleTransform transform(options.jsx_runtime);
+static auto prepare(Source source, ParseOptions options, bool tokens, bool items)
+    -> Result<PreparedModule, Diagnostic> {
+    ModuleTransform transform(options.jsx_runtime, tokens, items);
     Parser parser(rstd::move(source), options, {}, true);
-    auto parsed = parser.run(options.typescript() || options.jsx() ? &transform : nullptr);
+    auto parsed = parser.run(&transform);
     if (parsed.is_err()) {
         auto diagnostic = parsed.unwrap_err();
         diagnostic.set_source(parser.source());
         return Err(rstd::move(diagnostic));
     }
-    auto code = transform.finish(parsed->source());
-    return Ok(TransformedModule{parsed.unwrap(), rstd::move(code)});
+    return Ok(transform.finish(parsed.unwrap()));
 }
-auto transform_module(ref<str> source, ParseOptions options)
+auto prepare_module(Source source, ParseOptions options) -> Result<PreparedModule, Diagnostic> {
+    return prepare(rstd::move(source), options, true, true);
+}
+auto transform_module(Source source, ParseOptions options, TransformOptions output)
     -> Result<TransformedModule, Diagnostic> {
-    return transform_module(Source(JsString::from_utf8(source)), options);
+    if (!options.typescript() && !options.jsx() && !output.minify && !output.tree_shaking &&
+        !output.sourcemap) {
+        auto code = source.text();
+        return Ok(TransformedModule{
+            rstd_try(parse_module(rstd::move(source), options)), rstd::move(code), {}});
+    }
+    auto prepared = rstd_try(prepare(rstd::move(source), options, output.minify || output.sourcemap,
+                                     output.tree_shaking));
+    return Ok(prepared.emit(output));
+}
+auto transform_module(ref<str> source, ParseOptions options, TransformOptions output)
+    -> Result<TransformedModule, Diagnostic> {
+    return transform_module(Source(JsString::from_utf8(source)), options, output);
 }
 } // namespace vecjs

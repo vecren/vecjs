@@ -6,6 +6,7 @@ export module vecjs.host:modules.loader;
 import vecjs;
 import :io;
 import :modules.package;
+import :modules.commonjs;
 import :modules.paths;
 
 using namespace rstd::prelude;
@@ -16,13 +17,24 @@ using rstd::path::Path;
 export namespace vecjs::host {
 struct ModuleLoadFailure {
     Diagnostic diagnostic;
+    String detail{};
+    auto report(const Source &fallback) const -> int {
+        if (detail.is_empty())
+            return host::report(fallback, diagnostic);
+        rstd::io::eprintln("{}", detail);
+        return 5;
+    }
 };
 
 class FileModuleLoader : private detail::ModulePaths {
+    friend class ImportHostState;
+    using Role = detail::CommonJsRole;
     struct File {
         JsString path;
         ModuleId id;
         bool json{};
+        Role role{};
+        detail::CommonJsUnit cjs{};
     };
 
     struct LoadedRequest {
@@ -44,12 +56,15 @@ class FileModuleLoader : private detail::ModulePaths {
     };
     Vec<RealmRequest> realm_requests_;
     ModuleGraph graph_;
+    detail::CommonJsCompiler cjs_;
+    Option<ModuleId> require_host_;
     Vec<File> files_;
     struct Builtin {
         JsString specifier;
         ModuleId module;
     };
     Vec<Builtin> builtins_;
+    rstd::collections::HashMap<usize, String> images_;
     Option<File> package_;
     String jsx_runtime_;
     Option<Script> script_root_;
@@ -58,17 +73,42 @@ class FileModuleLoader : private detail::ModulePaths {
 
     auto load_package_file(JsString path) -> Result<ModuleId, ModuleLoadFailure>;
     auto decode_package(ref<str> text, JsString path) -> Result<ModuleId, ModuleLoadFailure>;
-    auto known_file(const JsString &path, bool json) const -> Option<ModuleId> {
+    auto known_file(const JsString &path, bool json, Role role = {}) const -> Option<ModuleId> {
         for (const auto &file : files_)
-            if (file.path == path && file.json == json)
+            if (file.path == path && file.json == json && file.role == role)
                 return Some(ModuleId(file.id));
         return None<ModuleId>();
     }
-    auto load_file(JsString path, bool json) -> Result<ModuleId, ModuleLoadFailure> {
-        if (auto known = known_file(path, json); known.is_some())
+    auto load_file(JsString path, bool json, Role role = {}, bool main = false)
+        -> Result<ModuleId, ModuleLoadFailure> {
+        if (auto known = known_file(path, json, role); known.is_some())
             return Ok(*known);
+        detail::CommonJsUnit cjs;
+        if (!json) {
+            Option<Diagnostic> failure;
+            auto prepared = cjs_.prepare(path, role, main, &failure);
+            if (!prepared) {
+                if (failure)
+                    return Err(ModuleLoadFailure{failure.unwrap()});
+                auto error = host_error("module could not be loaded"_str);
+                error.set_source(Source({}, path.to_utf8_lossy()));
+                return Err(ModuleLoadFailure{rstd::move(error), prepared.unwrap_err()});
+            }
+            cjs = prepared.unwrap();
+        }
+        return add_file(rstd::move(path), json, role, rstd::move(cjs));
+    }
+    auto add_file(JsString path, bool json, Role role, detail::CommonJsUnit cjs)
+        -> Result<ModuleId, ModuleLoadFailure> {
+        if (cjs.esm) {
+            auto id = graph_.add(Script(cjs.esm->script())).unwrap();
+            files_.push(File{rstd::move(path), id, false, role});
+            return Ok(id);
+        }
         auto native_path = path.to_utf8_lossy();
-        auto loaded = load_source(ref<Path>(native_path.as_str()));
+        auto loaded = cjs ? Result<Source, int>(Ok(Source(JsString::from_utf8(cjs.code.as_str()),
+                                                          native_path.clone())))
+                          : load_source(ref<Path>(native_path.as_str()));
         if (loaded.is_err())
             return Err(ModuleLoadFailure{host_error("module source could not be loaded"_str)});
         auto source = loaded.unwrap();
@@ -85,7 +125,7 @@ class FileModuleLoader : private detail::ModulePaths {
         if (added.is_err())
             return Err(ModuleLoadFailure{added.unwrap_err()});
         auto id = added.unwrap();
-        files_.push(File{rstd::move(path), id, json});
+        files_.push(File{rstd::move(path), id, json, role, rstd::move(cjs)});
         return Ok(id);
     }
     auto load_at_path(const JsString &referrer_path, const JsString &specifier,
@@ -149,6 +189,21 @@ class FileModuleLoader : private detail::ModulePaths {
                 return Some(JsString(file.path));
         return None<JsString>();
     }
+    auto load_edge(usize index, const Script &source, const ModuleRequest &request, bool &deferred)
+        -> Result<ModuleId, ModuleLoadFailure> {
+        const auto &file = files_[index];
+        if (!file.cjs)
+            return load_for(source, file.path, request.specifier, request.attributes.as_slice());
+        auto edge = file.cjs.edge(request.specifier);
+        deferred = edge.deferred;
+        if (edge.external) {
+            auto id = file.role == Role::Runtime ? require_host_ : builtin(edge.path);
+            if (!id)
+                return Err(ModuleLoadFailure{host_error("unregistered CommonJS host module"_str)});
+            return Ok(ModuleId(*id));
+        }
+        return load_file(rstd::move(edge.path), edge.json, edge.role);
+    }
     auto expand() -> Result<rstd::empty, ModuleLoadFailure> {
         while (expanded_ < files_.len()) {
             auto index = expanded_;
@@ -159,11 +214,16 @@ class FileModuleLoader : private detail::ModulePaths {
             auto source = graph_.script(files_[index].id).unwrap();
             for (usize request{}; request < source.module_requests().len(); ++request) {
                 const auto &item = source.module_requests()[request];
-                auto target = rstd_try(load_for(source, files_[index].path, item.specifier,
-                                                item.attributes.as_slice()));
+                bool deferred{};
+                auto target = rstd_try(load_edge(index, source, item, deferred));
                 auto connected = graph_.connect(files_[index].id, request, target);
                 if (connected.is_err())
                     return Err(ModuleLoadFailure{connected.unwrap_err()});
+                if (deferred) {
+                    auto result = graph_.defer(files_[index].id, request);
+                    if (!result)
+                        return Err(ModuleLoadFailure{result.unwrap_err()});
+                }
             }
             ++expanded_;
         }
@@ -173,7 +233,7 @@ class FileModuleLoader : private detail::ModulePaths {
   public:
     FileModuleLoader() : FileModuleLoader(JsString{}) {}
     explicit FileModuleLoader(JsString root, ref<str> jsx_runtime = ""_str)
-        : ModulePaths(rstd::move(root)), jsx_runtime_(String::make(jsx_runtime)) {}
+        : ModulePaths(rstd::move(root)), cjs_(root_), jsx_runtime_(String::make(jsx_runtime)) {}
     FileModuleLoader(const FileModuleLoader &) = delete;
     FileModuleLoader(FileModuleLoader &&) = delete;
     auto graph() const -> const ModuleGraph & { return graph_; }
@@ -181,6 +241,7 @@ class FileModuleLoader : private detail::ModulePaths {
         rstd_try(validate_builtin(specifier));
         auto module = rstd_try(graph_.add(rstd::move(script)));
         files_.push(File{JsString(specifier), module, false});
+        cjs_.register_builtin(specifier);
         builtins_.push(Builtin{rstd::move(specifier), module});
         return Ok(module);
     }
@@ -188,6 +249,7 @@ class FileModuleLoader : private detail::ModulePaths {
         -> Result<ModuleId, Diagnostic> {
         rstd_try(validate_builtin(specifier));
         auto module = rstd_try(graph_.add_host(rstd::move(exports)));
+        cjs_.register_builtin(specifier);
         builtins_.push(Builtin{rstd::move(specifier), module});
         return Ok(module);
     }
@@ -218,7 +280,30 @@ class FileModuleLoader : private detail::ModulePaths {
         rstd_try(expand());
         return Ok(root_id);
     }
+    auto restore_bytecode(Runtime &, LinkedModuleGraph &, bool trusted = false) const -> usize;
     auto load_package(slice<u8> bytes) -> Result<ModuleId, ModuleLoadFailure>;
+    auto load_ambiguous_script(const JsString &path, const Source &source,
+                               const Option<Script> &script)
+        -> Result<Option<ModuleId>, ModuleLoadFailure> {
+        if (package_ || root_.length() == usize() || !inside_root(path))
+            return Err(
+                ModuleLoadFailure{host_error("entry module is outside the module root"_str)});
+        if (auto known = known_file(path, false))
+            return Ok(Some(ModuleId(*known)));
+        Option<Diagnostic> failure;
+        auto prepared = cjs_.prepare_entry(path, source, script, failure);
+        if (!prepared) {
+            if (failure)
+                return Err(ModuleLoadFailure{failure.unwrap()});
+            return Err(ModuleLoadFailure{host_error("cannot inspect entry module"_str),
+                                         prepared.unwrap_err()});
+        }
+        if (!*prepared && !prepared->esm)
+            return Ok(None<ModuleId>());
+        auto module = rstd_try(add_file(JsString(path), false, {}, prepared.unwrap()));
+        rstd_try(expand());
+        return Ok(Some(ModuleId(module)));
+    }
     auto load_entry(ref<Path> path) -> Result<ModuleId, ModuleLoadFailure> {
         if (root_.length() == usize())
             return Err(ModuleLoadFailure{host_error("file module loading is disabled"_str)});
@@ -233,7 +318,7 @@ class FileModuleLoader : private detail::ModulePaths {
         }
         if (is_module_package(path))
             return load_package_file(rstd::move(*resolved));
-        auto module = rstd_try(load_file(rstd::move(*resolved), false));
+        auto module = rstd_try(load_file(rstd::move(*resolved), false, {}, true));
         rstd_try(expand());
         return Ok(module);
     }

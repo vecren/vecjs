@@ -12,6 +12,19 @@ using namespace rstd::prelude;
 
 namespace vecjs::bytecode {
 
+struct Assembly {
+    Vec<Instruction> instructions;
+    Vec<Value> constants;
+    Vec<Slot> slots;
+    Vec<ExceptionHandler> handlers;
+    Vec<NamedProperty> named_properties;
+    Vec<JsString> binding_names;
+    usize iterator_slots{};
+    bool managed_scopes{};
+    bool retains_script{};
+    bool generator_parameters{};
+};
+
 class BodyCompiler {
     enum class ChainMode { Value, Call, Delete };
     struct ControlExit {
@@ -1317,28 +1330,11 @@ class BodyCompiler {
         }
     }
 
-    auto assemble(bool optimize, const FunctionInfo *generator = nullptr)
-        -> Result<Option<Rc<Code>>, Diagnostic> {
-        auto code = Code::create(
-            script_.source().clone(), rstd::move(instructions_), rstd::move(constants_),
-            rstd::move(slots_), optimize, function_environment_, rstd::move(handlers_),
-            suspension_mode_, usize(iterator_slots_),
-            managed_scopes_ || retains_script_ ? Some(Script(script_)) : None<Script>(),
-            rstd::move(named_properties_), rstd::move(binding_names_));
-        if (code.is_err())
-            return Err(code.unwrap_err());
-        auto body = code.unwrap();
-        if (optimize && managed_scopes_ && function_.is_some() &&
-            body->needs_function_environment() && suspension_mode_ == SuspensionMode::None) {
-            const auto &fn = script_.function(*function_);
-            body.get()->set_capture_layout(CaptureLayout::create(fn, root_scope()),
-                                           fn.kind == FunctionKind::Ordinary || is_arrow(fn.kind) ||
-                                               fn.kind == FunctionKind::Method);
-        }
-        if (generator)
-            body.get()->stores_generator_parameters_ =
-                !managed_scopes_ || body.get()->layout_generator_scopes(*generator);
-        return Ok(Some(rstd::move(body)));
+    auto finish(bool generator_parameters = false) -> Option<Assembly> {
+        return Some(Assembly{rstd::move(instructions_), rstd::move(constants_), rstd::move(slots_),
+                             rstd::move(handlers_), rstd::move(named_properties_),
+                             rstd::move(binding_names_), usize(iterator_slots_), managed_scopes_,
+                             retains_script_, generator_parameters});
     }
 
     auto can_compile_script_scope() -> bool {
@@ -1448,74 +1444,122 @@ class BodyCompiler {
         return true;
     }
 
-  public:
-    BodyCompiler(const Script &script, Option<FunctionId> function, bool managed_scopes = false)
-        : script_(script), function_(function), managed_scopes_(managed_scopes) {}
-    auto needs_binding_context() const -> bool { return retry_environments_; }
-
-    auto compile_function(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
-        const auto &function = script_.function(*function_);
-        switch (function.kind) {
-        case FunctionKind::FieldInitializer:
-            function_environment_ = true;
-            if (!field_initializer(function))
-                return Ok(None<Rc<Code>>());
-            return assemble(optimize);
-        case FunctionKind::Ordinary:
-        case FunctionKind::Method:
-        case FunctionKind::Getter:
-        case FunctionKind::Setter:
-        case FunctionKind::Arrow:
-        case FunctionKind::ClassConstructor:
-        case FunctionKind::StaticBlock:
-            break;
+    static auto suspension_mode(const Script &script, Option<FunctionId> function)
+        -> SuspensionMode {
+        if (function.is_none())
+            return script.has_top_level_await() ? SuspensionMode::Await : SuspensionMode::None;
+        switch (script.function(*function).kind) {
         case FunctionKind::Async:
         case FunctionKind::AsyncMethod:
         case FunctionKind::AsyncArrow:
-            suspension_mode_ = SuspensionMode::Await;
-            break;
+            return SuspensionMode::Await;
         case FunctionKind::Generator:
         case FunctionKind::GeneratorMethod:
-            suspension_mode_ = SuspensionMode::Yield;
-            break;
+            return SuspensionMode::Yield;
         case FunctionKind::AsyncGenerator:
         case FunctionKind::AsyncGeneratorMethod:
-            suspension_mode_ = SuspensionMode::AsyncGenerator;
-            break;
+            return SuspensionMode::AsyncGenerator;
         default:
-            return Ok(None<Rc<Code>>());
+            return SuspensionMode::None;
+        }
+    }
+
+    static auto needs_environment(const Script &script, Option<FunctionId> id, bool managed,
+                                  SuspensionMode suspension) -> bool {
+        if (id.is_none())
+            return false;
+        const auto &fn = script.function(*id);
+        return managed || !script.scope(fn.scope).functions.is_empty() || !fn.simple_parameters ||
+               fn.has_parameter_expressions || fn.kind == FunctionKind::ClassConstructor ||
+               fn.kind == FunctionKind::FieldInitializer || suspension != SuspensionMode::None;
+    }
+
+    BodyCompiler(const Script &script, Option<FunctionId> function, bool managed_scopes = false)
+        : script_(script), function_(function), suspension_mode_(suspension_mode(script, function)),
+          function_environment_(
+              needs_environment(script, function, managed_scopes, suspension_mode_)),
+          managed_scopes_(managed_scopes) {}
+
+    auto compile_function(bool optimize) -> Option<Assembly> {
+        const auto &function = script_.function(*function_);
+        if (function.kind == FunctionKind::DefaultClassConstructor)
+            return None();
+        if (function.kind == FunctionKind::FieldInitializer) {
+            if (!field_initializer(function))
+                return None();
+            return finish();
         }
         const auto &scope = root_scope();
-        function_environment_ = managed_scopes_ || !scope.functions.is_empty() ||
-                                !function.simple_parameters || function.has_parameter_expressions ||
-                                function.kind == FunctionKind::ClassConstructor ||
-                                suspension_mode_ != SuspensionMode::None;
         if (function_environment_ && !scope.lexical_names.is_empty() && !require_binding_context())
-            return Ok(None<Rc<Code>>());
+            return None();
         if (uses_local_slots() && !layout_slots(function, scope))
-            return Ok(None<Rc<Code>>());
+            return None();
         if (!statements(function.body.as_slice()))
-            return Ok(None<Rc<Code>>());
+            return None();
         constant(Value{}, function.span);
         emit(Op::Return, function.span);
         const bool local = optimize && suspension_mode_ == SuspensionMode::Yield &&
                            layout_generator_bindings(function, scope);
-        return assemble(optimize, local ? &function : nullptr);
+        return finish(local);
     }
 
-    auto compile_script(bool optimize) -> Result<Option<Rc<Code>>, Diagnostic> {
+    auto compile_script() -> Option<Assembly> {
         if (!can_compile_script_scope())
-            return Ok(None<Rc<Code>>());
-        if (script_.has_top_level_await())
-            suspension_mode_ = SuspensionMode::Await;
+            return None();
         completion_ = Some(new_completion_slot());
         if (!statements(script_.statements()))
-            return Ok(None<Rc<Code>>());
+            return None();
         const auto end = script_.source().text().length();
         const Span end_span{end, end};
         emit(Op::LoadSlot, end_span, *completion_);
         emit(Op::Return, end_span);
-        return assemble(optimize);
+        return finish();
+    }
+
+  public:
+    static auto lower(const Script &script, Option<FunctionId> function, bool optimize)
+        -> Option<Assembly> {
+        BodyCompiler compiler(script, function);
+        auto body =
+            function.is_some() ? compiler.compile_function(optimize) : compiler.compile_script();
+        if (!compiler.retry_environments_)
+            return body;
+        BodyCompiler managed(script, function, true);
+        return function.is_some() ? managed.compile_function(optimize) : managed.compile_script();
+    }
+
+    static auto assemble(const Script &script, Option<FunctionId> function, bool optimize,
+                         Option<Assembly> assembly) -> Result<Option<Rc<Code>>, Diagnostic> {
+        if (assembly.is_none())
+            return Ok(None<Rc<Code>>());
+        auto &input = *assembly;
+        const auto mode = suspension_mode(script, function);
+        const auto environment = needs_environment(script, function, input.managed_scopes, mode);
+        if ((input.generator_parameters && (!optimize || mode != SuspensionMode::Yield)) ||
+            (function.is_some() &&
+             script.function(*function).kind == FunctionKind::DefaultClassConstructor))
+            return Err(invalid(script.source(), {}, "incompatible bytecode body"_str));
+        auto code = Code::create(
+            script.source().clone(), rstd::move(input.instructions), rstd::move(input.constants),
+            rstd::move(input.slots), optimize, environment, rstd::move(input.handlers), mode,
+            input.iterator_slots,
+            input.managed_scopes || input.retains_script ? Some(Script(script)) : None<Script>(),
+            rstd::move(input.named_properties), rstd::move(input.binding_names));
+        if (code.is_err())
+            return Err(code.unwrap_err());
+        auto body = code.unwrap();
+        if (optimize && input.managed_scopes && function.is_some() &&
+            body->needs_function_environment() && mode == SuspensionMode::None) {
+            const auto &fn = script.function(*function);
+            body.get()->set_capture_layout(CaptureLayout::create(fn, script.scope(fn.scope)),
+                                           fn.kind == FunctionKind::Ordinary || is_arrow(fn.kind) ||
+                                               fn.kind == FunctionKind::Method);
+        }
+        if (input.generator_parameters)
+            body.get()->stores_generator_parameters_ =
+                !input.managed_scopes ||
+                body.get()->layout_generator_scopes(script.function(*function));
+        return Ok(Some(rstd::move(body)));
     }
 };
 
@@ -1525,20 +1569,14 @@ export namespace vecjs::bytecode {
 
 auto compile(const Script &script, FunctionId function, bool optimize = true)
     -> Result<Option<Rc<Code>>, Diagnostic> {
-    BodyCompiler compiler(script, Some(FunctionId(function)));
-    auto compiled = compiler.compile_function(optimize);
-    if (compiled.is_ok() && compiler.needs_binding_context())
-        return BodyCompiler(script, Some(FunctionId(function)), true).compile_function(optimize);
-    return compiled;
+    Option<FunctionId> id = Some(FunctionId(function));
+    return BodyCompiler::assemble(script, id, optimize, BodyCompiler::lower(script, id, optimize));
 }
 
 auto compile_script(const Script &script, bool optimize = true)
     -> Result<Option<Rc<Code>>, Diagnostic> {
-    BodyCompiler compiler(script, None());
-    auto compiled = compiler.compile_script(optimize);
-    if (compiled.is_ok() && compiler.needs_binding_context())
-        return BodyCompiler(script, None(), true).compile_script(optimize);
-    return compiled;
+    return BodyCompiler::assemble(script, None(), optimize,
+                                  BodyCompiler::lower(script, None(), optimize));
 }
 
 } // namespace vecjs::bytecode

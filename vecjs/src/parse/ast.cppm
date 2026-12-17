@@ -43,6 +43,7 @@ struct ModuleRequest {
     JsString specifier;
     Vec<ModuleAttribute> attributes;
     Span span{};
+    bool namespace_only{};
     auto matches(const JsString &name, slice<ModuleAttribute> other) const -> bool {
         if (specifier != name || attributes.len() != other.len())
             return false;
@@ -357,6 +358,7 @@ class Script {
     auto scope(ScopeId id) const -> const ScopeInfo & { return data_->scopes[id.index]; }
     auto has_scope(ScopeId id) const -> bool { return id.index < data_->scopes.len(); }
     auto global_scope() const -> const ScopeInfo & { return data_->scopes[usize()]; }
+    auto function_count() const -> usize { return data_->functions.len(); }
     auto function(FunctionId id) const -> const FunctionInfo & {
         return data_->functions[id.index];
     }
@@ -411,9 +413,55 @@ struct ParsedFunction {
     Script script;
     FunctionId function;
 };
+struct SourceMap {
+    String source;
+    String content;
+    String mappings;
+};
 struct TransformedModule {
     Script script;
     JsString code;
+    Option<SourceMap> sourcemap;
+};
+struct TransformOptions {
+    bool minify{};
+    bool tree_shaking{};
+    bool sourcemap{};
+    ref<str> source_name{""_str};
+    // None keeps the public interface. An empty slice means no exports are requested.
+    Option<slice<JsString>> used_exports{};
+};
+class PreparedModule {
+    struct Edit {
+        Span span;
+        String text;
+        bool factory{};
+    };
+    struct Item {
+        usize start;
+        usize expressions;
+        usize exports;
+        usize statements;
+    };
+    struct Storage {
+        Vec<Edit> edits_;
+        Vec<Span> boundaries_;
+        Vec<Span> tokens_;
+        Vec<Item> items_;
+        Option<usize> import_at_;
+        String alias_;
+        String injection_;
+    };
+    Rc<Storage> data_;
+    Script script_;
+    PreparedModule(Script input, Storage data)
+        : data_(make_rc<Storage>(rstd::move(data))), script_(rstd::move(input)) {}
+    friend class ModuleTransform;
+    friend class ModuleShaker;
+
+  public:
+    auto script() const -> const Script & { return script_; }
+    auto emit(TransformOptions options = {}) const -> TransformedModule;
 };
 enum class SourceSyntax { JavaScript, JSX, TypeScript, TSX };
 struct ParseOptions {
@@ -437,15 +485,17 @@ struct EvalParseContext {
 auto parse_eval(Source source, EvalParseContext context, ParseOptions options = {})
     -> Result<Script, Diagnostic>;
 auto parse_dynamic_function(JsString parameters, JsString body, ParseOptions options = {},
-                            DynamicFunctionKind kind = DynamicFunctionKind::Ordinary)
+                            DynamicFunctionKind kind = DynamicFunctionKind::Ordinary,
+                            const Source *diagnostic_body = nullptr)
     -> Result<ParsedFunction, Diagnostic>;
 auto parse_script(Source source, ParseOptions options = {}) -> Result<Script, Diagnostic>;
 auto parse_script(ref<str> source, ParseOptions options = {}) -> Result<Script, Diagnostic>;
 auto parse_module(Source source, ParseOptions options = {}) -> Result<Script, Diagnostic>;
 auto parse_module(ref<str> source, ParseOptions options = {}) -> Result<Script, Diagnostic>;
-auto transform_module(Source source, ParseOptions options = {})
+auto prepare_module(Source source, ParseOptions options = {}) -> Result<PreparedModule, Diagnostic>;
+auto transform_module(Source source, ParseOptions options = {}, TransformOptions output = {})
     -> Result<TransformedModule, Diagnostic>;
-auto transform_module(ref<str> source, ParseOptions options = {})
+auto transform_module(ref<str> source, ParseOptions options = {}, TransformOptions output = {})
     -> Result<TransformedModule, Diagnostic>;
 
 } // namespace vecjs

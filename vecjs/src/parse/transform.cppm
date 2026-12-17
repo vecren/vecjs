@@ -1,5 +1,7 @@
 module vecjs:parse.transform;
 import :parse.ast;
+import :parse.emit;
+import :parse.shake;
 import rstd;
 import rstd.json;
 
@@ -9,18 +11,13 @@ using namespace rstd::literals;
 namespace vecjs {
 
 // The parser owns every boundary. Unchanged regions retain their original UTF-16 text.
-class ModuleTransform {
-    struct Edit {
-        Span span;
-        String text;
-        bool factory{};
-    };
-    Vec<Edit> edits_;
-    Vec<Span> boundaries_;
+class ModuleTransform : private PreparedModule::Storage {
+    using Edit = PreparedModule::Edit;
+    bool record_tokens_;
+    bool record_items_;
     ref<str> runtime_;
     rstd::collections::HashSet<String> names_;
     usize item_{};
-    Option<usize> import_at_;
 
     static auto quote(const JsString &value) -> String {
         return JsString::from_units(rstd::json::quote_string(value.units())).to_utf8_lossy();
@@ -35,14 +32,28 @@ class ModuleTransform {
     }
 
   public:
-    explicit ModuleTransform(ref<str> runtime) : runtime_(runtime) {}
+    ModuleTransform(ref<str> runtime, bool tokens, bool items)
+        : record_tokens_(tokens), record_items_(items), runtime_(runtime) {}
+
+    void token(Span span) {
+        if (!record_tokens_)
+            return;
+        // Speculative type arguments may have rewound the lexer.
+        while (!tokens_.is_empty() && tokens_[tokens_.len() - usize(1)].end > span.begin)
+            (void)tokens_.pop();
+        tokens_.push(Span(span));
+    }
 
     void identifier(const JsString &name) {
         // A nested parameter or even a free reference may shadow the generated import.
         if (!runtime_.is_empty() && name.length() >= usize(4) && name.at(usize()) == u16('$'))
             names_.insert(name.to_utf8_lossy());
     }
-    void module_item(usize start) { item_ = start; }
+    void module_item(usize start, usize expressions, usize exports, usize statements) {
+        item_ = start;
+        if (record_items_)
+            items_.push(PreparedModule::Item{start, expressions, exports, statements});
+    }
     void implicit_semicolon(Span between) { boundaries_.push(rstd::move(between)); }
     void replace(Span span, String text) { edits_.push({span, rstd::move(text)}); }
     void insert(usize at, String text) { replace({at, at}, rstd::move(text)); }
@@ -98,59 +109,69 @@ class ModuleTransform {
         replace(span, rstd::move(end));
     }
 
-    auto finish(const Source &source) const -> JsString {
-        if (edits_.is_empty())
-            return source.text();
-        auto input = source.text().units();
-        auto output = Vec<u16>::with_capacity(input.len());
-        auto name = alias();
-        auto inject = import_at_;
-        usize offset{};
-        usize boundary{};
-        auto copy = [&](usize end) {
-            output.extend_from_slice(input.subslice(offset, end - offset));
-            offset = end;
-        };
-        auto write = [&](ref<str> text) {
-            output.extend_from_slice(JsString::from_utf8(text).units());
-        };
-        auto copy_until = [&](usize end) {
-            // Insert immediately before the first top-level item that requests the runtime.
-            if (inject && *inject <= end) {
-                copy(inject.take().unwrap());
-                write("import {jsx as "_str);
-                write(name.as_str());
-                write("} from "_str);
-                write(quote(JsString::from_utf8(runtime_)).as_str());
-                write(";\n"_str);
-            }
-            copy(end);
-        };
-        for (const auto &edit : edits_) {
-            // A rewritten expression can start with '(' or become callable across a newline.
-            while (boundary < boundaries_.len() && boundaries_[boundary].end < edit.span.begin)
-                ++boundary;
-            if (boundary < boundaries_.len() && boundaries_[boundary].end == edit.span.begin &&
-                (edit.factory || edit.text.as_str() == "("_str)) {
-                copy_until(boundaries_[boundary++].begin);
-                output.push(u16(';'));
-            }
-            copy_until(edit.span.begin);
-            if (edit.factory) {
-                write("("_str);
-                write(name.as_str());
-                write("("_str);
-            }
-            write(edit.text.as_str());
-            offset = edit.span.end;
-            if (boundary < boundaries_.len() && boundaries_[boundary].begin == offset) {
-                if (edit.text.as_str() != ";"_str)
-                    output.push(u16(';'));
-                ++boundary;
-            }
-        }
-        copy_until(input.len());
-        return JsString::from_units(rstd::move(output));
+    auto finish(Script script) -> PreparedModule {
+        alias_ = alias();
+        if (import_at_)
+            injection_ = rstd::format("import {{jsx as {}}} from {};\n", alias_,
+                                      quote(JsString::from_utf8(runtime_)));
+        return PreparedModule(rstd::move(script), rstd::move(*this));
     }
 };
+
+auto PreparedModule::emit(TransformOptions options) const -> TransformedModule {
+    const auto &edits = data_->edits_;
+    const auto &boundaries = data_->boundaries_;
+    Vec<Span> removed;
+    if (options.tree_shaking)
+        removed = ModuleShaker::removed(script_, data_->items_.as_slice(), options.used_exports);
+    if (edits.is_empty() && removed.is_empty() && !options.minify && !options.sourcemap)
+        return {script_, script_.source().text(), {}};
+    ModuleWriter writer(script_.source(), data_->tokens_.as_slice(), options);
+    auto inject = data_->import_at_;
+    auto copy_until = [&](usize end) {
+        if (inject && *inject <= end) {
+            writer.copy(inject.take().unwrap());
+            writer.insert(data_->injection_.as_str());
+        }
+        writer.copy(end);
+    };
+    usize boundary{}, index{}, dead{};
+    while (index < edits.len() || dead < removed.len()) {
+        if (dead < removed.len() &&
+            (index == edits.len() || removed[dead].begin <= edits[index].span.begin)) {
+            auto span = removed[dead++];
+            copy_until(span.begin);
+            writer.insert(";"_str);
+            writer.skip(span.end);
+            while (index < edits.len() && edits[index].span.begin < span.end)
+                ++index;
+            continue;
+        }
+        const auto &edit = edits[index++];
+        // A rewritten expression can start with '(' or become callable across a newline.
+        while (boundary < boundaries.len() && boundaries[boundary].end < edit.span.begin)
+            ++boundary;
+        if (boundary < boundaries.len() && boundaries[boundary].end == edit.span.begin &&
+            (edit.factory || edit.text.as_str() == "("_str)) {
+            copy_until(boundaries[boundary++].begin);
+            writer.insert(";"_str);
+        }
+        copy_until(edit.span.begin);
+        auto at = Some(usize(edit.span.begin));
+        if (edit.factory) {
+            writer.insert("("_str, at);
+            writer.insert(data_->alias_.as_str(), at);
+            writer.insert("("_str, at);
+        }
+        writer.insert(edit.text.as_str(), at);
+        writer.skip(edit.span.end);
+        if (boundary < boundaries.len() && boundaries[boundary].begin == edit.span.end) {
+            if (edit.text.as_str() != ";"_str)
+                writer.insert(";"_str);
+            ++boundary;
+        }
+    }
+    copy_until(script_.source().text().length());
+    return writer.finish(script_);
+}
 } // namespace vecjs

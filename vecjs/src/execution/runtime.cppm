@@ -10,6 +10,7 @@ export import :execution.completion;
 export import :execution.context.rooted;
 export import :execution.interpreter.driver;
 export import :execution.agent.control;
+export import :execution.bytecode.image;
 import :core.value.number;
 import :execution.operators;
 import :execution.bytecode.code;
@@ -56,6 +57,7 @@ struct BytecodeStats {
     rstd::uint64_t fallbacks{};
     rstd::uint64_t script_calls{};
     rstd::uint64_t resumptions{};
+    rstd::uint64_t restored{};
 };
 struct AgentOptions {
     bool can_suspend{true};
@@ -88,6 +90,7 @@ class Execution {
 
 class ModuleInstance {
     Option<ScriptOrModule> script_;
+    Rc<ScriptBytecode> bytecode_;
     Option<Root> json_value_;
     Vec<HostModuleExport> host_values_;
     EnvironmentRoot environment_;
@@ -161,6 +164,11 @@ class LinkedModuleGraph {
 
   public:
     auto realm_id() const -> Option<RealmId> { return storage_->realm; }
+    auto size() const -> usize { return records().len(); }
+    auto module_at(usize index) const -> const ModuleInstance & {
+        return records()[index].instance;
+    }
+    auto id_at(usize index) const -> ModuleId { return ids()[index]; }
     LinkedModuleGraph(const LinkedModuleGraph &) = delete;
     LinkedModuleGraph(LinkedModuleGraph &&) = default;
     auto operator=(const LinkedModuleGraph &) -> LinkedModuleGraph & = delete;
@@ -282,6 +290,7 @@ class Runtime {
         Option<FunctionId> function;
         Option<Rc<bytecode::Code>> code;
         Rc<ScriptBytecode> top_level;
+        Option<bool> image_mode{};
     };
     HashMap<usize, rstd::rc::Weak<ScriptBytecode>> script_bytecode_;
     usize next_bytecode_prune_{64};
@@ -3214,6 +3223,33 @@ class Runtime {
         (void)script_bytecode_.insert(key, table.downgrade());
         return table;
     }
+    void remember_bytecode(BytecodeEntry entry) {
+        if (recent_bytecode_.len() == usize(64))
+            (void)recent_bytecode_.remove(usize());
+        recent_bytecode_.push(rstd::move(entry));
+    }
+    auto restore_bytecode(const Script &script, slice<u8> image, bool optimize, bool trusted,
+                          Rc<ScriptBytecode> *owner = nullptr) -> Result<usize, Diagnostic> {
+        auto bodies = rstd_try(bytecode::image::load(script, image, optimize, trusted));
+        auto table = script_bytecode(script);
+        usize restored{};
+        for (usize i{}; i < bodies.len(); ++i) {
+            const auto function = bytecode::image::function_at(i);
+            auto &body = table->body(function, optimize);
+            if (body.prepared)
+                continue;
+            body.prepare(rstd::move(bodies[i]),
+                         function.is_some() ? &script.function(*function) : nullptr);
+            if (body.code.is_some())
+                ++restored;
+        }
+        bytecode_stats_.restored += restored.to_primitive();
+        if (owner)
+            *owner = table;
+        remember_bytecode(
+            BytecodeEntry{script, None(), None(), rstd::move(table), Some(bool(optimize))});
+        return Ok(rstd::move(restored));
+    }
     auto prepare_bytecode(const Rc<ScriptBytecode> &table, Option<FunctionId> function,
                           bool retain_table = false)
         -> Result<Option<Rc<bytecode::Code>>, Diagnostic> {
@@ -3229,10 +3265,8 @@ class Runtime {
                      function.is_some() ? &script.function(*function) : nullptr);
         if (body.code.is_some())
             ++bytecode_stats_.compiled;
-        if (recent_bytecode_.len() == usize(64))
-            (void)recent_bytecode_.remove(usize());
-        recent_bytecode_.push(BytecodeEntry{script, function, body.retain_code(),
-                                            retain_table ? table : Rc<ScriptBytecode>()});
+        remember_bytecode(BytecodeEntry{script, function, body.retain_code(),
+                                        retain_table ? table : Rc<ScriptBytecode>()});
         return Ok(body.retain_code());
     }
     auto prepare_bytecode(const FunctionCode &code)
@@ -5624,6 +5658,25 @@ class Runtime {
     }
 
   public:
+    auto install_bytecode(const Script &script, slice<u8> image, bool optimize = true)
+        -> Result<usize, Diagnostic> {
+        return restore_bytecode(script, image, optimize, false);
+    }
+    // The caller must authenticate the cache and its source before skipping re-emission.
+    auto install_trusted_bytecode(const Script &script, slice<u8> image, bool optimize = true)
+        -> Result<usize, Diagnostic> {
+        return restore_bytecode(script, image, optimize, true);
+    }
+    auto install_module_bytecode(LinkedModuleGraph &graph, usize index, slice<u8> image,
+                                 bool trusted = false) -> Result<usize, Diagnostic> {
+        if (index >= graph.size())
+            return Err(
+                Diagnostic{DiagnosticKind::HostError, {}, "invalid linked module index"_str});
+        auto &module = graph.records()[index].instance;
+        if (!owns_realm(module.realm_id()) || !module.has_source_text())
+            return Err(Diagnostic{DiagnosticKind::HostError, {}, "invalid bytecode module"_str});
+        return restore_bytecode(module.script(), image, true, trusted, &module.bytecode_);
+    }
     auto bytecode_stats() const -> BytecodeStats {
         auto stats = bytecode_stats_;
         // Completed budgets are already included. Each instruction consumes exactly one step.
@@ -5634,16 +5687,27 @@ class Runtime {
     auto bytecode_disassembly() const -> String {
         String output;
         for (const auto &entry : recent_bytecode_) {
-            if (entry.code.is_none())
+            auto append = [&](Option<FunctionId> id, const Option<Rc<bytecode::Code>> &code) {
+                if (code.is_none())
+                    return;
+                auto name = String::make("<script>"_str);
+                if (id.is_some()) {
+                    const auto &function = entry.script.function(*id);
+                    name = function.name.is_some() ? function.name->to_utf8_lossy()
+                                                   : String::make("<anonymous>"_str);
+                }
+                output.push_str(
+                    rstd::format("{} {}\n", entry.script.source().name(), name).as_str());
+                output.push_str(bytecode::disassemble(**code).as_str());
+            };
+            if (entry.image_mode.is_none()) {
+                append(entry.function, entry.code);
                 continue;
-            auto name = String::make("<script>"_str);
-            if (entry.function.is_some()) {
-                const auto &function = entry.script.function(*entry.function);
-                name = function.name.is_some() ? function.name->to_utf8_lossy()
-                                               : String::make("<anonymous>"_str);
             }
-            output.push_str(rstd::format("{} {}\n", entry.script.source().name(), name).as_str());
-            output.push_str(bytecode::disassemble(**entry.code).as_str());
+            for (usize i{}; i <= entry.script.function_count(); ++i) {
+                const auto function = bytecode::image::function_at(i);
+                append(function, entry.top_level->body(function, *entry.image_mode).code);
+            }
         }
         return output;
     }
@@ -6320,10 +6384,43 @@ class Runtime {
                         source.instance.environment_.value(), JsString(resolved.as_Binding().name))
                     .unwrap();
             }
+            Vec<usize> deferred;
             for (usize request{}; request < rstd_try(graph.request_count(linked.ids()[i]));
-                 ++request)
-                record.dependencies.push(
-                    index_of(rstd_try(graph.requested(linked.ids()[i], request))));
+                 ++request) {
+                auto target = index_of(rstd_try(graph.requested(linked.ids()[i], request)));
+                if (rstd_try(graph.is_deferred(linked.ids()[i], request)))
+                    deferred.push(usize(target));
+                else
+                    record.dependencies.push(usize(target));
+            }
+            if (!deferred.is_empty()) {
+                auto evaluate = [this, weak = linked.storage_.downgrade(),
+                                 targets = rstd::move(deferred)](
+                                    HostContext, Value, slice<Value> arguments,
+                                    slice<Value>) -> Result<Completion, Diagnostic> {
+                    auto storage = weak.upgrade();
+                    if (!storage)
+                        return Ok(type_error("deferred module graph was released"_str));
+                    LinkedModuleGraph graph;
+                    graph.storage_ = storage.unwrap();
+                    if (arguments.len() == usize(1) && arguments[usize()].is_Object()) {
+                        auto object = arguments[usize()].as_Object().id;
+                        for (auto target : targets)
+                            if (id(graph.records()[target].instance.namespace_object_) == object)
+                                return evaluate_deferred(graph, target);
+                    }
+                    return Ok(type_error("expected a deferred dependency namespace"_str));
+                };
+                auto function = make_host_function("evaluate"_str, 1, rstd::move(evaluate));
+                auto meta = rstd_try(module_import_meta(record.instance));
+                if (!function || !heap_
+                                      .define_data_property(
+                                          id(meta), {string("evaluate"_str), function->value()})
+                                      .unwrap_or(false))
+                    return Err(Diagnostic{DiagnosticKind::HostError,
+                                          {},
+                                          "cannot install deferred module evaluator"_str});
+            }
         }
         for (usize i{first_new}; i < linked.records().len(); ++i) {
             auto &record = linked.records()[i];
@@ -6676,6 +6773,63 @@ class Runtime {
         return Ok(Completion::normal(Value{}));
     }
 
+    auto evaluate_graph_entry(LinkedModuleGraph &graph, usize index)
+        -> Result<Completion, Diagnostic> {
+        Vec<usize> stack;
+        usize next_index{};
+        auto evaluated = evaluate_graph_record(graph, index, stack, next_index, 0);
+        if (evaluated.is_err()) {
+            auto error = evaluated.unwrap_err();
+            for (auto member : stack) {
+                auto &unfinished = graph.records()[member];
+                unfinished.status = LinkedModuleGraph::EvaluationStatus::Evaluated;
+                unfinished.instance.failure_ = Some(Diagnostic(error));
+            }
+            graph.records()[index].instance.failure_ = Some(Diagnostic(error));
+            return Err(rstd::move(error));
+        }
+        auto result = evaluated.unwrap();
+        if (result.abrupt())
+            for (auto member : stack) {
+                auto &unfinished = graph.records()[member];
+                unfinished.status = LinkedModuleGraph::EvaluationStatus::Evaluated;
+                unfinished.async_order = None<usize>();
+                unfinished.instance.evaluated_ = true;
+                unfinished.instance.error_ = Some(heap_.root(*result.value()).unwrap());
+            }
+        return Ok(rstd::move(result));
+    }
+
+    auto evaluate_deferred(LinkedModuleGraph &graph, usize index)
+        -> Result<Completion, Diagnostic> {
+        using Status = LinkedModuleGraph::EvaluationStatus;
+        if (!owns_realm(graph.records()[index].instance.realm_id()))
+            return Ok(type_error("module belongs to another runtime"_str));
+        // A nested synchronous walk may not join an active DFS stack or start async work.
+        Vec<usize> pending;
+        pending.push(usize(index));
+        rstd::collections::HashSet<usize> visited;
+        while (!pending.is_empty()) {
+            auto next = pending.pop().unwrap();
+            if (!visited.insert(usize(next)))
+                continue;
+            const auto &record = graph.records()[next];
+            if (record.status == Status::Evaluating)
+                return Ok(type_error("cannot synchronously evaluate a module cycle"_str));
+            if (record.status == Status::EvaluatingAsync || record.instance.has_top_level_await())
+                return Ok(
+                    type_error("cannot synchronously evaluate a graph with top-level await"_str));
+            if (record.status != Status::Evaluated)
+                for (auto dependency : record.dependencies)
+                    pending.push(usize(dependency));
+        }
+        CounterGuard evaluating(active_module_evaluations_);
+        auto result = rstd_try(evaluate_graph_entry(graph, index));
+        if (result.abrupt())
+            return Ok(rstd::move(result));
+        return Ok(Completion::normal(graph.records()[index].instance.namespace_object_.value()));
+    }
+
   public:
     auto evaluate_module(ModuleInstance &module, RunOptions options = {})
         -> Result<Execution, Diagnostic> {
@@ -6716,30 +6870,13 @@ class Runtime {
         auto capability = created.as_Capability().value;
         graph.records()[index].top_level_capability = Some(PromiseCapability(capability));
         graph.records()[index].capability_roots = builtins::promise::retain(context, capability);
-        Vec<usize> stack;
-        usize next_index{};
-        auto evaluated = evaluate_graph_record(graph, index, stack, next_index, 0);
-        if (evaluated.is_err()) {
-            auto error = evaluated.unwrap_err();
-            for (auto member : stack) {
-                auto &unfinished = graph.records()[member];
-                unfinished.status = LinkedModuleGraph::EvaluationStatus::Evaluated;
-                unfinished.instance.failure_ = Some(Diagnostic(error));
-            }
-            graph.records()[index].instance.failure_ = Some(Diagnostic(error));
+        auto evaluated = evaluate_graph_entry(graph, index);
+        if (!evaluated) {
             graph.records()[index].top_level_capability = None<PromiseCapability>();
             graph.records()[index].capability_roots = {};
-            return Err(rstd::move(error));
+            return Err(evaluated.unwrap_err());
         }
         auto result = evaluated.unwrap();
-        if (result.abrupt())
-            for (auto member : stack) {
-                auto &unfinished = graph.records()[member];
-                unfinished.status = LinkedModuleGraph::EvaluationStatus::Evaluated;
-                unfinished.async_order = None<usize>();
-                unfinished.instance.evaluated_ = true;
-                unfinished.instance.error_ = Some(heap_.root(*result.value()).unwrap());
-            }
         if (result.abrupt())
             rstd_try(settle_module_capability(graph, index, true, *result.value()));
         else if (graph.records()[index].status == LinkedModuleGraph::EvaluationStatus::Evaluated)

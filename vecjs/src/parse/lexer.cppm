@@ -507,6 +507,8 @@ class Lexer {
 
     Lexer(Source &&) = delete;
 
+    static auto requires_separator(unsigned last, unsigned next) -> bool;
+
     auto checkpoint() const -> Cursor<u16>::checkpoint_type { return cursor_.checkpoint(); }
     void rewind(Cursor<u16>::checkpoint_type point) { cursor_.rewind(point); }
 
@@ -573,7 +575,8 @@ class Lexer {
 
 } // namespace vecjs
 
-auto vecjs::Lexer::punctuator() -> Result<TokenData, Diagnostic> {
+namespace vecjs {
+struct PunctuatorTable {
     struct Entry {
         ref<str> text;
         Punctuator kind;
@@ -651,6 +654,32 @@ auto vecjs::Lexer::punctuator() -> Result<TokenData, Diagnostic> {
         }
         return index;
     }();
+};
+
+auto Lexer::requires_separator(unsigned last, unsigned next) -> bool {
+    auto word = [](unsigned c) {
+        return c >= 128 || c == '$' || c == '_' || c == '\\' || (c >= '0' && c <= '9') ||
+               (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    // Identifiers may end in a Unicode escape, numbers in '.', and regexps in '/'.
+    if ((word(last) || last == '}' || last == '.' || last == '/') && word(next))
+        return true;
+    if ((last >= '0' && last <= '9' && next == '.') ||
+        (last == '/' && (next == '/' || next == '*')))
+        return true;
+    const auto &index = PunctuatorTable::by_initial;
+    for (auto i = last < 128 ? index.first[last] : 0; i; i = index.next[i - 1]) {
+        auto text = PunctuatorTable::entries[i - 1].text;
+        if (text.size() > usize(1) && text[usize(1)].to_primitive() == next)
+            return true;
+    }
+    return (last == '<' && next == '!') || (last == '!' && next == '-') ||
+           (last == '-' && next == '>');
+}
+
+auto Lexer::punctuator() -> Result<TokenData, Diagnostic> {
+    const auto &entries = PunctuatorTable::entries;
+    const auto &by_initial = PunctuatorTable::by_initial;
     const auto initial = peek();
     for (auto i = initial < 128 ? by_initial.first[initial] : 0; i; i = by_initial.next[i - 1]) {
         const auto &entry = entries[i - 1];
@@ -668,3 +697,4 @@ auto vecjs::Lexer::punctuator() -> Result<TokenData, Diagnostic> {
     take();
     return Err(error(begin, "unexpected source character"_str));
 }
+} // namespace vecjs

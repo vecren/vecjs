@@ -4,6 +4,8 @@ module;
 module vecjs.host;
 
 import :modules.package;
+import :modules.commonjs;
+import licrypto;
 import :modules.loader;
 import :modules.paths;
 import :io;
@@ -18,12 +20,26 @@ namespace vecjs::host {
 namespace {
 using Json = rstd::json::Value;
 constexpr usize max_modules{4096};
+constexpr usize max_name{4096};
 constexpr usize max_requests{65536};
 constexpr usize max_code{4 * 1024 * 1024};
 constexpr usize max_package{64 * 1024 * 1024};
 
 auto index_value(usize index) -> Json {
     return Json::Number(rstd::json::Number::from_u64(u64(index.to_primitive())));
+}
+
+auto encode_map(SourceMap map) -> Json {
+    rstd::json::Array sources, contents;
+    sources.push(Json::String(rstd::move(map.source)));
+    contents.push(Json::String(rstd::move(map.content)));
+    Json object;
+    object["version"_str] = index_value(usize(3));
+    object["sources"_str] = Json::Array(rstd::move(sources));
+    object["sourcesContent"_str] = Json::Array(rstd::move(contents));
+    object["names"_str] = Json::Array(rstd::json::Array{});
+    object["mappings"_str] = Json::String(rstd::move(map.mappings));
+    return object;
 }
 
 auto index_in(const Json &value, usize count) -> Option<usize> {
@@ -58,12 +74,18 @@ class PackageBuilder : private detail::ModulePaths {
         ModuleId id;
         String code;
         bool json;
+        detail::CommonJsUnit cjs{};
+        Option<PreparedModule> prepared{};
+        Vec<JsString> used{};
+        bool keep_all{};
+        detail::CommonJsRole role{};
     };
 
     BuildOptions options_;
+    detail::CommonJsCompiler cjs_;
     ModuleGraph graph_;
     Vec<File> files_;
-    rstd::collections::HashMap<String, usize> indices_[2];
+    rstd::collections::HashMap<String, usize> indices_[6];
     bool has_external_{};
     usize requests_{}, bytes_{};
 
@@ -96,9 +118,10 @@ class PackageBuilder : private detail::ModulePaths {
         return Ok(rstd::move(*resolved));
     }
 
-    auto add(JsString path, bool json) -> Result<usize, String> {
+    auto add(JsString path, bool json, detail::CommonJsRole role = {}, bool main = false)
+        -> Result<usize, String> {
         auto file = path.to_utf8_lossy();
-        auto &index = indices_[json];
+        auto &index = indices_[static_cast<unsigned>(role) * 2 + json];
         if (auto known = index.get(file))
             return Ok(usize(**known));
         if (files_.len() >= max_modules)
@@ -106,37 +129,107 @@ class PackageBuilder : private detail::ModulePaths {
         auto native = ref<Path>(file.as_str());
         if (is_module_package(native))
             return Err(rstd::format("{}: nested module packages are unsupported", file));
-        auto loaded = detail::read_source(native);
-        if (!loaded)
-            return Err(rstd::format("{}: {}", file, loaded.unwrap_err().message));
-        auto source = loaded.unwrap();
-        String code;
-        ModuleId id{};
+        if (options_.inputs && role != detail::CommonJsRole::Runtime)
+            options_.inputs->track(native);
+        File unit{rstd::move(path), {}, {}, json};
+        unit.role = role;
+        if (!json)
+            unit.cjs = rstd_try(cjs_.prepare(unit.path, role, main));
+        auto read = [&]() -> Result<Source, String> {
+            if (unit.cjs.esm)
+                return Ok(unit.cjs.esm->script().source().clone());
+            if (unit.cjs)
+                return Ok(Source(JsString::from_utf8(unit.cjs.code.as_str()), file.clone()));
+            auto loaded = detail::read_source(native);
+            if (!loaded)
+                return Err(rstd::format("{}: {}", file, loaded.unwrap_err().message));
+            return Ok(loaded.unwrap());
+        };
+        auto source = rstd_try(read());
         if (json) {
             auto added = graph_.add_json(source);
             if (!added)
                 return Err(diagnostic(source, added.unwrap_err()));
-            id = added.unwrap();
-            code = source.text().to_utf8_lossy();
+            unit.id = added.unwrap();
+            unit.code = source.text().to_utf8_lossy();
         } else {
-            auto syntax = file_parse_options(source.name(), options_.jsx_runtime);
-            auto transformed = transform_module(source.clone(), syntax);
-            if (!transformed)
-                return Err(diagnostic(source, transformed.unwrap_err()));
-            if (auto error = dynamic_import_error(transformed->script))
+            auto syntax =
+                unit.cjs ? ParseOptions{} : file_parse_options(source.name(), options_.jsx_runtime);
+            auto prepared =
+                unit.cjs.esm ? Result<PreparedModule, Diagnostic>(Ok(unit.cjs.esm.take().unwrap()))
+                             : prepare_module(source.clone(), syntax);
+            if (!prepared)
+                return Err(diagnostic(source, prepared.unwrap_err()));
+            if (auto error = dynamic_import_error(prepared->script()))
                 return Err(diagnostic(source, *error));
-            if (!transformed->code.is_well_formed())
-                return Err(rstd::format("{}: generated code is not well-formed Unicode", file));
-            code = transformed->code.to_utf8_lossy();
-            id = graph_.add(rstd::move(transformed->script)).unwrap();
+            unit.id = graph_.add(Script(prepared->script())).unwrap();
+            unit.prepared = Some(prepared.unwrap());
         }
-        if (code.len() > max_code || code.len() > max_package - bytes_)
+        auto size =
+            unit.prepared ? unit.prepared->script().source().text().length() : unit.code.len();
+        if (size > max_code || size > max_package - bytes_)
             return Err(rstd::format("{}: module package size limit exceeded", file));
-        bytes_ += code.len();
+        bytes_ += size;
+        unit.keep_all = main || bool(unit.cjs);
         auto slot = files_.len();
         (void)index.insert(rstd::move(file), usize(slot));
-        files_.push(File{rstd::move(path), id, rstd::move(code), json});
+        files_.push(rstd::move(unit));
         return Ok(slot);
+    }
+
+    auto emit(usize index, Json &record) -> Result<rstd::empty, String> {
+        auto &unit = files_[index];
+        auto logical = name(unit.path, index);
+        if (unit.prepared) {
+            TransformOptions options{.minify = options_.minify,
+                                     .tree_shaking = options_.tree_shaking && !unit.cjs,
+                                     .sourcemap = options_.sourcemap && !unit.cjs,
+                                     .source_name = logical.as_str()};
+            if (options.tree_shaking && !unit.keep_all)
+                options.used_exports = Some(unit.used.as_slice());
+            auto output = unit.prepared->emit(options);
+            if (!output.code.is_well_formed())
+                return Err(rstd::format("{}: generated code is not well-formed Unicode", logical));
+            unit.code = output.code.to_utf8_lossy();
+            if (output.sourcemap) {
+                auto map = output.sourcemap.unwrap();
+                auto size = map.content.len() + map.mappings.len();
+                if (size > max_package - bytes_)
+                    return Err("module package size limit exceeded"_Str);
+                bytes_ += size;
+                record["sourceMap"_str] = encode_map(rstd::move(map));
+            }
+        }
+        if (unit.code.len() > max_code || unit.code.len() > max_package - bytes_)
+            return Err(rstd::format("{}: module package size limit exceeded", logical));
+        bytes_ += unit.code.len();
+        if (options_.precompile && !unit.json) {
+            auto script = graph_.script(unit.id).unwrap();
+            auto generated = JsString::from_utf8(unit.code.as_str());
+            // Persist offsets and function ids from the exact JavaScript the loader will parse.
+            if (script.source().text() != generated) {
+                Source source(rstd::move(generated), logical.clone());
+                auto parsed = parse_module(source.clone());
+                if (!parsed)
+                    return Err(diagnostic(source, parsed.unwrap_err()));
+                script = parsed.unwrap();
+            }
+            auto image = bytecode::serialize(script);
+            if (!image)
+                return Err(diagnostic(script.source(), image.unwrap_err()));
+            auto encoded = licrypto::base64_encode(image->as_slice());
+            if (encoded.len() > max_package - bytes_)
+                return Err("module package size limit exceeded"_Str);
+            bytes_ += encoded.len();
+            record["bytecode"_str] = Json::String(rstd::move(encoded));
+        }
+        if (unit.role == detail::CommonJsRole::Factory)
+            logical.push_str(".factory.js"_str);
+        if (logical.len() > max_name)
+            return Err("module name exceeds package limit"_Str);
+        record["name"_str] = Json::String(rstd::move(logical));
+        record["source"_str] = Json::String(rstd::move(unit.code));
+        return Ok(rstd::empty{});
     }
 
     auto collect(usize index) -> Result<Json, String> {
@@ -144,8 +237,6 @@ class PackageBuilder : private detail::ModulePaths {
         auto path = files_[index].path;
         auto id = files_[index].id;
         Json record;
-        record["name"_str] = Json::String(name(path, index));
-        record["source"_str] = Json::String(rstd::move(files_[index].code));
         record["type"_str] = Json::String(files_[index].json ? "json"_Str : "js"_Str);
         if (files_[index].json)
             return Ok(rstd::move(record));
@@ -158,6 +249,7 @@ class PackageBuilder : private detail::ModulePaths {
         // Request indices can change when a transform emits a synthetic import.
         Json imports = Json::Object(rstd::json::Map::make());
         Json json_imports = Json::Object(rstd::json::Map::make());
+        Vec<Option<usize>> targets;
         for (usize i{}; i < dependencies.len(); ++i) {
             const auto &request = dependencies[i];
             auto fail = [&](ref<str> message) {
@@ -167,7 +259,10 @@ class PackageBuilder : private detail::ModulePaths {
             if (!request.specifier.is_well_formed())
                 return Err(fail("invalid module specifier"_str));
             auto specifier = request.specifier.to_utf8_lossy();
-            bool external = false;
+            const bool synthetic = bool(files_[index].cjs);
+            auto edge =
+                synthetic ? files_[index].cjs.edge(request.specifier) : detail::CommonJsEdge{};
+            bool external = edge.external;
             for (const auto &item : options_.external)
                 external |= item == request.specifier;
             if (external) {
@@ -175,17 +270,44 @@ class PackageBuilder : private detail::ModulePaths {
                     return Err(fail("builtin module attributes are not supported"_str));
                 imports[specifier.as_str()] = Json::String("external"_Str);
                 has_external_ = true;
+                targets.push(None<usize>());
                 continue;
             }
             auto json = request_is_json(request.attributes.as_slice());
             if (!json)
                 return Err(fail(json.unwrap_err().message));
-            auto resolved = resolve(path, request.specifier);
-            if (!resolved)
-                return Err(fail(resolved.unwrap_err().as_str()));
-            auto target = rstd_try(add(resolved.unwrap(), *json));
+            if (!synthetic) {
+                auto resolved = resolve(path, request.specifier);
+                if (!resolved)
+                    return Err(fail(resolved.unwrap_err().as_str()));
+                edge.path = resolved.unwrap();
+                edge.json = *json;
+            }
+            auto target = rstd_try(add(rstd::move(edge.path), edge.json, edge.role));
+            targets.push(Some(usize(target)));
             graph_.connect(id, i, files_[target].id).unwrap();
-            (*json ? json_imports : imports)[specifier.as_str()] = index_value(target);
+            auto &value = (*json ? json_imports : imports)[specifier.as_str()];
+            if (edge.deferred) {
+                auto deferred = graph_.defer(id, i);
+                if (!deferred)
+                    return Err(fail(deferred.unwrap_err().message));
+                value["deferred"_str] = index_value(target);
+            } else
+                value = index_value(target);
+        }
+        if (options_.tree_shaking) {
+            for (const auto &binding : script.import_entries()) {
+                if (auto target = targets[binding.request]) {
+                    auto &imported = files_[*target];
+                    if (binding.kind == ImportNameKind::Namespace || files_[index].cjs)
+                        imported.keep_all = true;
+                    else
+                        imported.used.push(JsString(binding.import_name));
+                }
+            }
+            for (const auto &binding : script.export_entries())
+                if (binding.request && targets[*binding.request])
+                    files_[*targets[*binding.request]].keep_all = true;
         }
         record["imports"_str] = rstd::move(imports);
         record["jsonImports"_str] = rstd::move(json_imports);
@@ -194,7 +316,9 @@ class PackageBuilder : private detail::ModulePaths {
 
   public:
     PackageBuilder(JsString root, BuildOptions options)
-        : ModulePaths(rstd::move(root)), options_(options) {}
+        : ModulePaths(rstd::move(root)), options_(options),
+          cjs_(root_, options.resolver, options.external, true, options.require_targets,
+               options.inputs) {}
 
     auto build(ref<Path> entry) -> Result<String, String> {
         auto path = canonical(entry);
@@ -204,7 +328,7 @@ class PackageBuilder : private detail::ModulePaths {
         for (const auto &external : options_.external)
             if (auto result = validate_builtin_name(external); !result)
                 return Err(String::make(result.unwrap_err().message));
-        auto first = rstd_try(add(rstd::move(*path), false));
+        auto first = rstd_try(add(rstd::move(*path), false, {}, true));
         rstd::json::Array modules;
         for (usize i{}; i < files_.len(); ++i)
             modules.push(rstd_try(collect(i)));
@@ -213,6 +337,9 @@ class PackageBuilder : private detail::ModulePaths {
             has_external_ ? graph_.validate_available_bindings() : graph_.validate(root);
         if (!validation)
             return Err(diagnostic(graph_.script(root).unwrap().source(), validation.unwrap_err()));
+        bytes_ = {};
+        for (usize i{}; i < files_.len(); ++i)
+            rstd_try(emit(i, modules[i]));
         Json package;
         package["format"_str] = Json::String("vecjs"_Str);
         package["version"_str] = index_value(usize(1));
@@ -225,6 +352,10 @@ class PackageBuilder : private detail::ModulePaths {
     }
 };
 } // namespace
+
+auto source_map_json(SourceMap map) -> String {
+    return rstd::json::to_string(encode_map(rstd::move(map)));
+}
 
 auto build_package(ref<Path> entry, ref<Path> root, BuildOptions options)
     -> Result<String, String> {
@@ -278,12 +409,13 @@ auto FileModuleLoader::decode_package(ref<str> text, JsString path)
         return Err(fail("invalid module package entry"_str));
 
     // Register every source before connecting edges so cycles keep standard ESM semantics.
+    rstd::collections::HashMap<usize, String> images;
     auto ids = Vec<ModuleId>::with_capacity((*records)->len());
     for (const auto &record : **records) {
         auto name = record["name"_str].as_str();
         auto source = record["source"_str].as_str();
-        if (!name || name->is_empty() || !ref<Path>(*name).is_safe_relative() || !source ||
-            source->len() > max_code)
+        if (!name || name->is_empty() || name->len() > max_name ||
+            !ref<Path>(*name).is_safe_relative() || !source || source->len() > max_code)
             return Err(fail("invalid module package source"_str));
         Source text(JsString::from_utf8(*source), String::make(*name));
         if (record["type"_str] == "json"_str) {
@@ -299,7 +431,10 @@ auto FileModuleLoader::decode_package(ref<str> text, JsString path)
                 return Err(ModuleLoadFailure{script.unwrap_err()});
             if (auto error = dynamic_import_error(*script))
                 return Err(ModuleLoadFailure{rstd::move(*error)});
-            ids.push(graph_.add(script.unwrap()).unwrap());
+            auto id = graph_.add(script.unwrap()).unwrap();
+            ids.push(ModuleId(id));
+            if (auto encoded = record["bytecode"_str].as_str())
+                (void)images.insert(usize(id.index), String::make(*encoded));
         } else {
             return Err(fail("invalid module package source type"_str));
         }
@@ -341,9 +476,16 @@ auto FileModuleLoader::decode_package(ref<str> text, JsString path)
                 }
                 destination = *external;
             } else {
-                auto index = index_in(target, ids.len());
+                bool deferred =
+                    !*json && target.is_object() && target.as_Object().value.len() == usize(1);
+                auto index = index_in(deferred ? target["deferred"_str] : target, ids.len());
                 if (!index || graph_.is_json(ids[*index]).unwrap() != *json)
                     return Err(fail("invalid module package dependency"_str));
+                if (deferred) {
+                    auto result = graph_.defer(id, j);
+                    if (!result)
+                        return Err(ModuleLoadFailure{result.unwrap_err()});
+                }
                 destination = ids[*index];
             }
             auto connected = graph_.connect(id, j, destination);
@@ -351,7 +493,30 @@ auto FileModuleLoader::decode_package(ref<str> text, JsString path)
                 return Err(ModuleLoadFailure{connected.unwrap_err()});
         }
     }
+    images_ = rstd::move(images);
     package_ = Some(File{rstd::move(path), ids[*entry], false});
     return Ok(ModuleId(ids[*entry]));
+}
+
+auto FileModuleLoader::restore_bytecode(Runtime &runtime, LinkedModuleGraph &graph,
+                                        bool trusted) const -> usize {
+    usize restored{};
+    if (images_.is_empty())
+        return restored;
+    for (usize i{}; i < graph.size(); ++i) {
+        auto id = graph.id_at(i);
+        if (id.graph != &graph_)
+            continue;
+        auto image = images_.get(id.index);
+        if (!image)
+            continue;
+        auto bytes = licrypto::base64_decode((**image).as_str());
+        if (!bytes)
+            continue;
+        auto result = runtime.install_module_bytecode(graph, i, bytes->as_slice(), trusted);
+        if (result)
+            restored += *result;
+    }
+    return restored;
 }
 } // namespace vecjs::host

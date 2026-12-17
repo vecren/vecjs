@@ -8,6 +8,7 @@ import rstd;
 
 using rstd::rc::make_rc;
 using rstd::rc::Rc;
+using namespace rstd::literals;
 using namespace rstd::prelude;
 
 export namespace vecjs {
@@ -31,15 +32,21 @@ constexpr auto whitespace(unsigned cp) -> bool {
 
 class Source {
     JsString text_;
-    String name_;
+    Rc<String> name_;
+
+    Source(const Source &) = default;
 
   public:
-    explicit Source(JsString text, String name = {})
-        : text_(rstd::move(text)), name_(rstd::move(name)) {}
+    explicit Source(JsString text, String name = {}) : text_(rstd::move(text)) {
+        if (!name.is_empty())
+            name_ = make_rc<String>(rstd::move(name));
+    }
+    Source(Source &&) = default;
+    auto operator=(Source &&) -> Source & = default;
 
-    auto clone() const -> Source { return Source(text_, name_.clone()); }
+    auto clone() const -> Source { return Source(*this); }
     auto text() const -> const JsString & { return text_; }
-    auto name() const -> ref<str> { return name_.as_str(); }
+    auto name() const -> ref<str> { return name_ ? name_->as_str() : ""_str; }
 
     auto position(usize offset) const -> SourcePosition {
         rstd_assert(offset <= text_.length());

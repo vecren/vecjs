@@ -32,10 +32,14 @@ class ExportResolution {
 };
 
 class ModuleGraph {
+    struct Dependency {
+        Option<ModuleId> target;
+        bool deferred{};
+    };
     struct Node {
         Option<Script> script;
         Option<json::Document> json_document;
-        Vec<Option<ModuleId>> dependencies;
+        Vec<Dependency> dependencies;
         Option<Vec<HostModuleExport>> host_exports;
     };
     struct Visit {
@@ -56,23 +60,27 @@ class ModuleGraph {
             return Err(host_error("invalid module id"_str));
         return Ok(&nodes_[id.index]);
     }
-    auto dependency(ModuleId id, usize request, Lookup *lookup = nullptr) const
-        -> Result<ModuleId, Diagnostic> {
+    auto edge(ModuleId id, usize request) const -> Result<const Dependency *, Diagnostic> {
         const auto *source = rstd_try(node(id));
         if (request >= source->dependencies.len())
             return Err(host_error("invalid module request"_str));
-        if (source->dependencies[request].is_none()) {
+        return Ok(&source->dependencies[request]);
+    }
+    auto dependency(ModuleId id, usize request, Lookup *lookup = nullptr) const
+        -> Result<ModuleId, Diagnostic> {
+        const auto &target = rstd_try(edge(id, request))->target;
+        if (!target) {
             if (lookup)
                 lookup->unconnected = true;
             return Err(host_error("module request is not connected"_str));
         }
-        return Ok(*source->dependencies[request]);
+        return Ok(*target);
     }
-    static auto connected_module(ref<Option<ModuleId>> dependency) -> ModuleId {
-        return **dependency;
+    static auto connected_module(ref<Dependency> dependency) -> ModuleId {
+        return *dependency->target;
     }
-    using Neighbors = decltype(rstd::mtp::declval<const Vec<Option<ModuleId>> &>().iter().rev().map(
-        &connected_module));
+    using Neighbors =
+        decltype(rstd::mtp::declval<const Vec<Dependency> &>().iter().rev().map(&connected_module));
     auto traversal() const {
         return ligraph::traversal_view<ModuleId, Diagnostic>(
             [this](ModuleId id) -> Result<rstd::empty, Diagnostic> {
@@ -223,7 +231,7 @@ class ModuleGraph {
         for (const auto &import : script.import_entries()) {
             if (import.kind == ImportNameKind::Namespace)
                 continue;
-            if (allow_unconnected && !module->dependencies[import.request])
+            if (allow_unconnected && !module->dependencies[import.request].target)
                 continue;
             auto target = rstd_try(dependency(id, import.request));
             rstd_try(check(target, import.import_name, import.request,
@@ -246,9 +254,9 @@ class ModuleGraph {
     auto add(Script script) -> Result<ModuleId, Diagnostic> {
         if (!script.is_module())
             return Err(host_error("expected a module parse result"_str));
-        Vec<Option<ModuleId>> dependencies;
+        Vec<Dependency> dependencies;
         for (usize request{}; request < script.module_requests().len(); ++request)
-            dependencies.push(None<ModuleId>());
+            dependencies.push(Dependency{});
         auto id = ModuleId{this, nodes_.len()};
         nodes_.push(
             Node{Some(rstd::move(script)), None<json::Document>(), rstd::move(dependencies)});
@@ -294,14 +302,30 @@ class ModuleGraph {
     auto connect(ModuleId source, usize request, ModuleId target)
         -> Result<rstd::empty, Diagnostic> {
         rstd_try(node(target));
-        const auto *record = rstd_try(node(source));
-        if (request >= record->dependencies.len())
-            return Err(host_error("invalid module request"_str));
-        auto &slot = nodes_[source.index].dependencies[request];
+        rstd_try(edge(source, request));
+        auto &slot = nodes_[source.index].dependencies[request].target;
         if (slot.is_some() && *slot != target)
             return Err(host_error("module request has a different target"_str));
         slot = Some(target);
         return Ok(rstd::empty{});
+    }
+    auto defer(ModuleId source, usize request) -> Result<rstd::empty, Diagnostic> {
+        rstd_try(edge(source, request));
+        const auto &script = *nodes_[source.index].script;
+        if (!script.module_requests()[request].namespace_only)
+            return Err(host_error("only namespace imports can be deferred"_str));
+        for (const auto &entry : script.export_entries()) {
+            if (entry.kind != ExportKind::Local)
+                continue;
+            for (const auto &binding : script.import_entries())
+                if (binding.request == request && binding.local_name == entry.local_name)
+                    return Err(host_error("cannot defer a re-exported namespace"_str));
+        }
+        nodes_[source.index].dependencies[request].deferred = true;
+        return Ok(rstd::empty{});
+    }
+    auto is_deferred(ModuleId source, usize request) const -> Result<bool, Diagnostic> {
+        return Ok(rstd_try(edge(source, request))->deferred);
     }
     auto script(ModuleId id) const -> Result<Script, Diagnostic> {
         const auto *module = rstd_try(node(id));

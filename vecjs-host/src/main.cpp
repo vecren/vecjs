@@ -3,6 +3,7 @@
 #endif
 
 import vecjs;
+import licrypto;
 import vecjs.host;
 import rstd.argparse;
 
@@ -84,7 +85,15 @@ static auto parse_arguments(Command command, Vec<OsString> args)
     return Ok(rstd::move(outcome).as_Parsed().value);
 }
 
-static int write_output(ref<Path> entry, Option<ref<OsString>> output, ref<str> contents) {
+static bool overwrites_entry(ref<Path> entry, ref<Path> output) {
+    auto existing = FileModuleLoader::canonical_path(output);
+    if (!existing || existing != FileModuleLoader::canonical_path(entry))
+        return false;
+    rstd::io::eprintln("refusing to overwrite entry module {}", entry);
+    return true;
+}
+
+static int write_output(Option<ref<Path>> output, ref<str> contents) {
     if (!output) {
         auto stream = rstd::io::stdout();
         auto written = rstd::io::write_all(stream, contents.as_bytes());
@@ -94,12 +103,7 @@ static int write_output(ref<Path> entry, Option<ref<OsString>> output, ref<str> 
         }
         return 0;
     }
-    auto path = ref<Path>((**output).as_os_str());
-    if (auto existing = FileModuleLoader::canonical_path(path);
-        existing && existing == FileModuleLoader::canonical_path(entry)) {
-        rstd::io::eprintln("refusing to overwrite entry module {}", entry);
-        return 64;
-    }
+    auto path = *output;
     auto written = rstd::fs::write_atomic_if_changed(path, contents.as_bytes());
     if (written.is_err()) {
         rstd::io::eprintln("{}: {}", path, written.unwrap_err());
@@ -108,10 +112,50 @@ static int write_output(ref<Path> entry, Option<ref<OsString>> output, ref<str> 
     return 0;
 }
 
-static int compile_entry(Vec<OsString> args, bool package) {
+static int write_transform(ref<Path> entry, Option<ref<Path>> output, TransformedModule module) {
+    auto code = module.code.to_utf8_lossy();
+    if (!module.sourcemap)
+        return write_output(output, code.as_str());
+    auto sourcemap = host::source_map_json(module.sourcemap.unwrap());
+    code.push_str("\n//# sourceMappingURL="_str);
+    if (output) {
+        auto destination = output->to_str();
+        if (!destination || !output->file_name())
+            return 64;
+        auto map = rstd::format("{}.map", *destination);
+        auto path = ref<Path>(map.as_str());
+        if (overwrites_entry(entry, path))
+            return 64;
+        if (auto result = write_output(Some(path), sourcemap.as_str()))
+            return result;
+        auto filename = path.file_name().unwrap().to_str().unwrap();
+        constexpr auto hex = "0123456789ABCDEF"_bytes;
+        for (auto byte : filename.as_bytes()) {
+            auto c = byte.to_primitive();
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '.' || c == '_' || c == '-')
+                code.push_ascii(static_cast<char>(c));
+            else {
+                code.push_ascii('%');
+                code.push_ascii(static_cast<char>(hex[usize(c >> 4)].to_primitive()));
+                code.push_ascii(static_cast<char>(hex[usize(c & 15)].to_primitive()));
+            }
+        }
+    } else {
+        code.push_str("data:application/json;base64,"_str);
+        code.push_str(licrypto::base64_encode(sourcemap.as_str()).as_str());
+    }
+    code.push_ascii('\n');
+    return write_output(output, code.as_str());
+}
+
+static int compile_entry(Vec<OsString> args, bool package, bool watch) {
     using rstd::argparse::ArgKey;
-    auto command = Command::make(package ? "vecjs build"_str : "vecjs transform"_str);
-    command.about(package
+    auto command = Command::make(watch     ? "vecjs watch"_str
+                                 : package ? "vecjs build"_str
+                                           : "vecjs transform"_str);
+    command.about(watch ? "Run a module graph and reload changes in process"_str
+                  : package
                       ? "Build a self-contained .vjs module package with optional host imports"_str
                       : "Transform a single JS, JSX, TS or TSX module to JavaScript"_str);
     auto file_key = command.add_arg(
@@ -125,9 +169,32 @@ static int compile_entry(Vec<OsString> args, bool package) {
                                        .long_name("jsx-runtime"_str)
                                        .value_name("MODULE"_str)
                                        .help("Import jsx(type, props, site) from MODULE"_str));
+    command.add_arg(Arg<bool>::flag("minify"_str)
+                        .long_name("minify"_str)
+                        .help("Remove comments and redundant whitespace"_str));
+    command.add_arg(Arg<bool>::flag("tree-shaking"_str)
+                        .long_name("tree-shaking"_str)
+                        .help("Remove unused pure declarations"_str));
+    command.add_arg(Arg<bool>::flag("sourcemap"_str)
+                        .long_name("sourcemap"_str)
+                        .help("Emit source maps with original source content"_str));
     Option<ArgKey<OsString>> root_key, pnp_key;
-    Option<ArgKey<String>> external_key;
+    Option<ArgKey<String>> external_key, targets_key;
     if (package) {
+        if (!watch)
+            command.add_arg(
+                Arg<bool>::flag("watch"_str)
+                    .long_name("watch"_str)
+                    .help("Rebuild the output package on input changes without executing it"_str));
+        command.add_arg(Arg<bool>::flag("precompile"_str)
+                            .long_name("precompile"_str)
+                            .help("Include portable bytecode caches in the package"_str));
+        targets_key =
+            Some(command.add_arg(Arg<String>::value("require-target"_str, string_parser())
+                                     .long_name("require-target"_str)
+                                     .value_name("MODULE"_str)
+                                     .append()
+                                     .help("Include a dynamic CommonJS target (repeatable)"_str)));
         root_key = Some(command.add_arg(
             Arg<OsString>::value("module-root"_str, os_string_parser())
                 .long_name("module-root"_str)
@@ -150,7 +217,18 @@ static int compile_entry(Vec<OsString> args, bool package) {
     auto matches = parsed.unwrap();
     auto file = matches.get_one(file_key).unwrap();
     auto entry = ref<Path>((**file).as_os_str());
-    auto output = matches.get_one(out_key).unwrap();
+    auto outfile = matches.get_one(out_key).unwrap();
+    auto output = outfile ? Some(ref<Path>((**outfile).as_os_str())) : None<ref<Path>>();
+    if (output && overwrites_entry(entry, *output))
+        return 64;
+    bool rebuild = package && !watch && matches.contains("watch"_str);
+    if (rebuild && !output) {
+        rstd::io::eprintln("build --watch requires --outfile");
+        return 64;
+    }
+    auto minify = matches.contains("minify"_str);
+    auto shake = matches.contains("tree-shaking"_str);
+    auto map = matches.contains("sourcemap"_str);
     auto runtime = matches.get_one(jsx_key).unwrap();
     auto factory = runtime ? (**runtime).as_str() : ""_str;
     if (!package) {
@@ -158,11 +236,15 @@ static int compile_entry(Vec<OsString> args, bool package) {
         if (input.is_err())
             return input.unwrap_err();
         auto source = input.unwrap();
-        auto transformed =
-            transform_module(source.clone(), file_parse_options(source.name(), factory));
+        auto transformed = transform_module(
+            source.clone(), file_parse_options(source.name(), factory),
+            {.minify = minify,
+             .tree_shaking = shake,
+             .sourcemap = map,
+             .source_name = entry.file_name().unwrap().to_str().unwrap_or("<input>"_str)});
         if (transformed.is_err())
             return report(source, transformed.unwrap_err());
-        return write_output(entry, output, transformed->code.to_utf8_lossy().as_str());
+        return write_transform(entry, output, transformed.unwrap());
     }
 
     auto base = matches.get_one(*root_key).unwrap();
@@ -174,23 +256,73 @@ static int compile_entry(Vec<OsString> args, bool package) {
     if (auto values = matches.get_many(*external_key).unwrap())
         while (auto name = values->next())
             external.push(JsString::from_utf8((**name).as_str()));
-    host::BuildOptions options{.jsx_runtime = factory, .external = external.as_slice()};
-    Option<host::PnpResolver> resolver;
-    if (auto path = matches.get_one(*pnp_key).unwrap()) {
-        auto pnp = host::PnpResolver::open(ref<Path>((**path).as_os_str()), Some(root));
-        if (pnp.is_err()) {
-            rstd::io::eprintln("{}: {}", (**path).as_os_str().display(), pnp.unwrap_err());
-            return 5;
+    Vec<JsString> targets;
+    if (auto values = matches.get_many(*targets_key).unwrap())
+        while (auto value = values->next())
+            targets.push(JsString::from_utf8((**value).as_str()));
+    auto path = matches.get_one(*pnp_key).unwrap();
+    auto build = [&](host::BuildInputs *inputs) -> Result<String, String> {
+        host::BuildOptions options{.jsx_runtime = factory,
+                                   .external = external.as_slice(),
+                                   .minify = minify,
+                                   .tree_shaking = shake,
+                                   .sourcemap = map,
+                                   .precompile = matches.contains("precompile"_str),
+                                   .require_targets = targets.as_slice(),
+                                   .inputs = inputs};
+        Option<host::PnpResolver> resolver;
+        if (path) {
+            auto config = ref<Path>((**path).as_os_str());
+            if (inputs)
+                inputs->track(config);
+            auto pnp = host::PnpResolver::open(config, Some(root), inputs);
+            if (!pnp)
+                return Err(rstd::format("{}: {}", config, pnp.unwrap_err()));
+            resolver = Some(pnp.unwrap());
+            options.resolver = resolver->resolver();
         }
-        resolver = Some(pnp.unwrap());
-        options.resolver = resolver->resolver();
+        return host::build_package(entry, root, options);
+    };
+    host::HotSession session;
+    String last_error;
+    const bool watching = watch || rebuild;
+    for (;;) {
+        host::BuildInputs inputs;
+        auto built = build(watching ? &inputs : nullptr);
+        if (!built) {
+            auto error = built.unwrap_err();
+            if (last_error != error)
+                rstd::io::eprintln("{}", error);
+            if (!watching)
+                return 5;
+            last_error = rstd::move(error);
+            rstd::thread::sleep(rstd::time::Duration::from_millis(u64(400)));
+            continue;
+        }
+        if (!watching)
+            return write_output(output, built->as_str());
+        if (output && inputs.contains(*output)) {
+            rstd::io::eprintln("refusing to overwrite a build input {}", *output);
+            return 64;
+        }
+        last_error = {};
+        auto update =
+            watch ? session.update(built->as_str().as_bytes()) : Result<bool, String>(Ok(true));
+        if (!update)
+            rstd::io::eprintln("update rejected: {}", update.unwrap_err());
+        else if (*update) {
+            if (output)
+                if (auto error = write_output(output, built->as_str()))
+                    return error;
+            if (watch)
+                rstd::io::eprintln("vecjs watch: revision {}", session.revision());
+            else
+                rstd::io::eprintln("vecjs build: wrote {}", *output);
+        }
+        do {
+            rstd::thread::sleep(rstd::time::Duration::from_millis(u64(120)));
+        } while (!inputs.changed());
     }
-    auto built = host::build_package(entry, root, options);
-    if (built.is_err()) {
-        rstd::io::eprintln("{}", built.unwrap_err());
-        return 5;
-    }
-    return write_output(entry, output, built->as_str());
 }
 
 int main(int argc, char **argv) {
@@ -198,18 +330,26 @@ int main(int argc, char **argv) {
     auto args = rstd::env::args_os().collect<Vec<OsString>>();
     if (args.len() > usize(1)) {
         const auto action = args[usize(1)].as_os_str().to_str();
-        if (action && (*action == "build"_str || *action == "transform"_str)) {
-            const bool package = *action == "build"_str;
+        if (action &&
+            (*action == "build"_str || *action == "transform"_str || *action == "watch"_str)) {
+            const bool watch = *action == "watch"_str;
+            const bool package = watch || *action == "build"_str;
             args.remove(usize());
-            return compile_entry(rstd::move(args), package);
+            return compile_entry(rstd::move(args), package, watch);
         }
     }
     auto command = Command::make("vecjs"_str);
-    command.about(
-        "Run scripts or modules. Use vecjs transform --help or vecjs build --help to compile"_str);
+    command.about("Run scripts or modules. Use vecjs transform, build or watch with --help"_str);
     command.add_arg(Arg<bool>::flag("check"_str).long_name("check"_str).help("Check syntax"_str));
     command.add_arg(
         Arg<bool>::flag("module"_str).long_name("module"_str).help("Run as a module"_str));
+    command.add_arg(
+        Arg<bool>::flag("trust-bytecode"_str)
+            .long_name("trust-bytecode"_str)
+            .help("Skip re-emission checks only for trusted, authenticated .vjs files"_str));
+    command.add_arg(Arg<bool>::flag("bytecode-stats"_str)
+                        .long_name("bytecode-stats"_str)
+                        .help("Report restored and newly compiled bytecode counts on stderr"_str));
     auto bytecode_key = command.add_arg(
         Arg<bool>::flag("bytecode"_str)
             .long_name("bytecode"_str)
@@ -249,10 +389,20 @@ int main(int argc, char **argv) {
     auto file_path = matches.get_one(file_key).unwrap();
     auto inline_source = input_source.is_some();
     const bool package = file_path && host::is_module_package(ref<Path>((**file_path).as_os_str()));
+    auto format = host::EntryFormat::Script;
+    if (file_path && !package) {
+        auto file = ref<Path>((**file_path).as_os_str());
+        auto base = module_root ? ref<Path>((**module_root).as_os_str())
+                                : file.parent().unwrap_or(ref<Path>("."_str));
+        format = host::entry_format(file, base.as_os_str().is_empty() ? ref<Path>("."_str) : base);
+    }
+    module |= format == host::EntryFormat::Module;
+    const bool load_entry =
+        package || format == host::EntryFormat::CommonJs || (module && !inline_source && !check);
     Option<Source> input;
     if (inline_source)
         input = Some(Source(JsString::from_utf8((**input_source).as_str())));
-    else if (package)
+    else if (load_entry)
         input = Some(Source(JsString(), (**file_path).as_os_str().to_string_lossy()));
     else {
         auto loaded = load_source(ref<Path>((**file_path).as_os_str()));
@@ -262,15 +412,16 @@ int main(int argc, char **argv) {
     }
     auto source = input.unwrap();
     Option<Script> script;
-    if (!package) {
+    if (!load_entry) {
         auto syntax = file_parse_options(source.name());
         auto parsed =
             module ? parse_module(source.clone(), syntax) : parse_script(source.clone(), syntax);
-        if (parsed.is_err())
+        if (parsed) {
+            if (check)
+                return 0;
+            script = Some(parsed.unwrap());
+        } else if (module || format != host::EntryFormat::Detect)
             return report(source, parsed.unwrap_err());
-        if (check)
-            return 0;
-        script = Some(parsed.unwrap());
     }
     auto root = module_root.is_some()
                     ? FileModuleLoader::canonical_directory(ref<Path>((**module_root).as_os_str()))
@@ -298,21 +449,34 @@ int main(int argc, char **argv) {
     if (matches.contains("no-bytecode-optimize"_str))
         options.optimize_bytecode = false;
     ImportHostState imports(loader, options);
+    if (!package)
+        if (auto installed = imports.install_require(runtime); !installed)
+            return report(source, installed.unwrap_err());
     Vec<JsString> attributes;
     attributes.push(JsString::from_utf8("type"_str));
     runtime.set_supported_import_attributes(rstd::move(attributes));
     runtime.set_import_hook(load_dynamic_import, &imports);
     Option<Root> result_value, module_evaluation;
-    if (module || package) {
-        auto loaded = package ? loader.load_entry(ref<Path>((**file_path).as_os_str()))
-                              : loader.load(rstd::move(*path), Script(*script));
+    Option<ModuleId> detected;
+    if (!module && format == host::EntryFormat::Detect) {
+        auto loaded = loader.load_ambiguous_script(*path, source, script);
+        if (!loaded)
+            return loaded.unwrap_err().report(source);
+        detected = loaded.unwrap();
+    }
+    if (module || load_entry || detected) {
+        auto loaded = detected ? Result<ModuleId, host::ModuleLoadFailure>(Ok(ModuleId(*detected)))
+                      : load_entry ? loader.load_entry(ref<Path>((**file_path).as_os_str()))
+                                   : loader.load(rstd::move(*path), Script(*script));
         if (loaded.is_err())
-            return report(source, loaded.unwrap_err().diagnostic);
+            return loaded.unwrap_err().report(source);
         if (check)
             return 0;
         auto graph = runtime.link_module_graph(loader.graph(), loaded.unwrap());
         if (graph.is_err())
             return report(source, graph.unwrap_err());
+        if (options.bytecode && options.optimize_bytecode && package)
+            loader.restore_bytecode(runtime, *graph, matches.contains("trust-bytecode"_str));
         auto registered = imports.add_graph(graph.unwrap());
         if (registered.is_err())
             return report(source, registered.unwrap_err());
@@ -355,6 +519,11 @@ int main(int argc, char **argv) {
         if (status.state == PromiseState::Pending)
             return report(
                 source, {DiagnosticKind::HostError, {}, "module evaluation did not complete"_str});
+    }
+    if (matches.contains("bytecode-stats"_str)) {
+        auto stats = runtime.bytecode_stats();
+        rstd::io::eprintln("bytecode restored={} compiled={} calls={}", u64(stats.restored),
+                           u64(stats.compiled), u64(stats.calls));
     }
     auto output = rstd::io::stdout();
     display(output, result_value.is_some() ? result_value->value() : Value{});

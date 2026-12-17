@@ -1,6 +1,7 @@
 export module vecjs.host:modules.paths;
 
 import vecjs;
+import :modules.commonjs_paths;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -38,10 +39,19 @@ struct ModulePaths {
             return Err(host_error("module specifier is not well formed"_str));
         auto utf8 = specifier.to_utf8_lossy();
         auto name = utf8.as_str();
-        if (!name.starts_with("./"_str) && !name.starts_with("../"_str))
+        if (!name.starts_with("./"_str) && !name.starts_with("../"_str)) {
+            auto root = root_.to_utf8_lossy();
+            auto importer = referrer.to_utf8_lossy();
+            auto target = packages::reference(ref<Path>(root.as_str()),
+                                              ref<Path>(importer.as_str()), name, false);
+            if (!target)
+                return Err(host_error("invalid package import or self-reference"_str));
+            if (target->local)
+                return Ok(JsString::from_utf8(target->local->as_path().to_str().unwrap()));
             return Err(Diagnostic{DiagnosticKind::UnsupportedFeature,
                                   {},
                                   "only relative JavaScript module requests are supported"_str});
+        }
         for (auto unit : specifier.units())
             if (unit == u16(0))
                 return Err(host_error("module specifier contains NUL"_str));

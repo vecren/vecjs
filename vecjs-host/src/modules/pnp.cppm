@@ -5,6 +5,7 @@ export module vecjs.host:modules.pnp;
 
 import vecjs;
 import :modules.package;
+import :modules.commonjs_paths;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -12,142 +13,13 @@ using rstd::path::Path;
 using rstd::path::PathBuf;
 
 namespace vecjs::host::pnp {
-using json::Document;
-using json::Kind;
-using json::Node;
-
-auto read_document(ref<Path> path) -> Result<Document, String> {
-    auto bytes = rstd::fs::read_to_string(path);
-    if (!bytes)
-        return Err(rstd::format("cannot read {}: {}", path, bytes.unwrap_err()));
-    auto parsed = json::parse_text(JsString::from_utf8(bytes->as_str()));
-    if (!parsed)
-        return Err(rstd::format("invalid JSON in {} at {}", path, parsed.unwrap_err().offset));
-    if (parsed->node(parsed->root()).kind != Kind::Object)
-        return Err(rstd::format("expected an object in {}", path));
-    for (usize i{}; i < parsed->count(); ++i) {
-        const auto &node = parsed->node(i);
-        if (node.members.is_empty())
-            continue;
-        rstd::collections::HashSet<String> keys;
-        for (const auto &member : node.members)
-            if (!member.name.is_well_formed() || !keys.insert(member.name.to_utf8_lossy()))
-                return Err(rstd::format("invalid or duplicate object key in {}", path));
-    }
-    return Ok(parsed.unwrap());
-}
-
-auto field(const Document &doc, const Node &node, ref<str> key) -> const Node * {
-    auto name = JsString::from_utf8(key);
-    for (const auto &member : node.members)
-        if (member.name == name)
-            return &doc.node(member.value);
-    return nullptr;
-}
-
-auto text(const Node &node) -> Result<String, String> {
-    if (node.kind != Kind::String || !node.string.is_well_formed())
-        return Err("expected a string in package metadata"_Str);
-    auto value = node.string.to_utf8_lossy();
-    if (value.is_empty() || value.as_str().contains("\0"_str))
-        return Err("invalid string in package metadata"_Str);
-    return Ok(rstd::move(value));
-}
+using namespace detail::packages;
 
 auto pair(const Document &doc, usize id) -> Result<array<usize, 2>, String> {
     const auto &node = doc.node(id);
     if (node.kind != Kind::Array || node.elements.len() != usize(2))
         return Err("expected a pair in the PnP manifest"_Str);
     return Ok(array<usize, 2>{node.elements[usize()], node.elements[usize(1)]});
-}
-
-auto path_syntax(ref<str> path) -> bool {
-    return !path.is_empty() && !path.contains("\0"_str) && !path.contains("\\"_str) &&
-           !path.contains(":"_str) && !path.contains("?"_str) && !path.contains("#"_str) &&
-           !path.starts_with("/"_str);
-}
-
-auto package_path(ref<str> path) -> bool {
-    if (!path_syntax(path) || path.contains("%"_str) || path.contains("*"_str))
-        return false;
-    for (;;) {
-        auto split = path.split_once("/"_str);
-        auto part = split ? split->get<0>() : path;
-        if (part.is_empty() || part == "."_str || part == ".."_str || part == "node_modules"_str)
-            return false;
-        if (!split)
-            return true;
-        path = split->get<1>();
-    }
-}
-
-auto package_name(ref<str> name) -> bool {
-    if (!package_path(name))
-        return false;
-    auto split = name.split_once("/"_str);
-    if (name.starts_with("@"_str))
-        return split && split->get<0>().len() > usize(1) && !split->get<1>().contains("/"_str);
-    return !split;
-}
-
-auto export_target(const Document &doc, const Node &node) -> Result<Option<String>, String> {
-    if (node.kind == Kind::Null)
-        return Err("package export is disabled"_Str);
-    if (node.kind == Kind::String) {
-        auto target = rstd_try(text(node));
-        auto path = target.as_str().strip_prefix("./"_str);
-        if (!path || !package_path(*path))
-            return Err(rstd::format("invalid package export target '{}'", target));
-        return Ok(Some(rstd::move(target)));
-    }
-    if (node.kind != Kind::Object)
-        return Err("expected a string or condition object in package exports"_Str);
-    // Conditions are matched in declaration order, including default.
-    for (const auto &member : node.members) {
-        auto condition = member.name.to_utf8_lossy();
-        if (condition.as_str() == "import"_str || condition.as_str() == "default"_str) {
-            auto selected = rstd_try(export_target(doc, doc.node(member.value)));
-            if (selected)
-                return Ok(rstd::move(selected));
-        }
-    }
-    return Ok(None<String>());
-}
-
-auto entry(const Document &doc, ref<str> subpath) -> Result<String, String> {
-    const auto &root = doc.node(doc.root());
-    if (auto exports = field(doc, root, "exports"_str)) {
-        bool paths{}, conditions{};
-        for (const auto &member : exports->members) {
-            if (member.name.to_utf8_lossy().as_str().starts_with("."_str))
-                paths = true;
-            else
-                conditions = true;
-        }
-        if (paths && conditions)
-            return Err("package exports mixes subpaths and conditions"_Str);
-        auto key = subpath.is_empty() ? "."_Str : rstd::format("./{}", subpath);
-        auto selected = paths                ? field(doc, *exports, key.as_str())
-                        : subpath.is_empty() ? exports
-                                             : nullptr;
-        if (selected) {
-            auto target = rstd_try(export_target(doc, *selected));
-            if (target)
-                return Ok(target.unwrap());
-        }
-        return Err(rstd::format("'{}' is not exported for import", key));
-    }
-    if (!subpath.is_empty())
-        return Ok(String::make(subpath));
-    for (auto key : {"module"_str, "main"_str}) {
-        if (auto value = field(doc, root, key)) {
-            auto path = rstd_try(text(*value));
-            if (!package_path(path.as_str().strip_prefix("./"_str).unwrap_or(path.as_str())))
-                return Err(rstd::format("invalid package entry '{}'", path));
-            return Ok(rstd::move(path));
-        }
-    }
-    return Ok("index.js"_Str);
 }
 
 struct Dependency {
@@ -223,18 +95,20 @@ class PnpResolver {
         if (!info || !info->is_file())
             return Err(rstd::format("'{}' is not a regular module file", relative));
         auto path = target->as_path().to_str();
-        if (!path || path->ends_with(".cjs"_str))
-            return Err(rstd::format("unsupported ESM module path '{}'", relative));
+        if (!path)
+            return Err(rstd::format("invalid module path '{}'", relative));
         return Ok(target.unwrap());
     }
 
   public:
-    static auto open(ref<Path> manifest_path, Option<ref<Path>> project_root = {})
-        -> Result<PnpResolver, String> {
+    static auto open(ref<Path> manifest_path, Option<ref<Path>> project_root = {},
+                     BuildInputs *inputs = nullptr) -> Result<PnpResolver, String> {
         auto path = rstd::fs::canonicalize(manifest_path);
         if (!path || !path->as_path().parent())
             return Err(rstd::format("cannot locate PnP manifest '{}'", manifest_path));
         auto base = path->as_path().parent().unwrap();
+        if (inputs)
+            inputs->track(path->as_path());
         auto doc = rstd_try(pnp::read_document(path->as_path()));
         const auto &root = doc.node(doc.root());
         auto registry = pnp::field(doc, root, "packageRegistryData"_str);
@@ -291,10 +165,15 @@ class PnpResolver {
             for (const auto &request : package.dependencies)
                 if (!resolver.lookup(request))
                     return Err(rstd::format("missing PnP entry for '{}'", request.name));
-            if (package.name.is_empty())
+            if (package.name.is_empty()) {
+                package.manifest =
+                    rstd_try(pnp::manifest(package.root.as_path(), package.root.as_path(), inputs));
                 continue;
+            }
             auto descriptor =
                 rstd_try(resolver.file(package, package.root.as_path(), "package.json"_str));
+            if (inputs)
+                inputs->track(descriptor.as_path());
             auto document = rstd_try(pnp::read_document(descriptor.as_path()));
             auto name = pnp::field(document, document.node(document.root()), "name"_str);
             if (!name || name->kind != json::Kind::String ||
@@ -305,15 +184,29 @@ class PnpResolver {
         return Ok(rstd::move(resolver));
     }
 
-    auto resolve(ref<Path> importer, ref<str> specifier) const -> Result<PathBuf, String> {
-        if (!pnp::path_syntax(specifier))
+    auto resolve(ref<Path> importer, ref<str> specifier, bool require = false) const
+        -> Result<PathBuf, String> {
+        if (!pnp::path_syntax(specifier) && !specifier.starts_with("#"_str))
             return Err(rstd::format("invalid module request '{}'", specifier));
         auto path = rstd::fs::canonicalize(importer);
         auto package = path ? owner(path->as_path()) : nullptr;
         if (!package || !path->as_path().parent())
             return Err(rstd::format("unknown PnP importer '{}'", importer));
-        if (specifier.starts_with("./"_str) || specifier.starts_with("../"_str))
-            return file(*package, path->as_path().parent().unwrap(), specifier);
+        if (specifier.starts_with("./"_str) || specifier.starts_with("../"_str)) {
+            auto base = path->as_path().parent().unwrap();
+            if (!require)
+                return file(*package, base, specifier);
+            auto candidate = rstd_try(pnp::require_path(
+                package->root.as_path(), PathBuf::from(base).join(specifier).as_path()));
+            return file(*package, base, candidate.as_path().to_str().unwrap());
+        }
+        auto ref =
+            rstd_try(pnp::reference(package->root.as_path(), path->as_path(), specifier, require,
+                                    package->manifest ? &*package->manifest : nullptr));
+        if (ref.local)
+            return file(*package, package->root.as_path(), ref.local->as_path().to_str().unwrap());
+        if (!ref.external.is_empty())
+            specifier = ref.external.as_str();
         for (const auto &request : package->dependencies) {
             auto tail = specifier.strip_prefix(request.name.as_str());
             if (!tail)
@@ -329,17 +222,35 @@ class PnpResolver {
             auto target = lookup(request);
             if (!target || !target->manifest)
                 return Err(rstd::format("missing package metadata for '{}'", request.name));
-            auto entry = pnp::entry(*target->manifest, subpath);
+            auto entry = pnp::entry(*target->manifest, subpath, require);
             if (!entry)
                 return Err(rstd::format("{}: {}", specifier, entry.unwrap_err()));
-            return file(*target, target->root.as_path(), entry->as_str());
+            auto base = target->root.as_path();
+            if (require && !pnp::has_exports(*target->manifest)) {
+                auto candidate = rstd_try(
+                    pnp::require_path(base, PathBuf::from(base).join(entry->as_str()).as_path()));
+                return file(*target, base, candidate.as_path().to_str().unwrap());
+            }
+            return file(*target, base, entry->as_str());
         }
         return Err(rstd::format("'{}' is not listed as a dependency of '{}'", specifier, importer));
     }
 
     auto resolver() const & -> ModuleResolver {
-        return {this, [](const void *context, ref<Path> importer, ref<str> specifier) {
+        return {this,
+                [](const void *context, ref<Path> importer, ref<str> specifier) {
                     return static_cast<const PnpResolver *>(context)->resolve(importer, specifier);
+                },
+                [](const void *context, ref<Path> importer, ref<str> specifier) {
+                    return static_cast<const PnpResolver *>(context)->resolve(importer, specifier,
+                                                                              true);
+                },
+                [](const void *context, ref<Path> file) -> Result<Option<bool>, String> {
+                    auto package = static_cast<const PnpResolver *>(context)->owner(file);
+                    if (!package)
+                        return Err("unknown PnP module"_Str);
+                    return pnp::package_type(package->root.as_path(), file,
+                                             package->manifest ? &*package->manifest : nullptr);
                 }};
     }
     auto resolver() const && -> ModuleResolver = delete;
