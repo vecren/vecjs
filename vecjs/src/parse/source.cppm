@@ -33,11 +33,13 @@ constexpr auto whitespace(unsigned cp) -> bool {
 class Source {
     JsString text_;
     Rc<String> name_;
+    usize host_id_{};
 
     Source(const Source &) = default;
 
   public:
-    explicit Source(JsString text, String name = {}) : text_(rstd::move(text)) {
+    explicit Source(JsString text, String name = {}, usize host_id = {})
+        : text_(rstd::move(text)), host_id_(host_id) {
         if (!name.is_empty())
             name_ = make_rc<String>(rstd::move(name));
     }
@@ -47,6 +49,7 @@ class Source {
     auto clone() const -> Source { return Source(*this); }
     auto text() const -> const JsString & { return text_; }
     auto name() const -> ref<str> { return name_ ? name_->as_str() : ""_str; }
+    auto host_id() const -> usize { return host_id_; }
 
     auto position(usize offset) const -> SourcePosition {
         rstd_assert(offset <= text_.length());

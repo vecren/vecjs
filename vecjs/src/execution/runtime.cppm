@@ -190,6 +190,9 @@ class Runtime {
                                                             const Option<ScriptOrModule> &,
                                                             const JsString &,
                                                             slice<ModuleAttribute>);
+    using AsyncImportHook = Result<rstd::empty, Diagnostic> (*)(Runtime &, void *, HostTaskId,
+                                                               const Option<ScriptOrModule> &,
+                                                               const JsString &, slice<ModuleAttribute>);
 
   private:
     PropertyKey function_prototype_key_{JsString::from_utf8("prototype"_str)};
@@ -246,6 +249,7 @@ class Runtime {
             JsString specifier;
             Vec<ModuleAttribute> attributes;
             PromiseCapability capability;
+            Option<Box<Result<ImportResult, Diagnostic>>> result;
         };
         Option<Import> imported;
         Vec<Root> roots;
@@ -254,6 +258,18 @@ class Runtime {
         Option<ScriptOrModule> active_script;
     };
     VecDeque<QueuedJob> jobs_;
+    struct PendingImport {
+        HostTaskId id;
+        QueuedJob job;
+    };
+    Vec<PendingImport> pending_imports_;
+
+    auto allocate_host_task() -> Result<HostTaskId, Diagnostic> {
+        if (host_tasks_.len() + pending_imports_.len() >= agent_.max_host_tasks ||
+            next_host_task_ == static_cast<rstd::uint64_t>(-1))
+            return Err(Diagnostic{DiagnosticKind::ResourceLimit, {}, "host task limit exceeded"_str});
+        return Ok(HostTaskId{global_object().as_Object().id.heap, ++next_host_task_});
+    }
     AgentEventQueue job_events_;
     struct PendingAtomicWait {
         usize token;
@@ -277,6 +293,7 @@ class Runtime {
     usize next_module_async_order_{};
     unsigned active_module_evaluations_{};
     ImportHook import_hook_{};
+    AsyncImportHook async_import_hook_{};
     void *import_state_{};
     Vec<JsString> supported_import_attributes_;
     bool running_jobs_{};
@@ -1695,17 +1712,43 @@ class Runtime {
             for (usize j{i};
                  j > usize() && import_attributes[j].key < import_attributes[j - usize(1)].key; --j)
                 rstd::swap(import_attributes[j], import_attributes[j - usize(1)]);
-        if (!import_hook_)
+        if (!import_hook_ && !async_import_hook_)
             return builtins::promise::reject_abrupt(
                 context, capability, type_error("dynamic module loading is not configured"_str),
                 span);
-        enqueue_job(QueuedJob{
+        QueuedJob job{
             None<PromiseJob>(),
             Some(QueuedJob::Import{rstd::move(referrer), converted.value()->as_String().value,
                                    rstd::move(import_attributes), capability}),
             rstd::move(roots), Some(realm().identity()), realm().identity(),
-            active_script_or_module()});
+            active_script_or_module()};
+        if (async_import_hook_) {
+            auto task = rstd_try(allocate_host_task());
+            auto &request = *job.imported;
+            auto started = async_import_hook_(*this, import_state_, task, request.referrer,
+                                              request.specifier, request.attributes.as_slice());
+            if (!started) {
+                auto error = started.unwrap_err();
+                if (error.kind == DiagnosticKind::ResourceLimit)
+                    return Err(rstd::move(error));
+                auto exception = import_error(error);
+                return builtins::promise::reject_abrupt(context, capability,
+                                                         Completion::throw_(exception.value()), span);
+            }
+            pending_imports_.push(PendingImport{task, rstd::move(job)});
+        } else {
+            enqueue_job(rstd::move(job));
+        }
         return Ok(Completion::normal(capability.promise));
+    }
+    auto load_import(QueuedJob::Import &request) -> Result<ImportResult, Diagnostic> {
+        if (request.result)
+            return rstd::move(**request.result);
+        if (import_hook_)
+            return import_hook_(*this, import_state_, request.referrer, request.specifier,
+                                request.attributes.as_slice());
+        return Err(Diagnostic{DiagnosticKind::HostError, {},
+                              "dynamic module loading is not configured"_str});
     }
     auto import_meta(Span span) -> Result<Completion, Diagnostic> {
         auto metadata = heap_.module_import_meta(context_->lexical().value());
@@ -5899,10 +5942,49 @@ class Runtime {
     }
     void set_import_hook(ImportHook hook, void *state = nullptr) {
         import_hook_ = hook;
+        async_import_hook_ = nullptr;
         import_state_ = state;
+    }
+    void set_async_import_hook(AsyncImportHook hook, void *state = nullptr) {
+        import_hook_ = nullptr;
+        async_import_hook_ = hook;
+        import_state_ = state;
+    }
+    auto complete_import(HostTaskId id, Result<ImportResult, Diagnostic> result)
+        -> Result<bool, Diagnostic> {
+        for (usize i{}; i < pending_imports_.len(); ++i) {
+            if (pending_imports_[i].id != id)
+                continue;
+            auto &job = pending_imports_[i].job;
+            if (result) {
+                const Option<Value> *values[]{&result->completion.value(), &result->evaluation};
+                Vec<Root> roots;
+                for (auto *value : values) {
+                    if (!*value)
+                        continue;
+                    auto root = heap_.root(**value);
+                    if (!root)
+                        return Err(Diagnostic{DiagnosticKind::HostError, {},
+                                              "import result belongs to another heap"_str});
+                    roots.push(root.unwrap());
+                }
+                for (auto &root : roots)
+                    job.roots.push(rstd::move(root));
+            }
+            job.imported->result = Some(Box<Result<ImportResult, Diagnostic>>::make(rstd::move(result)));
+            enqueue_job(rstd::move(pending_imports_.remove(i).job));
+            return Ok(true);
+        }
+        return Ok(false);
     }
     void set_supported_import_attributes(Vec<JsString> attributes) {
         supported_import_attributes_ = rstd::move(attributes);
+    }
+    auto import_error(const Diagnostic &diagnostic) -> Root {
+        auto failure = diagnostic.kind == DiagnosticKind::SyntaxError
+                           ? binding_error({BindingFailureKind::SyntaxError, JsString{}, diagnostic.message})
+                           : type_error(diagnostic.message);
+        return heap_.root(*failure.value()).unwrap();
     }
     auto run_jobs(RunOptions options = {}) -> Result<Execution, Diagnostic> {
         if (running_jobs_)
@@ -5965,29 +6047,19 @@ class Runtime {
                 } else {
                     auto &request = *queued.imported;
                     Option<Value> evaluation;
-                    auto loaded =
-                        import_hook_
-                            ? import_hook_(*this, import_state_, request.referrer,
-                                           request.specifier, request.attributes.as_slice())
-                            : Result<ImportResult, Diagnostic>(
-                                  Err(Diagnostic{DiagnosticKind::HostError,
-                                                 {},
-                                                 "dynamic module loading is not configured"_str}));
+                    auto loaded = load_import(request);
                     if (loaded.is_err()) {
                         auto diagnostic = loaded.unwrap_err();
                         if (diagnostic.kind == DiagnosticKind::ResourceLimit)
                             return Err(rstd::move(diagnostic));
-                        completion = diagnostic.kind == DiagnosticKind::SyntaxError
-                                         ? binding_error({BindingFailureKind::SyntaxError,
-                                                          JsString{}, diagnostic.message})
-                                         : type_error(diagnostic.message);
+                        completion = Completion::throw_(import_error(diagnostic).value());
                     } else {
                         auto imported = loaded.unwrap();
                         completion = rstd::move(imported.completion);
                         evaluation = rstd::move(imported.evaluation);
                         if (!completion.abrupt()) {
                             bool valid = false;
-                            if (completion.value()->is_Object()) {
+                            if (completion.value() && completion.value()->is_Object()) {
                                 auto namespace_object =
                                     heap_.is_module_namespace(completion.value()->as_Object().id);
                                 valid = namespace_object.is_ok() && namespace_object.unwrap();
@@ -6222,10 +6294,6 @@ class Runtime {
 
     // These methods run on the Runtime thread; I/O workers carry only HostTaskId and owned data.
     auto start_host_task(Value resolve, Value reject) -> Result<HostTaskId, Diagnostic> {
-        if (host_tasks_.len() >= agent_.max_host_tasks ||
-            next_host_task_ == static_cast<rstd::uint64_t>(-1))
-            return Err(
-                Diagnostic{DiagnosticKind::ResourceLimit, {}, "host task limit exceeded"_str});
         auto first = heap_.root(resolve);
         auto second = heap_.root(reject);
         if (first.is_err() || second.is_err())
@@ -6234,11 +6302,11 @@ class Runtime {
         if (!heap_.is_callable(resolve).unwrap() || !heap_.is_callable(reject).unwrap())
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "host task callbacks must be callable"_str});
-        auto id = HostTaskId{global_object().as_Object().id.heap, ++next_host_task_};
+        auto id = rstd_try(allocate_host_task());
         host_tasks_.push(HostTask{id, first.unwrap(), second.unwrap()});
         return Ok(id);
     }
-    auto has_host_tasks() const -> bool { return !host_tasks_.is_empty(); }
+    auto has_host_tasks() const -> bool { return !host_tasks_.is_empty() || !pending_imports_.is_empty(); }
     auto make_host_bytes(slice<u8> bytes) -> Result<Root, HeapError> {
         auto buffer = rstd_try(heap_.make_array_buffer(bytes.len(), None<usize>(),
                                                        Some(id(realm().array_buffer_prototype()))));
@@ -6250,6 +6318,12 @@ class Runtime {
         return heap_.make_array(length, Some(id(realm().array_prototype())));
     }
     auto discard_host_task(HostTaskId id) -> bool {
+        for (usize i{}; i < pending_imports_.len(); ++i) {
+            if (pending_imports_[i].id == id) {
+                pending_imports_.remove(i);
+                return true;
+            }
+        }
         for (usize i{}; i < host_tasks_.len(); ++i) {
             if (host_tasks_[i].id != id)
                 continue;

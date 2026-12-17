@@ -76,24 +76,7 @@ class ModuleGraph {
         }
         return Ok(*target);
     }
-    static auto connected_module(ref<Dependency> dependency) -> ModuleId {
-        return *dependency->target;
-    }
-    using Neighbors =
-        decltype(rstd::mtp::declval<const Vec<Dependency> &>().iter().rev().map(&connected_module));
-    auto traversal() const {
-        return ligraph::traversal_view<ModuleId, Diagnostic>(
-            [this](ModuleId id) -> Result<rstd::empty, Diagnostic> {
-                rstd_try(node(id));
-                return Ok(rstd::empty{});
-            },
-            [this](ModuleId id) -> Result<Neighbors, Diagnostic> {
-                const auto *source = rstd_try(node(id));
-                for (usize request{}; request < source->dependencies.len(); ++request)
-                    rstd_try(dependency(id, request));
-                return Ok(source->dependencies.iter().rev().map(&connected_module));
-            });
-    }
+
     static void append_unique(Vec<JsString> &names, const JsString &name) {
         for (const auto &existing : names)
             if (existing == name)
@@ -364,16 +347,30 @@ class ModuleGraph {
         return Ok(rstd::empty{});
     }
     auto validate(ModuleId root) const -> Result<rstd::empty, Diagnostic> {
-        Vec<ModuleId> roots;
-        roots.push(ModuleId(root));
-        auto visited = ligraph::DenseVisitMap(nodes_.len());
-        auto work = rstd_try(ligraph::dfs(
-            traversal(), roots.as_slice(),
-            [visited = rstd::move(visited)](ModuleId id) mutable { return visited(id.index); }));
-        while (auto next = work.next()) {
-            auto id = rstd_try(rstd::move(*next));
-            rstd_try(validate_bindings(id, false));
+        struct Frame {
+            ModuleId id;
+            usize request{};
+        };
+        rstd_try(node(root));
+        ligraph::DenseVisitMap visited(nodes_.len());
+        Vec<Frame> stack;
+        Vec<ModuleId> order;
+        visited(root.index);
+        stack.push({root});
+        while (!stack.is_empty()) {
+            auto &frame = stack[stack.len() - usize(1)];
+            if (frame.request == nodes_[frame.id.index].dependencies.len()) {
+                order.push(ModuleId(frame.id));
+                stack.pop();
+                continue;
+            }
+            auto child = rstd_try(dependency(frame.id, frame.request++));
+            if (visited(child.index))
+                stack.push({child});
         }
+        // Check every edge before resolving bindings in dependency-first source order.
+        for (auto id : order)
+            rstd_try(validate_bindings(id, false));
         return Ok(rstd::empty{});
     }
 };
