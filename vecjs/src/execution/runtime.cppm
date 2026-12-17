@@ -231,6 +231,10 @@ class Runtime {
         rstd_assert(owns_realm(identity));
         return *realms_[identity.slot].as_mut_ptr().as_raw_ptr();
     }
+    auto global_context(RealmId identity) -> RootedExecutionContext {
+        auto lexical = heap_.root(realm(identity).environment().lexical()).unwrap();
+        return RootedExecutionContext(rstd::move(lexical), Some(RealmId(identity)));
+    }
     auto realm() -> RealmRecord & {
         rstd_assert(context_->realm().is_some());
         return realm(*context_->realm());
@@ -6146,19 +6150,22 @@ class Runtime {
         return Ok(realms_[identity.slot].as_ptr().as_raw_ptr()->global().value());
     }
     auto create_realm() -> RealmId {
-        ContextGuard restore(*this);
         auto slot = realms_.len();
         realms_.push(RealmStorage::make(heap_, slot));
         auto identity = realms_[slot].as_ptr().as_raw_ptr()->identity();
-        context_->set_realm(identity).unwrap();
-        context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
-        context_->set_variable(None()).unwrap();
-        context_->set_private_environment(PrivateEnvironment{});
-        context_->set_strict(false);
-        context_->set_generator_kind(GeneratorKind::None);
-        context_->set_active_script(None<ScriptOrModule>()).unwrap();
+        ContextGuard restore(*this, Some(global_context(identity)));
         initialize_realm();
         return identity;
+    }
+    // Select the host's global environment without starting a new script or resetting its budget.
+    template <class F>
+    auto with_realm(RealmId identity, F &&callback) -> Result<decltype(callback(*this)), Diagnostic> {
+        rstd_try(check_agent({}));
+        if (!owns_realm(identity))
+            return Err(Diagnostic{
+                DiagnosticKind::HostError, {}, "Realm does not belong to this Runtime"_str});
+        ContextGuard restore(*this, Some(global_context(identity)));
+        return Ok(callback(*this));
     }
     auto run_in_realm(RealmId identity, const Script &script, RunOptions options = {})
         -> Result<Execution, Diagnostic> {
