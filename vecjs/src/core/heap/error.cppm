@@ -37,6 +37,7 @@ enum class HeapError {
     InvalidExecutionState,
     PromiseSettled,
     InvalidNativeClosure,
+    InvalidHostObject,
     GeneratorExecuting,
     GeneratorNotExecuting,
     InvalidGeneratorState,

@@ -42,6 +42,8 @@ using namespace rstd::literals;
 
 export namespace vecjs {
 
+enum class JobCollection { Always, IfNeeded };
+
 struct RunOptions {
     unsigned max_depth{256};
     rstd::uint64_t max_steps{1000000};
@@ -6017,7 +6019,8 @@ class Runtime {
         running_jobs_ = false;
         return result;
     }
-    auto run_job_checkpoint(RunOptions options = {}) -> Result<Execution, Diagnostic> {
+    auto run_job_checkpoint(RunOptions options = {}, JobCollection collection = JobCollection::Always)
+        -> Result<Execution, Diagnostic> {
         if (active_entries_ != 0 || running_checkpoint_)
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "cannot run a job checkpoint during execution"_str});
@@ -6030,7 +6033,10 @@ class Runtime {
                 if (jobs.completion().abrupt())
                     return Ok(rstd::move(jobs));
                 rstd_try(clear_kept_objects());
-                heap_.collect();
+                if (collection == JobCollection::Always)
+                    heap_.collect();
+                else
+                    heap_.collect_if_needed();
                 if (!has_finalization_jobs())
                     return Ok(rstd::move(jobs));
                 auto cleanup = rstd_try(run_finalization_jobs(options));

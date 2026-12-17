@@ -36,6 +36,20 @@ using namespace rstd::literals;
 
 export namespace vecjs {
 
+// Each host interface owns a distinct brand. Copies authorize access to the same objects.
+class HostBrand {
+    struct Token {};
+    Rc<Token> token_{make_rc<Token>()};
+
+  public:
+    HostBrand() = default;
+    HostBrand(const HostBrand &) = default;
+    auto operator=(const HostBrand &) -> HostBrand & = default;
+    friend auto operator==(const HostBrand &a, const HostBrand &b) -> bool {
+        return a.token_.get() == b.token_.get();
+    }
+};
+
 struct ProxySnapshot {
     Value target;
     Value handler;
@@ -300,6 +314,7 @@ class LiteralValues {
 
 class ObjectData {
     RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RegExp, (Rc<regexp::Program> value;)),
+              (Host, (HostBrand brand; rstd::uint64_t identity; Vec<Value> references;)),
               (Ordinary, (mutable LiteralValues values;)), (Arguments),
               (Array, (ArrayElements elements;)), (Error), (Boolean, (bool value;)),
               (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
@@ -886,6 +901,8 @@ struct Object {
     }
     auto payload_bytes() const -> usize {
         usize bytes{};
+        if (data.is_Host())
+            bytes += data.as_Host().references.capacity() * usize(sizeof(Value));
         if (data.is_Generator())
             bytes += data.as_Generator().value.payload_bytes;
         if (data.is_AsyncGenerator())
@@ -915,6 +932,9 @@ struct Object {
         };
         if (data.is_Symbol())
             visit(data.as_Symbol().value);
+        if (data.is_Host())
+            for (const auto &reference : data.as_Host().references)
+                value(reference);
         if (data.is_Map())
             data.as_Map().value.visit_owned_symbols(visit);
         if (data.is_Set())
@@ -977,6 +997,9 @@ struct Object {
     }
     template <class V, class E>
     [[gnu::noinline]] void trace_payload(V &mark_value, E &mark_environment) const {
+        if (data.is_Host())
+            for (const auto &reference : data.as_Host().references)
+                mark_value(reference);
         if (data.is_Proxy()) {
             mark_value(data.as_Proxy().value.target);
             mark_value(data.as_Proxy().value.handler);
@@ -1687,6 +1710,45 @@ class Heap {
     auto make_object(Option<ObjectId> prototype = None()) -> Result<Root, HeapError> {
         auto id = rstd_try(allocate_object(rstd::move(prototype)));
         return Ok(Root(storage_, Value::Object(id)));
+    }
+
+    auto make_host_object(const HostBrand &brand, rstd::uint64_t identity,
+                          Option<ObjectId> prototype = None(), Vec<Value> references = {})
+        -> Result<Root, HeapError> {
+        for (const auto &reference : references)
+            rstd_try(storage_->validate(reference));
+        auto id = rstd_try(allocate_object(rstd::move(prototype)));
+        auto *object = rstd_try(storage_.get()->resolve(id));
+        object->data = ObjectData::Host(brand, identity, rstd::move(references));
+        storage_.get()->account_allocation(object->payload_bytes());
+        return Ok(Root(storage_, Value::Object(id)));
+    }
+
+    auto host_object_id(const Value &value, const HostBrand &brand) const
+        -> Option<rstd::uint64_t> {
+        if (!value.is_Object())
+            return None();
+        auto result = storage_.get()->resolve(value.as_Object().id);
+        if (result.is_err())
+            return None();
+        const auto &data = result.unwrap()->data;
+        if (!data.is_Host() || data.as_Host().brand != brand)
+            return None();
+        return Some(rstd::uint64_t(data.as_Host().identity));
+    }
+
+    // Replace all GC edges atomically, including when a stale or foreign edge is rejected.
+    auto set_host_references(ObjectId owner, const HostBrand &brand, Vec<Value> references)
+        -> Result<rstd::empty, HeapError> {
+        auto *object = rstd_try(storage_.get()->resolve(owner));
+        auto &data = object->data;
+        if (!data.is_Host() || data.as_Host().brand != brand)
+            return Err(HeapError::InvalidHostObject);
+        for (const auto &reference : references)
+            rstd_try(storage_->validate(reference));
+        data.as_Host().references = rstd::move(references);
+        storage_.get()->account_allocation(object->payload_bytes());
+        return Ok(rstd::empty{});
     }
 
     // The caller keeps the slot stable and publishes it to the tracer before any collection.
@@ -4843,6 +4905,7 @@ class Heap {
         case ObjectData::Tag::Generator:
         case ObjectData::Tag::IteratorHelper:
         case ObjectData::Tag::ModuleNamespace:
+        case ObjectData::Tag::Host:
         case ObjectData::Tag::Ordinary:
             return Ok("Object"_str);
         case ObjectData::Tag::Boolean:
