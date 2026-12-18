@@ -4868,6 +4868,10 @@ class Heap {
             return nullptr;
         return object->properties().borrow_data_value(usize(*index) + usize(1));
     }
+    auto is_ordinary_object(ObjectId id) const -> Result<bool, HeapError> {
+        const auto *object = rstd_try(storage_.get()->resolve(id));
+        return Ok(object->data.is_Ordinary() && !object->callable.is_some());
+    }
     auto is_array(const Value &value) const -> Result<bool, HeapError> {
         if (!value.is_Object())
             return Ok(false);
