@@ -16,6 +16,7 @@ export namespace vecjs {
 class Lexer {
     const Source &source_;
     Cursor<u16> cursor_;
+    bool module_;
 
     auto peek(unsigned ahead = 0) const -> unsigned {
         auto value = cursor_.peek(usize(ahead));
@@ -90,6 +91,7 @@ class Lexer {
         return Ok(rstd::move(value));
     }
     auto trivia() -> Result<bool, Diagnostic> {
+        const bool first = cursor_.position() == usize();
         bool newline = false;
         for (;;) {
             if (whitespace(peek())) {
@@ -102,7 +104,10 @@ class Lexer {
                 continue;
             }
             bool hashbang = cursor_.position() == usize() && peek() == '#' && peek(1) == '!';
-            if ((peek() == '/' && peek(1) == '/') || hashbang) {
+            const bool html = !module_ &&
+                ((peek() == '<' && peek(1) == '!' && peek(2) == '-' && peek(3) == '-') ||
+                 ((first || newline) && peek() == '-' && peek(1) == '-' && peek(2) == '>'));
+            if ((peek() == '/' && peek(1) == '/') || hashbang || html) {
                 take();
                 take();
                 while (!cursor_.is_eof() && !line_terminator(peek()))
@@ -502,10 +507,10 @@ class Lexer {
     auto punctuator() -> Result<TokenData, Diagnostic>;
 
   public:
-    explicit Lexer(const Source &source)
-        : source_(source), cursor_(Input<u16>(source.text().units())) {}
+    explicit Lexer(const Source &source, bool module = false)
+        : source_(source), cursor_(Input<u16>(source.text().units())), module_(module) {}
 
-    Lexer(Source &&) = delete;
+    Lexer(Source &&, bool = false) = delete;
 
     static auto requires_separator(unsigned last, unsigned next) -> bool;
 

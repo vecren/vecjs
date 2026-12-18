@@ -41,8 +41,10 @@ auto equal(Context &context, Value left, Value right, Span span) -> Result<Compl
             return normal(strict_equal(left, right));
         bool left_null = left.is_Null() || left.is_Undefined();
         bool right_null = right.is_Null() || right.is_Undefined();
-        if (left_null || right_null)
-            return normal(left_null && right_null);
+        if (left_null)
+            return normal(right_null || right.is_html_dda());
+        if (right_null)
+            return normal(left.is_html_dda());
         if (left.is_Boolean()) {
             left = Value::Number(left.as_Boolean().value ? 1 : 0);
             continue;

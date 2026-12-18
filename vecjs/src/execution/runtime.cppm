@@ -305,6 +305,7 @@ class Runtime {
     bool running_jobs_{};
     bool running_checkpoint_{};
     unsigned active_entries_{};
+    slice<JsString> blocked_block_functions_{};
     rstd::size_t stack_base_{};
     Vec<Root> kept_objects_;
     unsigned depth_{};
@@ -2153,7 +2154,7 @@ class Runtime {
         if (functions.is_err())
             return Ok(binding_error(functions.unwrap_err()));
         realm().environment().instantiate_eval_variables(script.global_scope(), variable);
-        auto result = rstd_try(evaluate_script_body(script));
+        auto result = rstd_try(evaluate_script_body(script, true));
         return Ok(rstd::move(result).update_empty(Value{}));
     }
     struct HostAdapter {
@@ -3462,7 +3463,7 @@ class Runtime {
     auto enter_catch_scope(const Script &script, PatternId pattern) -> EnvironmentId {
         context_
             ->set_lexical(realm().environment().enter_catch(
-                context_->lexical().value(), script.pattern(pattern).bound_names.as_slice()))
+                context_->lexical().value(), script.pattern(pattern)))
             .unwrap();
         return context_->lexical().value();
     }
@@ -3879,6 +3880,11 @@ class Runtime {
         }
         auto property_name(Value key) -> JsString {
             return PropertyKey::from_value(key).function_name();
+        }
+        auto invalid_assignment() -> Completion { return runtime.invalid_assignment(); }
+        auto copy_block_function(const JsString &name, bool script, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.copy_block_function(name, script, span);
         }
         void initialize_name(const JsString &name, Value value) {
             runtime.initialize_name(runtime.context_->lexical().value(), name, rstd::move(value));
@@ -4507,7 +4513,17 @@ class Runtime {
             return Ok(Completion::normal(rstd::move(result).take_value()));
         return Ok(rstd::move(result));
     }
-    auto evaluate_script_body(const Script &script) -> Result<Completion, Diagnostic> {
+    auto evaluate_script_body(const Script &script, bool eval = false)
+        -> Result<Completion, Diagnostic> {
+        // A nested eval can have different lexical conflicts even for the same source.
+        auto blocked = realm().environment().instantiate_block_functions(
+            script.block_function_vars(), context_->lexical().value(),
+            context_->variable() ? Some(context_->variable()->value()) : None<EnvironmentId>(), eval);
+        struct Restore {
+            slice<JsString> &current, previous;
+            ~Restore() { current = previous; }
+        } restore{blocked_block_functions_, blocked_block_functions_};
+        blocked_block_functions_ = blocked.as_slice();
         if (options_.bytecode) {
             auto prepared = rstd_try(prepare_bytecode(script, None()));
             if (prepared.is_some()) {
@@ -4877,7 +4893,8 @@ class Runtime {
                 type = "object"_str;
                 break;
             case Value::Tag::Object:
-                type = heap_.is_callable(value).unwrap() ? "function"_str : "object"_str;
+                if (!value.is_html_dda())
+                    type = heap_.is_callable(value).unwrap() ? "function"_str : "object"_str;
                 break;
             case Value::Tag::Number:
                 type = "number"_str;
@@ -4900,10 +4917,15 @@ class Runtime {
         }
         rstd::unreachable();
     }
+    auto invalid_assignment() -> Completion {
+        return intrinsic_error(realm().reference_error_prototype(), "invalid assignment target"_str);
+    }
     auto evaluate_leaf(const Script &script, ExpressionId expression, const Option<JsString> &name)
         -> Result<Completion, Diagnostic> {
         const auto &data = script.expression(expression).data;
         switch (data.tag()) {
+        case ExpressionData::Tag::InvalidAssignment:
+            return Ok(invalid_assignment());
         case ExpressionData::Tag::Literal:
             return Ok(Completion::normal(data.as_Literal().value));
         case ExpressionData::Tag::RegExp:
@@ -4976,6 +4998,28 @@ class Runtime {
         }
         return Ok(rstd::empty{});
     }
+    auto copy_block_function(const JsString &name, bool script, Span span)
+        -> Result<Completion, Diagnostic> {
+        if (script)
+            for (const auto &blocked : blocked_block_functions_)
+                if (blocked == name)
+                    return Ok(Completion::normal());
+        auto value = heap_.get_binding(context_->lexical().value(), name);
+        if (value.is_err())
+            return Err(Diagnostic{DiagnosticKind::HostError, span, "missing block function"_str});
+        if (context_->variable()) {
+            auto stored = heap_.set_binding(context_->variable()->value(), name, value.unwrap(), false);
+            if (stored.is_err())
+                return Ok(binding_error(binding_failure(stored.unwrap_err().as_Binding().value, name)));
+        } else {
+            auto global = global_object();
+            auto stored = rstd_try(set_property(global.as_Object().id, PropertyKey(name),
+                                                value.unwrap(), global, span));
+            if (stored.abrupt())
+                return Ok(rstd::move(stored));
+        }
+        return Ok(Completion::normal());
+    }
     auto execute_atomic(const Script &script, StatementId statement_id)
         -> Result<Completion, Diagnostic> {
         const auto &statement = script.statement(statement_id);
@@ -4991,8 +5035,13 @@ class Runtime {
             return Ok(Completion::continue_(data.as_Continue().target.is_some()
                                                 ? Some(JsString(*data.as_Continue().target))
                                                 : None()));
-        case StatementData::Tag::Function:
-            return Ok(Completion::normal());
+        case StatementData::Tag::Function: {
+            const auto &fn = script.function(data.as_Function().function);
+            if (fn.block_binding == BlockBinding::None)
+                return Ok(Completion::normal());
+            return copy_block_function(*fn.name, fn.block_binding == BlockBinding::Script,
+                                       statement.span);
+        }
         default:
             rstd::panic("compound statement requires execution frames");
         }
@@ -5893,6 +5942,17 @@ class Runtime {
         ContextGuard restore(*this);
         set_current_realm(identity);
         return make_host_function(name, length, rstd::forward<F>(callback), rstd::move(captures));
+    }
+
+    template <class F>
+    auto make_html_dda(RealmId identity, F &&callback) -> Result<Root, HeapError> {
+        if (!owns_realm(identity))
+            return Err(HeapError::ForeignRealm);
+        ContextGuard restore(*this);
+        set_current_realm(identity);
+        return heap_.make_html_dda(
+            HostFunctionCode(rstd::forward<F>(callback), string(""_str), Vec<Value>{}), identity,
+            id(realm().object_prototype()));
     }
 
     auto clear_kept_objects() -> Result<rstd::empty, Diagnostic> {

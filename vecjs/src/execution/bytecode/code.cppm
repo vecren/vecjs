@@ -72,6 +72,8 @@ enum class Op {
     LoadImportMeta,
     DynamicImport,
     InitializeName,
+    CopyBlockFunction,
+    ThrowInvalidAssignment,
     CreatePropertyClosure,
     BeginArguments,
     AppendArgument,
@@ -240,7 +242,7 @@ enum class Operand {
 };
 
 struct InstructionInfo {
-    enum class Flow { Next, Jump, Branch, Exit };
+    enum class Flow { Next, Jump, Branch, Exit, Abrupt };
 
     ref<str> name;
     Operand operand;
@@ -312,6 +314,8 @@ constexpr InstructionInfo instruction_info[] = {
     {"LoadImportMeta"_str, Operand::None, usize(0), usize(1)},
     {"DynamicImport"_str, Operand::None, usize(2), usize(1)},
     {"InitializeName"_str, Operand::NameConstant, usize(1), usize(0)},
+    {"CopyBlockFunction"_str, Operand::NameConstant, usize(0), usize(0)},
+    {"ThrowInvalidAssignment"_str, Operand::None, usize(0), usize(0), InstructionInfo::Flow::Abrupt},
     {"CreatePropertyClosure"_str, Operand::Closure, usize(1), usize(2)},
     {"BeginArguments"_str, Operand::None, usize(0), usize(0)},
     {"AppendArgument"_str, Operand::None, usize(1), usize(0)},
@@ -524,6 +528,7 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
         instruction.op != Op::CreateClass && instruction.op != Op::IteratorOpen &&
         instruction.op != Op::BindPattern && instruction.op != Op::EnterScope &&
         instruction.op != Op::LoadName && instruction.op != Op::LoadBinding &&
+        instruction.op != Op::CopyBlockFunction &&
         instruction.flags != 0)
         return false;
     switch (info.operand) {
@@ -941,7 +946,7 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         if ((info.flow == InstructionInfo::Flow::Exit || instruction.op == Op::Leave) &&
             after != StackDepth{})
             return Err(invalid(source, instruction.span, "unbalanced bytecode exit"_str));
-        if (info.flow == InstructionInfo::Flow::Exit)
+        if (info.flow == InstructionInfo::Flow::Exit || info.flow == InstructionInfo::Flow::Abrupt)
             continue;
         auto reach = [&](usize target) -> Result<rstd::empty, Diagnostic> {
             if (target >= instructions.len())

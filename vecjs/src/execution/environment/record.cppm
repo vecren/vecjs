@@ -168,7 +168,7 @@ class DeclarativeRecord {
         bool initialized;
     };
     class Bindings {
-        RSTD_ENUM_DEFAULT(Bindings, (List), (List, (Vec<Binding> entries;)),
+        RSTD_ENUM_DEFAULT(Bindings, (List), (List, (Vec<Binding> entries; bool simple_catch;)),
                           (Module, (Vec<Binding> entries; Option<ObjectId> meta;)),
                           (Single, (JsString name; Value value; bool mutable_;)),
                           (Captured, (Rc<CaptureLayout> layout; Vec<Cell> cells;)))
@@ -177,7 +177,7 @@ class DeclarativeRecord {
                   sizeof(Vec<Binding>) + sizeof(Option<ObjectId>) + alignof(Option<ObjectId>));
 
     Option<EnvironmentId> outer_;
-    Bindings bindings_;
+    Bindings bindings_ = Bindings::List(Vec<Binding>{}, false);
     Option<FunctionBindings> function_;
 
     auto entries() const -> const Vec<Binding> & {
@@ -194,7 +194,7 @@ class DeclarativeRecord {
                 expanded.push(Binding{slot.name, rstd::move(cell.value), cell.initialized,
                                       slot.mutable_, !slot.mutable_, false, None()});
             }
-            bindings_.replace_List(rstd::move(expanded));
+            bindings_.replace_List(rstd::move(expanded), false);
         } else if (bindings_.is_Single()) {
             // Expanding a single binding must preserve its position and writability.
             auto &slot = bindings_.as_Single();
@@ -202,7 +202,7 @@ class DeclarativeRecord {
             expanded.reserve(usize(2));
             expanded.push(Binding{rstd::move(slot.name), rstd::move(slot.value), true,
                                   slot.mutable_, !slot.mutable_, false, None()});
-            bindings_ = Bindings::List(rstd::move(expanded));
+            bindings_ = Bindings::List(rstd::move(expanded), false);
         }
         return is_module() ? bindings_.as_Module().entries : bindings_.as_List().entries;
     }

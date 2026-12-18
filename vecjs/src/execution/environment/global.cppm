@@ -765,15 +765,47 @@ class GlobalEnvironment {
         create_lexical(lexical(), scope);
         return Ok(rstd::empty{});
     }
-    void instantiate_variables(const ScopeInfo &scope, bool deletable = false) {
-        for (const auto &decl : scope.var_names) {
-            if (heap_.own_property(object_id(), decl.name).unwrap().is_none())
-                (void)heap_
-                    .define_data_property(object_id(), {decl.name, Value{}, true, true, deletable})
-                    .unwrap();
-            if (!has_var(decl.name))
-                var_names_.push(JsString(decl.name));
+  private:
+    void instantiate_global_var(const JsString &name, bool deletable) {
+        if (heap_.own_property(object_id(), name).unwrap().is_none())
+            (void)heap_.define_data_property(object_id(), {name, Value{}, true, true, deletable})
+                .unwrap();
+        if (!has_var(name))
+            var_names_.push(JsString(name));
+    }
+
+  public:
+    auto instantiate_block_functions(slice<JsString> names, EnvironmentId start,
+                                     Option<EnvironmentId> variable, bool eval) -> Vec<JsString> {
+        Vec<JsString> blocked;
+        const auto stop = variable ? *variable : lexical();
+        for (const auto &name : names) {
+            bool conflict = false;
+            for (auto current = start; current != stop;
+                 current = heap_.outer_environment(current).unwrap().unwrap()) {
+                if (heap_.conflicts_with_eval_var(current, name).unwrap()) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!variable && (heap_.has_binding(stop, name).unwrap() ||
+                              (!heap_.own_property(object_id(), name).unwrap() &&
+                               !heap_.extensible(object_id()).unwrap())))
+                conflict = true;
+            if (conflict)
+                blocked.push(JsString(name));
+            else if (!variable)
+                instantiate_global_var(name, eval);
+            else if (!heap_.has_binding(stop, name).unwrap()) {
+                heap_.create_binding(stop, JsString(name), true, false, true).unwrap();
+                heap_.initialize_binding(stop, name, Value{}).unwrap();
+            }
         }
+        return blocked;
+    }
+    void instantiate_variables(const ScopeInfo &scope, bool deletable = false) {
+        for (const auto &decl : scope.var_names)
+            instantiate_global_var(decl.name, deletable);
     }
     void bind_function(const JsString &name, Value value, bool deletable = false) {
         auto property = heap_.own_property(object_id(), name).unwrap();
@@ -800,10 +832,8 @@ class GlobalEnvironment {
             }
             for (auto current = lexical; current != stop;
                  current = heap_.outer_environment(current).unwrap().unwrap()) {
-                if (heap_.object_environment(current).unwrap().is_some())
-                    continue;
                 for (const auto &decl : scope.var_names)
-                    if (heap_.has_binding(current, decl.name).unwrap())
+                    if (heap_.conflicts_with_eval_var(current, decl.name).unwrap())
                         return Err(BindingFailure{BindingFailureKind::SyntaxError, decl.name,
                                                   "conflicting eval declaration"_str});
             }
@@ -869,9 +899,10 @@ class GlobalEnvironment {
             heap_.create_binding(root.value(), JsString(declaration.name), true).unwrap();
         return root;
     }
-    auto enter_catch(EnvironmentId outer, slice<BoundName> names) -> EnvironmentRoot {
-        auto root = heap_.make_environment(Some(outer)).unwrap();
-        for (const auto &name : names)
+    auto enter_catch(EnvironmentId outer, const Pattern &pattern) -> EnvironmentRoot {
+        auto root = pattern.data.is_Target() ? heap_.make_simple_catch_environment(outer).unwrap()
+                                             : heap_.make_environment(Some(outer)).unwrap();
+        for (const auto &name : pattern.bound_names)
             heap_.create_binding(root.value(), JsString(name.name), true).unwrap();
         return root;
     }

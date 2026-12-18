@@ -43,6 +43,12 @@ class Parser {
     Option<Span> legacy_;
     Option<Token> lookahead_;
     ScopeId scope_{usize()};
+    struct BlockFunction {
+        ScopeId scope;
+        FunctionId function;
+        bool blocked{};
+    };
+    Vec<BlockFunction> block_functions_;
     struct PrivateDeclaration {
         JsString name;
         unsigned kinds;
@@ -177,12 +183,22 @@ class Parser {
         rstd_try(advance(LexicalGoal::Div));
         return Ok(rstd::move(name));
     }
-    auto assignment_target(ExpressionId id) -> Result<rstd::empty, Diagnostic> {
+    auto assignment_target(ExpressionId id, bool allow_call = false)
+        -> Result<ExpressionId, Diagnostic> {
+        const auto original = id;
         while (script_.expression(id).data.is_Parenthesized())
             id = script_.expression(id).data.as_Parenthesized().inner;
         const auto &data = script_.expression(id).data;
-        if (data.is_Member() || data.is_SuperProperty() || data.is_PrivateMember())
-            return Ok(rstd::empty{});
+        if (data.is_Member() && !script_.expression(data.as_Member().key).data.is_InvalidAssignment())
+            return Ok(ExpressionId(original));
+        if (data.is_SuperProperty() || data.is_PrivateMember())
+            return Ok(ExpressionId(original));
+        if (allow_call && !strict_ && data.is_Call()) {
+            // Evaluate the call, then throw before any RHS or numeric conversion.
+            const auto begin = script_.expression(original).span.begin;
+            auto error = add(begin, ExpressionData::InvalidAssignment());
+            return Ok(add(begin, ExpressionData::Member(original, error)));
+        }
         if (!data.is_Identifier())
             return Err(Diagnostic{DiagnosticKind::SyntaxError, script_.expression(id).span,
                                   "invalid assignment target"_str});
@@ -190,7 +206,7 @@ class Parser {
                         data.as_Identifier().name == arguments_name_))
             return Err(Diagnostic{DiagnosticKind::SyntaxError, script_.expression(id).span,
                                   "invalid strict assignment target"_str});
-        return Ok(rstd::empty{});
+        return Ok(ExpressionId(original));
     }
     auto add_pattern(Span span, PatternData data) -> PatternId {
         Pattern pattern{span, rstd::move(data), {}, false, true};
@@ -235,7 +251,8 @@ class Parser {
         script_.data_.get()->patterns.push(rstd::move(pattern));
         return result;
     }
-    auto pattern_from(ExpressionId id, bool defaults = true) -> Result<PatternId, Diagnostic> {
+    auto pattern_from(ExpressionId id, bool defaults = true, bool iteration_target = false)
+        -> Result<PatternId, Diagnostic> {
         if (depth_ >= options_.max_depth)
             return Err(error("parser nesting limit exceeded"_str, DiagnosticKind::ResourceLimit));
         DepthGuard guard(depth_);
@@ -298,7 +315,7 @@ class Parser {
             script_.data_.get()->expressions[id.index].pattern_only = true;
             return Ok(add_pattern(span, PatternData::Object(rstd::move(properties), rest)));
         }
-        rstd_try(assignment_target(id));
+        id = rstd_try(assignment_target(id, iteration_target));
         return Ok(add_pattern(span, PatternData::Target(id)));
     }
     auto validate_binding(PatternId id, bool lexical = false) const
@@ -616,6 +633,7 @@ class Parser {
                        Vec<Parameter> parameters, bool simple,
                        Option<FunctionBounds> bounds = None()) -> Result<FunctionId, Diagnostic> {
         auto function_scope = scope_;
+        const auto first_block_function = block_functions_.len();
         // Nested arrows and direct eval can observe an enclosing arguments binding.
         const auto references = arguments_references_;
         const auto first_expression = script_.data_->expressions.len();
@@ -674,6 +692,7 @@ class Parser {
                 parameter_names.push(BoundName{bound.name, bound.span});
             }
         }
+        finish_block_functions(first_block_function, parameter_names.as_slice(), !is_arrow(kind));
         auto id = FunctionId{script_.data_->functions.len()};
         FunctionInfo info{span,
                           rstd::move(name),
@@ -1874,7 +1893,7 @@ class Parser {
             bool increment = is(Punctuator::Increment);
             rstd_try(advance(LexicalGoal::RegExp));
             auto operand = rstd_try(unary());
-            rstd_try(assignment_target(operand));
+            operand = rstd_try(assignment_target(operand, true));
             return Ok(add(begin, ExpressionData::Update(operand, increment, true)));
         }
         if (await_reserved_ && keyword("await"_str)) {
@@ -1907,7 +1926,7 @@ class Parser {
                 return Ok(value);
             if (!current_.line_before && (is(Punctuator::Increment) || is(Punctuator::Decrement))) {
                 bool increment = is(Punctuator::Increment);
-                rstd_try(assignment_target(value));
+                value = rstd_try(assignment_target(value, true));
                 auto begin = script_.expression(value).span.begin;
                 rstd_try(advance(LexicalGoal::Div));
                 value = add(begin, ExpressionData::Update(value, increment, false));
@@ -2100,7 +2119,9 @@ class Parser {
                 if (op == Punctuator::Assign && (target.is_Array() || target.is_Object()))
                     pattern = Some(rstd_try(pattern_from(left, false)));
                 else
-                    rstd_try(assignment_target(left));
+                    left = rstd_try(assignment_target(left, op != Punctuator::AndAssign &&
+                                                               op != Punctuator::OrAssign &&
+                                                               op != Punctuator::NullishAssign));
             }
             auto operator_span = current_.span;
             rstd_try(advance(LexicalGoal::RegExp));
@@ -2552,7 +2573,75 @@ class Parser {
         }
         return Err(error("expected export declaration"_str));
     }
-    auto statement(bool allow_lexical = true) -> Result<StatementId, Diagnostic> {
+    // Only the enclosing variable scope gets a synthetic var. Its intervening scopes
+    // must be complete before deciding whether a lexical declaration prevents the copy.
+    void finish_block_functions(usize first, slice<BoundName> parameters, bool has_arguments) {
+        for (auto i = first; i < block_functions_.len(); ++i) {
+            const auto &candidate = block_functions_[i];
+            auto &fn = script_.data_.get()->functions[candidate.function.index];
+            const auto &name = *fn.name;
+            if (candidate.blocked || (has_arguments && name == arguments_name_))
+                continue;
+            bool blocked = false;
+            for (const auto &parameter : parameters)
+                blocked |= parameter.name == name;
+            auto outer = script_.scope(candidate.scope).parent;
+            while (!blocked && outer) {
+                const auto &scope = script_.scope(*outer);
+                for (const auto &lexical : scope.lexical_names)
+                    blocked |= lexical.name == name;
+                if (scope.var_scope)
+                    break;
+                outer = scope.parent;
+            }
+            if (blocked)
+                continue;
+            if (scope_.index == usize()) {
+                fn.block_binding = BlockBinding::Script;
+                script_.data_.get()->block_function_vars.push(JsString(name));
+            } else {
+                fn.block_binding = BlockBinding::Local;
+                declare(name, fn.span, DeclarationKind::Var);
+            }
+        }
+        block_functions_.truncate(first);
+    }
+    auto function_statement(usize begin, bool ordinary_only) -> Result<StatementId, Diagnostic> {
+        auto function = rstd_try(parse_function(true));
+        const auto &info = script_.function(function);
+        const bool ordinary = info.kind == FunctionKind::Ordinary;
+        if (ordinary_only && !ordinary)
+            return Err(Diagnostic{DiagnosticKind::SyntaxError, info.span,
+                                  "expected ordinary function declaration"_str});
+        auto &scope = script_.data_.get()->scopes[scope_.index];
+        const bool variable = scope.var_scope && !(script_.is_module() && scope_.index == usize());
+        bool duplicate = false;
+        if (!strict_ && ordinary && !variable) {
+            for (const auto &previous : scope.functions)
+                if (previous.name == *info.name &&
+                    script_.function(previous.function).kind == FunctionKind::Ordinary)
+                    duplicate = true;
+            block_functions_.push(BlockFunction{scope_, function});
+        }
+        if (!duplicate)
+            declare(*info.name, info.span, variable ? DeclarationKind::Var : DeclarationKind::Let);
+        scope.functions.push(FunctionDeclaration{*info.name, info.span, function});
+        return Ok(add_statement(begin, StatementData::Function(function)));
+    }
+    auto if_arm() -> Result<StatementId, Diagnostic> {
+        if (strict_ || !keyword("function"_str))
+            return statement(false);
+        const auto begin = current_.span.begin;
+        const auto outer = scope_;
+        scope_ = new_scope();
+        Vec<StatementId> body;
+        body.push(rstd_try(function_statement(begin, true)));
+        const auto block = scope_;
+        scope_ = outer;
+        return Ok(add_statement(begin, StatementData::Block(block, rstd::move(body))));
+    }
+    auto statement(bool allow_lexical = true, bool labelled_function = false)
+        -> Result<StatementId, Diagnostic> {
         if (depth_ >= options_.max_depth)
             return Err(error("parser nesting limit exceeded"_str, DiagnosticKind::ResourceLimit));
         DepthGuard guard(depth_);
@@ -2587,18 +2676,9 @@ class Parser {
             return Ok(add_statement(begin, StatementData::Class(definition)));
         }
         if (keyword("function"_str) || rstd_try(async_function_start())) {
-            if (!allow_lexical)
+            if (!allow_lexical && !labelled_function)
                 return Err(error("function declaration requires a statement list"_str));
-            auto function = rstd_try(parse_function(true));
-            const auto &info = script_.function(function);
-            declare(*info.name, info.span,
-                    script_.scope(scope_).var_scope &&
-                            !(script_.is_module() && scope_.index == usize())
-                        ? DeclarationKind::Var
-                        : DeclarationKind::Let);
-            script_.data_.get()->scopes[scope_.index].functions.push(
-                FunctionDeclaration{*info.name, info.span, function});
-            return Ok(add_statement(begin, StatementData::Function(function)));
+            return function_statement(begin, !allow_lexical);
         }
         if (keyword("var"_str))
             return variable(true);
@@ -2616,11 +2696,11 @@ class Parser {
             rstd_try(expect(Punctuator::LeftParen, LexicalGoal::RegExp));
             auto test = rstd_try(expression(1));
             rstd_try(expect(Punctuator::RightParen, LexicalGoal::RegExp));
-            auto consequent = rstd_try(statement(false));
+            auto consequent = rstd_try(if_arm());
             Option<StatementId> alternate;
             if (keyword("else"_str)) {
                 rstd_try(advance(LexicalGoal::RegExp));
-                alternate = Some(rstd_try(statement(false)));
+                alternate = Some(rstd_try(if_arm()));
             }
             return Ok(add_statement(begin, StatementData::If(test, consequent, alternate)));
         }
@@ -2680,24 +2760,34 @@ class Parser {
                     return Err(error("missing loop binding"_str));
                 const auto &head = script_.statement(*initializer).data;
                 Option<ForBinding> binding;
+                Option<ExpressionId> prefix;
                 if (head.is_Variable()) {
                     const auto &declaration = head.as_Variable();
-                    if (declaration.declarations.len() != usize(1) ||
-                        declaration.declarations[usize()].initializer.is_some())
-                        return Err(
-                            error("iteration requires one binding without an initializer"_str));
-                    binding = Some(ForBinding::Declaration(
-                        declaration.kind, declaration.declarations[usize()].pattern));
+                    if (declaration.declarations.len() != usize(1))
+                        return Err(error("iteration requires one binding"_str));
+                    const auto &item = declaration.declarations[usize()];
+                    if (item.initializer) {
+                        if (of || strict_ || declaration.kind != DeclarationKind::Var ||
+                            !script_.binding_identifier(item.pattern))
+                            return Err(error("invalid iteration initializer"_str));
+                        const auto target = script_.pattern(item.pattern).data.as_Target().expression;
+                        prefix = Some(add(item.span.begin, ExpressionData::Assignment(
+                            Punctuator::Assign, target, *item.initializer)));
+                    }
+                    binding = Some(ForBinding::Declaration(declaration.kind, item.pattern));
                 } else {
                     auto target = head.as_Expression().expression;
                     const auto &expression = script_.expression(target).data;
                     if (of && (starts_let ||
                                (!asynchronous && starts_async && expression.is_Identifier())))
                         return Err(error("invalid for-of assignment head"_str));
-                    binding = Some(ForBinding::Assignment(rstd_try(pattern_from(target, false))));
+                    binding = Some(ForBinding::Assignment(rstd_try(pattern_from(target, false, true))));
                 }
                 rstd_try(advance(LexicalGoal::RegExp));
                 auto object = rstd_try(expression_with_in(of ? 2 : 1));
+                if (prefix)
+                    object = add(script_.expression(*prefix).span.begin,
+                                 ExpressionData::Binary(Punctuator::Comma, *prefix, object));
                 rstd_try(expect(Punctuator::RightParen, LexicalGoal::RegExp));
                 auto body = rstd_try(statement(false));
                 scope_ = outer;
@@ -2783,6 +2873,7 @@ class Parser {
                 }
                 if (!is(Punctuator::LeftBrace))
                     return Err(error("expected catch block"_str));
+                const auto first_function = block_functions_.len();
                 auto catch_body = rstd_try(statement());
                 const auto &scope =
                     script_.scope(script_.statement(catch_body).data.as_Block().scope);
@@ -2798,6 +2889,13 @@ class Parser {
                                 return Err(
                                     Diagnostic{DiagnosticKind::SyntaxError, decl.span,
                                                "catch parameter conflicts with declaration"_str});
+                        if (script_.pattern(*parameter).data.is_Target())
+                            continue;
+                        for (auto n = first_function; n < block_functions_.len(); ++n) {
+                            auto &candidate = block_functions_[n];
+                            if (*script_.function(candidate.function).name == names[i].name)
+                                candidate.blocked = true;
+                        }
                         for (const auto &decl : scope.var_names)
                             if (decl.name == names[i].name)
                                 return Err(
@@ -2873,7 +2971,7 @@ class Parser {
                 next->data.as_Punctuator().value == Punctuator::Colon) {
                 auto name = rstd_try(binding_name(false, false));
                 rstd_try(expect(Punctuator::Colon, LexicalGoal::RegExp));
-                auto body = rstd_try(statement(false));
+                auto body = rstd_try(statement(false, !strict_ && (allow_lexical || labelled_function)));
                 return Ok(add_statement(begin, StatementData::Label(rstd::move(name), body)));
             }
         }
@@ -3128,7 +3226,8 @@ class Parser {
   public:
     Parser(Source source, ParseOptions options, EvalParseContext context = {},
            bool module_goal = false)
-        : script_(rstd::move(source)), lexer_(script_.data_.get()->source), options_(options),
+        : script_(rstd::move(source)), lexer_(script_.data_.get()->source, module_goal),
+          options_(options),
           strict_(context.strict || module_goal), new_target_allowed_(context.new_target_allowed),
           super_property_allowed_(context.super_property_allowed),
           super_call_allowed_(context.super_call_allowed),
@@ -3185,6 +3284,7 @@ class Parser {
             script_.data_.get()->body.push(StatementId(id));
         }
         rstd_try(validate());
+        finish_block_functions(usize(), {}, false);
         mark_tail_calls();
         script_.data_.get()->strict = strict_;
         script_.data_.get()->top_level_await = script_.is_module() && awaits_ != usize();

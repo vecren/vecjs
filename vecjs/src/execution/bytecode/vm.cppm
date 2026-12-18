@@ -1033,6 +1033,13 @@ class Frame {
             replace_operands(usize(2), rstd::move(result).take_value());
             break;
         }
+        case Op::CopyBlockFunction: {
+            const auto &name = code_->constants()[argument].as_String().value;
+            auto result = rstd_try(context.copy_block_function(name, instruction.flags != 0, span));
+            if (result.abrupt())
+                return Ok(Some(rstd::move(result)));
+            break;
+        }
         case Op::InitializeName:
             context.initialize_name(code_->constants()[argument].as_String().value, pop());
             break;
@@ -1061,6 +1068,8 @@ class Frame {
             replace_operands(consumed, rstd::move(result).take_value());
             break;
         }
+        case Op::ThrowInvalidAssignment:
+            return Ok(Some(context.invalid_assignment()));
         case Op::Throw:
             return Ok(Some(Completion::throw_(pop())));
         case Op::Await:

@@ -57,7 +57,6 @@ class BodyCompiler {
     Vec<Control> controls_;
     Vec<ExceptionHandler> handlers_;
     unsigned iterator_slots_{};
-    usize function_slots_{};
     Option<usize> completion_;
     SuspensionMode suspension_mode_{SuspensionMode::None};
     bool function_environment_{};
@@ -643,6 +642,9 @@ class BodyCompiler {
         const auto &data = expression_node.data;
         const auto span = expression_node.span;
         switch (data.tag()) {
+        case ExpressionData::Tag::InvalidAssignment:
+            emit(Op::ThrowInvalidAssignment, span);
+            return true;
         case ExpressionData::Tag::Literal:
             if (data.as_Literal().value.is_Object() || data.as_Literal().value.is_Symbol())
                 return false;
@@ -835,7 +837,7 @@ class BodyCompiler {
             if (!target.data.is_Identifier())
                 return false;
             const auto &name = target.data.as_Identifier().name;
-            const auto slot = find_slot(name, is_var ? function_slots_ : visible_.len());
+            const auto slot = find_slot(name, visible_.len());
             if (slot.is_none() &&
                 (uses_local_slots() || !is_var || !resolve_name(name, target.span)))
                 return false;
@@ -991,8 +993,7 @@ class BodyCompiler {
             return true;
         }
         const auto &target = unwrap_parentheses(pattern.data.as_Target().expression);
-        const auto slot =
-            target_slot(target, declaration && !initialize ? function_slots_ : visible_.len());
+        const auto slot = target_slot(target, visible_.len());
         if (slot.is_none() && (initialize || !resolve_target(target)))
             return false;
         emit(Op::IteratorValue, span, iterator);
@@ -1318,8 +1319,13 @@ class BodyCompiler {
             return true;
         }
         case StatementData::Tag::Function:
-            if (managed_scopes_)
+            if (managed_scopes_) {
+                const auto &fn = script_.function(data.as_Function().function);
+                if (fn.block_binding != BlockBinding::None)
+                    emit(Op::CopyBlockFunction, span, add_constant(Value::String(*fn.name)),
+                         fn.block_binding == BlockBinding::Script);
                 return true;
+            }
             if (!uses_local_slots())
                 for (const auto &declaration : root_scope().functions)
                     if (declaration.function.index == data.as_Function().function.index)
@@ -1374,7 +1380,6 @@ class BodyCompiler {
                 add_slot(binding.name, SlotKind::Var);
             }
         }
-        function_slots_ = visible_.len();
         return enter_scope(function.scope, function.span);
     }
     auto layout_generator_bindings(const FunctionInfo &function, const ScopeInfo &scope) -> bool {

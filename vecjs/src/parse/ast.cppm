@@ -153,7 +153,7 @@ class ExpressionData {
         (Relation, (RelationalOperator op; ExpressionId left; ExpressionId right;)),
         (Assignment, (Punctuator op; ExpressionId target; ExpressionId value;)),
         (Destructure, (PatternId pattern; ExpressionId value;)),
-        (Update, (ExpressionId target; bool increment; bool prefix;)),
+        (Update, (ExpressionId target; bool increment; bool prefix;)), (InvalidAssignment),
         (Conditional, (ExpressionId condition; ExpressionId consequent; ExpressionId alternate;)))
 };
 
@@ -260,6 +260,7 @@ struct TailCallSite {
     ExpressionId expression;
     Option<usize> chain_link;
 };
+enum class BlockBinding { None, Local, Script };
 struct FunctionInfo {
     Span span;
     Option<JsString> name;
@@ -276,6 +277,7 @@ struct FunctionInfo {
     bool may_use_arguments{true};
     usize body_expression_begin{usize::MAX};
     usize body_expression_end{};
+    BlockBinding block_binding{};
 
     auto can_bind_parameters_directly() const -> bool {
         return simple_parameters && !has_parameter_expressions &&
@@ -307,6 +309,7 @@ class Script {
         Vec<Pattern> patterns;
         Vec<Statement> statements;
         Vec<StatementId> body;
+        Vec<JsString> block_function_vars;
         Vec<ScopeInfo> scopes;
         Vec<FunctionInfo> functions;
         Vec<ClassInfo> classes;
@@ -358,6 +361,9 @@ class Script {
     auto statements() const -> slice<StatementId> { return data_->body.as_slice(); }
     auto scope(ScopeId id) const -> const ScopeInfo & { return data_->scopes[id.index]; }
     auto has_scope(ScopeId id) const -> bool { return id.index < data_->scopes.len(); }
+    auto block_function_vars() const -> slice<JsString> {
+        return data_->block_function_vars.as_slice();
+    }
     auto global_scope() const -> const ScopeInfo & { return data_->scopes[usize()]; }
     auto function_count() const -> usize { return data_->functions.len(); }
     auto function(FunctionId id) const -> const FunctionInfo & {

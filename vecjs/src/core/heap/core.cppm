@@ -1843,6 +1843,15 @@ class Heap {
                                            [] { return PropertyStorage{}; }));
         return Ok(Root(storage_, Value::Object(id)));
     }
+    auto make_html_dda(HostFunctionCode code, RealmId realm, ObjectId prototype)
+        -> Result<Root, HeapError> {
+        auto id = rstd_try(create_callable(Callable::Host(rstd::move(code), Some(realm)),
+                                           Some(prototype), [] { return PropertyStorage{}; }));
+        auto &slot = storage_.get()->objects[id.slot];
+        slot.generation |= ObjectId::html_dda_flag;
+        id.generation = slot.generation;
+        return Ok(Root(storage_, Value::Object(id)));
+    }
     auto make_script_function(FunctionCode &&code, ObjectId prototype, JsString name, usize length)
         -> Result<Root, HeapError> {
         Value slot;
@@ -2417,6 +2426,21 @@ class Heap {
     auto make_environment(Option<EnvironmentId> outer = None())
         -> Result<EnvironmentRoot, HeapError> {
         return allocate_environment(EnvironmentRecord::Declarative(DeclarativeRecord(outer)));
+    }
+    auto make_simple_catch_environment(EnvironmentId outer) -> Result<EnvironmentRoot, HeapError> {
+        DeclarativeRecord record(Some(outer));
+        record.bindings_.as_List().simple_catch = true;
+        return allocate_environment(EnvironmentRecord::Declarative(rstd::move(record)));
+    }
+    auto conflicts_with_eval_var(EnvironmentId id, const JsString &name) const
+        -> Result<bool, HeapError> {
+        auto entry = rstd_try(storage_.get()->resolve(id));
+        if (entry->is_Object())
+            return Ok(false);
+        const auto &record = entry->as_Declarative().record;
+        if (record.bindings_.is_List() && record.bindings_.as_List().simple_catch)
+            return Ok(false);
+        return Ok(record.has(name));
     }
     auto make_module_environment(Option<EnvironmentId> outer = None())
         -> Result<EnvironmentRoot, HeapError> {
@@ -5664,8 +5688,9 @@ class Heap {
                 if (slot.object->callable.is_some())
                     callables_.release(rstd::move(slot.object->callable));
                 slot.object = None();
-                if (slot.generation != ~rstd::uint64_t(0))
-                    ++slot.generation;
+                slot.generation &= ~ObjectId::html_dda_flag;
+                if (++slot.generation == ObjectId::html_dda_flag)
+                    slot.generation = ~rstd::uint64_t(0);
             }
             if (slot.object.is_some())
                 live_object_bytes += usize(sizeof(ObjectSlot)) + slot.object->payload_bytes();

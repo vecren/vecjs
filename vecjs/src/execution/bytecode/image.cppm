@@ -19,7 +19,7 @@ constexpr unsigned magic = 0x43424a56; // VJBC
 constexpr unsigned format = 1;
 constexpr unsigned indexed_format = 2;
 // Bump when opcode semantics, AST numbering or compiler layout rules change.
-constexpr unsigned compiler_abi = 1;
+constexpr unsigned compiler_abi = 2;
 
 auto modes(const Script &script, bool optimize) -> unsigned {
     return unsigned(optimize) | (unsigned(script.is_module()) << 1) |

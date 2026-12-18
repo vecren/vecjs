@@ -16,6 +16,9 @@ struct ObjectId {
     rstd::uint64_t heap;
     usize slot;
     rstd::uint64_t generation;
+    // Object identity carries the immutable slot so ToBoolean needs no heap lookup.
+    static constexpr rstd::uint64_t html_dda_flag = rstd::uint64_t(1) << 63;
+    auto is_html_dda() const -> bool { return (generation & html_dda_flag) != 0; }
     auto operator==(const ObjectId &) const -> bool = default;
 };
 
@@ -327,6 +330,8 @@ class Value {
 
 #undef VECJS_VALUE_VISIT
 
+    auto is_html_dda() const -> bool { return is_Object() && as_Object().id.is_html_dda(); }
+
     auto to_boolean() const -> bool {
         switch (tag()) {
         case Tag::Undefined:
@@ -343,8 +348,9 @@ class Value {
         case Tag::String:
             return !as_String().value.empty();
         case Tag::Symbol:
-        case Tag::Object:
             return true;
+        case Tag::Object:
+            return !as_Object().id.is_html_dda();
         }
         rstd::unreachable();
     }

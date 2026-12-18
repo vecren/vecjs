@@ -12,7 +12,7 @@ namespace vecjs::script_image {
 constexpr unsigned magic = 0x43534a56; // VJSC
 constexpr unsigned version = 1;
 // Bump when table layouts, tags, scope numbering or execution semantics change.
-constexpr unsigned semantics = 1;
+constexpr unsigned semantics = 2;
 
 template <class T> struct Fields;
 template <auto... Pointer> struct Members {
@@ -115,7 +115,7 @@ VECJS_SCRIPT_FIELDS(TailCallSite, &T::expression, &T::chain_link)
 VECJS_SCRIPT_FIELDS(FunctionInfo, &T::span, &T::name, &T::parameters, &T::scope, &T::body,
                     &T::strict, &T::simple_parameters, &T::kind, &T::has_parameter_expressions,
                     &T::parameter_names, &T::initializer, &T::tail_calls, &T::may_use_arguments,
-                    &T::body_expression_begin, &T::body_expression_end)
+                    &T::body_expression_begin, &T::body_expression_end, &T::block_binding)
 VECJS_SCRIPT_FIELDS(ClassElementName::Public_payload, &T::expression)
 VECJS_SCRIPT_FIELDS(ClassElementName::Private_payload, &T::name)
 VECJS_SCRIPT_FIELDS(ClassElement::Method_payload, &T::key, &T::function, &T::static_)
@@ -137,6 +137,7 @@ constexpr auto last(UnaryOperator) { return UnaryOperator::Delete; }
 constexpr auto last(DeclarationKind) { return DeclarationKind::Import; }
 constexpr auto last(ImportNameKind) { return ImportNameKind::Namespace; }
 constexpr auto last(ExportKind) { return ExportKind::DefaultExpression; }
+constexpr auto last(BlockBinding) { return BlockBinding::Script; }
 constexpr auto last(FunctionKind) { return FunctionKind::StaticBlock; }
 constexpr auto last(ObjectEntryKind) { return ObjectEntryKind::CoverInitialized; }
 constexpr auto last(RelationalOperator) { return RelationalOperator::InstanceOf; }
@@ -454,6 +455,7 @@ class ScriptImage {
         writer.elements(data.patterns);
         writer.elements(data.statements);
         writer.write(data.body);
+        writer.write(data.block_function_vars);
         writer.elements(data.scopes);
         writer.elements(data.functions);
         writer.elements(data.classes);
@@ -483,6 +485,7 @@ class ScriptImage {
         data.patterns = reader.elements<Pattern>(reader.sizes.patterns);
         data.statements = reader.elements<Statement>(reader.sizes.statements);
         data.body = reader.read<Vec<StatementId>>();
+        data.block_function_vars = reader.read<Vec<JsString>>();
         data.scopes = reader.elements<ScopeInfo>(reader.sizes.scopes);
         data.functions = reader.elements<FunctionInfo>(reader.sizes.functions);
         data.classes = reader.elements<ClassInfo>(reader.sizes.classes);
