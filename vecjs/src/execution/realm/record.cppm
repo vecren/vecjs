@@ -5,6 +5,7 @@ export module vecjs:execution.realm.record;
 export import :execution.environment.global;
 export import :execution.realm.id;
 import :builtins.dispatch;
+import :builtins.regexp;
 import :builtins.array.typed;
 import :core.value.number;
 import :execution.bytecode.code;
@@ -87,6 +88,7 @@ class RealmRecord {
     Root finalization_prototype_;
     Root regexp_prototype_;
     Root regexp_constructor_;
+    builtins::regexp::LegacyStatics regexp_statics_;
     Root array_iterator_prototype_;
     Root string_iterator_prototype_;
     Root regexp_string_iterator_prototype_;
@@ -177,6 +179,7 @@ class RealmRecord {
     auto weak_ref_prototype() const -> const Root & { return weak_ref_prototype_; }
     auto finalization_prototype() const -> const Root & { return finalization_prototype_; }
     auto regexp_prototype() const -> const Root & { return regexp_prototype_; }
+    auto regexp_statics() -> builtins::regexp::LegacyStatics & { return regexp_statics_; }
     auto regexp_constructor() const -> const Root & { return regexp_constructor_; }
     auto array_iterator_prototype() const -> const Root & { return array_iterator_prototype_; }
     auto string_iterator_prototype() const -> const Root & { return string_iterator_prototype_; }

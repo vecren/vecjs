@@ -313,7 +313,8 @@ class LiteralValues {
 };
 
 class ObjectData {
-    RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RegExp, (Rc<regexp::Program> value;)),
+    RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)),
+              (RegExp, (Rc<regexp::Program> value; bool legacy;)),
               (Host, (HostBrand brand; rstd::uint64_t identity; Vec<Value> references;)),
               (Ordinary, (mutable LiteralValues values;)), (Arguments),
               (Array, (ArrayElements elements;)), (Error), (Boolean, (bool value;)),
@@ -1894,18 +1895,37 @@ class Heap {
         data.as_Proxy().value.handler = Value::Null();
         return Ok(rstd::empty{});
     }
-    auto make_regexp(Rc<regexp::Program> program, Option<ObjectId> prototype = None())
-        -> Result<Root, HeapError> {
+    auto make_regexp(Rc<regexp::Program> program, Option<ObjectId> prototype = None(),
+                     bool legacy = true) -> Result<Root, HeapError> {
         auto result = rstd_try(make_object(prototype));
         auto id = result.value().as_Object().id;
         rstd_try(define_data_property(
             id, {JsString::from_utf8("lastIndex"_str), Value::Number(0), true, false, false}));
-        rstd_try(storage_.get()->resolve(id))->data = ObjectData::RegExp(rstd::move(program));
+        rstd_try(storage_.get()->resolve(id))->data =
+            ObjectData::RegExp(rstd::move(program), legacy);
         return Ok(rstd::move(result));
     }
     auto make_regexp(regexp::Program program, Option<ObjectId> prototype = None())
         -> Result<Root, HeapError> {
         return make_regexp(make_rc<regexp::Program>(rstd::move(program)), prototype);
+    }
+    auto regexp_legacy_enabled(ObjectId id) const -> Result<bool, HeapError> {
+        const auto &data = rstd_try(storage_.get()->resolve(id))->data;
+        return Ok(data.is_RegExp() && data.as_RegExp().legacy);
+    }
+    auto regexp_program(ObjectId id) const -> Result<Rc<regexp::Program>, HeapError> {
+        const auto &data = rstd_try(storage_.get()->resolve(id))->data;
+        if (!data.is_RegExp())
+            return Err(HeapError::NotRegExp);
+        return Ok(Rc<regexp::Program>(data.as_RegExp().value));
+    }
+    auto replace_regexp_program(ObjectId id, Rc<regexp::Program> program)
+        -> Result<rstd::empty, HeapError> {
+        auto &data = rstd_try(storage_.get()->resolve(id))->data;
+        if (!data.is_RegExp())
+            return Err(HeapError::NotRegExp);
+        data.as_RegExp().value = rstd::move(program);
+        return Ok(rstd::empty{});
     }
     auto regexp_source(ObjectId id) const -> Result<Option<JsString>, HeapError> {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;

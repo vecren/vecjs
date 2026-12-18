@@ -1554,6 +1554,7 @@ class Runtime {
             return Ok(Completion::normal(Value::Number(double(notified.count.to_primitive()))));
         }
         auto intrinsics() -> builtins::Intrinsics { return runtime.realm().intrinsics(); }
+        auto &regexp_statics() { return runtime.realm().regexp_statics(); }
         auto make_closure(NativeClosure closure, unsigned length) -> Root {
             return runtime.make_builtin(NativeFunction::Closure, ""_str, length,
                                         rstd::move(closure));

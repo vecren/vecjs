@@ -12,15 +12,70 @@ using namespace rstd::literals;
 
 export namespace vecjs::builtins::regexp {
 inline auto handles(NativeFunction function) -> bool {
-    return function == NativeFunction::RegExp || function == NativeFunction::RegExpEscape ||
-           function == NativeFunction::RegExpExec || function == NativeFunction::RegExpTest ||
-           function == NativeFunction::RegExpSearch || function == NativeFunction::RegExpMatch ||
-           function == NativeFunction::RegExpReplace || function == NativeFunction::RegExpSplit ||
-           function == NativeFunction::RegExpMatchAll ||
-           function == NativeFunction::RegExpStringIteratorNext ||
-           (function >= NativeFunction::RegExpSourceGet &&
-            function <= NativeFunction::RegExpSpeciesGet);
+    return function >= NativeFunction::RegExp && function <= NativeFunction::RegExpCapture9Get;
 }
+
+class LegacyStatics {
+    JsString subject_;
+    Option<JsString> input_override_;
+    Span match_{};
+    Span last_{};
+    Span captures_[9]{};
+    bool valid_{true};
+
+  public:
+    void update(const JsString &input, const vecjs::regexp::Match &match) {
+        subject_ = input;
+        input_override_ = None();
+        valid_ = true;
+        match_ = match.full;
+        const auto count = match.captures.len();
+        for (unsigned i = 0; i < 9; ++i) {
+            auto index = usize(i);
+            captures_[i] = index < count && match.captures[index] ? *match.captures[index] : Span{};
+        }
+        last_ = count != usize() && match.captures[count - usize(1)]
+                    ? *match.captures[count - usize(1)]
+                    : Span{};
+    }
+    void invalidate() {
+        subject_ = JsString{};
+        input_override_ = None();
+        valid_ = false;
+    }
+    void set_input(JsString input) { input_override_ = Some(rstd::move(input)); }
+    auto get(NativeFunction function) const -> Option<JsString> {
+        if (function == NativeFunction::RegExpInputGet && input_override_)
+            return Some(JsString(*input_override_));
+        if (!valid_)
+            return None();
+        Span range{};
+        switch (function) {
+        case NativeFunction::RegExpInputGet:
+            return Some(JsString(subject_));
+        case NativeFunction::RegExpLastMatchGet:
+            range = match_;
+            break;
+        case NativeFunction::RegExpLastParenGet:
+            range = last_;
+            break;
+        case NativeFunction::RegExpLeftContextGet:
+            range = Span{usize(), match_.begin};
+            break;
+        case NativeFunction::RegExpRightContextGet:
+            range = Span{match_.end, subject_.length()};
+            break;
+        default:
+            if (function < NativeFunction::RegExpCapture1Get ||
+                function > NativeFunction::RegExpCapture9Get)
+                return None();
+            range = captures_[static_cast<unsigned>(function) -
+                              static_cast<unsigned>(NativeFunction::RegExpCapture1Get)];
+            break;
+        }
+        return Some(subject_.substring(range.begin, range.end));
+    }
+};
 
 inline auto escaped_source(const JsString &source) -> JsString {
     if (source.empty())
@@ -247,6 +302,13 @@ auto builtin_exec(Context &context, Value receiver, const JsString &input, Span 
         }
         data(heap, result_id, "indices"_str, indices_array.value(), true);
     }
+    if (heap.object_realm(id).unwrap() == context.realm_id()) {
+        auto &statics = context.regexp_statics();
+        if (heap.regexp_legacy_enabled(id).unwrap())
+            statics.update(input, *match);
+        else
+            statics.invalidate();
+    }
     return normal(result.value());
 }
 
@@ -270,8 +332,8 @@ auto regexp_exec(Context &context, Value receiver, const JsString &input, Span s
     return Ok(rstd::move(match));
 }
 
-template <class Context>
-auto create(Context &context, Value pattern, Value flags, ObjectId prototype, Span span)
+template <class Context, class Install>
+auto initialize_pattern(Context &context, Value pattern, Value flags, Span span, Install install)
     -> Result<Completion, Diagnostic> {
     auto &heap = context.heap();
     auto pattern_root = heap.root(pattern).unwrap();
@@ -300,8 +362,42 @@ auto create(Context &context, Value pattern, Value flags, ObjectId prototype, Sp
                                   : DiagnosticKind::UnsupportedFeature,
                               span, "regular expression pattern is not supported"_str});
     }
-    auto result = heap.make_regexp(parsed.unwrap(), Some(prototype)).unwrap();
-    return normal(result.value());
+    return install(make_rc<vecjs::regexp::Program>(parsed.unwrap()));
+}
+
+template <class Context>
+auto create(Context &context, Value pattern, Value flags, ObjectId prototype, Span span,
+            bool legacy = true) -> Result<Completion, Diagnostic> {
+    return initialize_pattern(
+        context, pattern, flags, span, [&](Rc<vecjs::regexp::Program> program) {
+            auto result =
+                context.heap().make_regexp(rstd::move(program), Some(prototype), legacy).unwrap();
+            return normal(result.value());
+        });
+}
+
+template <class Context>
+auto compile(Context &context, Value receiver, Value pattern, Value flags, Span span)
+    -> Result<Completion, Diagnostic> {
+    auto &heap = context.heap();
+    if (!receiver.is_Object() || !heap.regexp_legacy_enabled(receiver.as_Object().id).unwrap() ||
+        heap.object_realm(receiver.as_Object().id).unwrap() != context.realm_id())
+        return Ok(context.type_error("incompatible RegExp.compile receiver"_str));
+    auto retained = heap.root(receiver).unwrap();
+    auto install = [&](Rc<vecjs::regexp::Program> program) -> Result<Completion, Diagnostic> {
+        // A non-writable lastIndex throws after the matcher has already changed.
+        heap.replace_regexp_program(receiver.as_Object().id, rstd::move(program)).unwrap();
+        auto reset = rstd_try(context.set(receiver, text("lastIndex"_str), Value::Number(0), span));
+        if (reset.abrupt())
+            return Ok(rstd::move(reset));
+        return normal(retained.value());
+    };
+    if (heap.has_regexp_matcher(pattern)) {
+        if (!flags.is_Undefined())
+            return Ok(context.type_error("flags must be undefined for a RegExp pattern"_str));
+        return install(heap.regexp_program(pattern.as_Object().id).unwrap());
+    }
+    return initialize_pattern(context, pattern, flags, span, install);
 }
 
 template <class Context>
@@ -334,6 +430,24 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
             slice<Value> args, Value new_target, Span span) -> Result<Completion, Diagnostic> {
     auto &heap = context.heap();
     auto pattern = heap.root(argument(args, 0)).unwrap();
+    if (function == NativeFunction::RegExpCompile)
+        return compile(context, receiver, pattern.value(), argument(args, 1), span);
+    if (function >= NativeFunction::RegExpInputGet &&
+        function <= NativeFunction::RegExpCapture9Get) {
+        if (!same_value(receiver, Value::Object(context.intrinsics().regexp_constructor)))
+            return Ok(context.type_error("incompatible RegExp static receiver"_str));
+        if (function == NativeFunction::RegExpInputSet) {
+            auto converted = rstd_try(coercion::to_string(context, pattern.value(), span));
+            if (converted.abrupt())
+                return Ok(rstd::move(converted));
+            context.regexp_statics().set_input(converted.value()->as_String().value);
+            return normal(Value{});
+        }
+        auto value = context.regexp_statics().get(function);
+        if (value.is_none())
+            return Ok(context.type_error("invalidated RegExp static property"_str));
+        return normal(Value::String(value.unwrap()));
+    }
     if (function == NativeFunction::RegExpStringIteratorNext) {
         if (!receiver.is_Object())
             return Ok(context.type_error("incompatible RegExp string iterator"_str));
@@ -953,13 +1067,16 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
     if (prototype.abrupt())
         return Ok(rstd::move(prototype));
     auto prototype_root = heap.root(*prototype.value()).unwrap();
-    return create(context, source_root.value(), flags_root.value(),
-                  prototype_root.value().as_Object().id, span);
+    return create(
+        context, source_root.value(), flags_root.value(), prototype_root.value().as_Object().id,
+        span,
+        same_value(target_root.value(), Value::Object(context.intrinsics().regexp_constructor)));
 }
 
 template <class Context> void initialize(Context &context, ObjectId constructor) {
     method(context, constructor, NativeFunction::RegExpEscape, "escape"_str, 1);
     auto prototype = context.intrinsics().regexp_prototype;
+    method(context, prototype, NativeFunction::RegExpCompile, "compile"_str, 2);
     method(context, prototype, NativeFunction::RegExpExec, "exec"_str, 1);
     method(context, prototype, NativeFunction::RegExpTest, "test"_str, 1);
     method(context, prototype, NativeFunction::RegExpToString, "toString"_str, 0);
@@ -1004,6 +1121,37 @@ template <class Context> void initialize(Context &context, ObjectId constructor)
                                       {rstd::move(key), getter.value(), Value{}, false, true})
             .unwrap();
     };
+    auto input = [&](ref<str> name, ref<str> getter_name, ref<str> setter_name) {
+        auto getter = context.make_function(NativeFunction::RegExpInputGet, getter_name, 0);
+        auto setter = context.make_function(NativeFunction::RegExpInputSet, setter_name, 1);
+        (void)context.heap()
+            .define_accessor_property(constructor,
+                                      {text(name), getter.value(), setter.value(), false, true})
+            .unwrap();
+    };
+    input("input"_str, "get input"_str, "set input"_str);
+    input("$_"_str, "get $_"_str, "set $_"_str);
+    accessor(constructor, text("lastMatch"_str), NativeFunction::RegExpLastMatchGet,
+             "get lastMatch"_str);
+    accessor(constructor, text("$&"_str), NativeFunction::RegExpLastMatchGet, "get $&"_str);
+    accessor(constructor, text("lastParen"_str), NativeFunction::RegExpLastParenGet,
+             "get lastParen"_str);
+    accessor(constructor, text("$+"_str), NativeFunction::RegExpLastParenGet, "get $+"_str);
+    accessor(constructor, text("leftContext"_str), NativeFunction::RegExpLeftContextGet,
+             "get leftContext"_str);
+    accessor(constructor, text("$`"_str), NativeFunction::RegExpLeftContextGet, "get $`"_str);
+    accessor(constructor, text("rightContext"_str), NativeFunction::RegExpRightContextGet,
+             "get rightContext"_str);
+    accessor(constructor, text("$'"_str), NativeFunction::RegExpRightContextGet, "get $'"_str);
+    accessor(constructor, text("$1"_str), NativeFunction::RegExpCapture1Get, "get $1"_str);
+    accessor(constructor, text("$2"_str), NativeFunction::RegExpCapture2Get, "get $2"_str);
+    accessor(constructor, text("$3"_str), NativeFunction::RegExpCapture3Get, "get $3"_str);
+    accessor(constructor, text("$4"_str), NativeFunction::RegExpCapture4Get, "get $4"_str);
+    accessor(constructor, text("$5"_str), NativeFunction::RegExpCapture5Get, "get $5"_str);
+    accessor(constructor, text("$6"_str), NativeFunction::RegExpCapture6Get, "get $6"_str);
+    accessor(constructor, text("$7"_str), NativeFunction::RegExpCapture7Get, "get $7"_str);
+    accessor(constructor, text("$8"_str), NativeFunction::RegExpCapture8Get, "get $8"_str);
+    accessor(constructor, text("$9"_str), NativeFunction::RegExpCapture9Get, "get $9"_str);
     accessor(constructor, context.symbols().well_known(WellKnownSymbol::Species),
              NativeFunction::RegExpSpeciesGet, "get [Symbol.species]"_str);
     accessor(prototype, text("source"_str), NativeFunction::RegExpSourceGet, "get source"_str);
