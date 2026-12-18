@@ -67,6 +67,8 @@ struct AgentOptions {
     bool can_suspend{true};
     Option<AgentControl> control{};
     usize max_host_tasks{256};
+    // Bytes from the outermost entry, excluding the host's own stack. Zero disables the quota.
+    rstd::size_t native_stack_quota{};
 };
 
 class InvocationError {
@@ -303,6 +305,7 @@ class Runtime {
     bool running_jobs_{};
     bool running_checkpoint_{};
     unsigned active_entries_{};
+    rstd::size_t stack_base_{};
     Vec<Root> kept_objects_;
     unsigned depth_{};
     rstd::uint64_t remaining_steps_{options_.max_steps};
@@ -397,6 +400,27 @@ class Runtime {
         explicit CounterGuard(unsigned &value) : count(value) { ++count; }
         ~CounterGuard() { --count; }
     };
+    static auto stack_position() -> rstd::size_t {
+        return reinterpret_cast<rstd::size_t>(__builtin_frame_address(0));
+    }
+    struct EntryGuard : CounterGuard {
+        Runtime &runtime;
+        explicit EntryGuard(Runtime &rt) : CounterGuard(rt.active_entries_), runtime(rt) {
+            if (count == 1 && runtime.agent_.native_stack_quota)
+                runtime.stack_base_ = stack_position();
+        }
+        ~EntryGuard() {
+            if (count == 1)
+                runtime.stack_base_ = 0;
+        }
+    };
+    auto stack_exhausted() const -> bool {
+        if (!stack_base_)
+            return false;
+        const auto here = stack_position();
+        const auto used = here < stack_base_ ? stack_base_ - here : here - stack_base_;
+        return used >= agent_.native_stack_quota;
+    }
     void set_depth(unsigned depth) {
         if ((depth >= options_.max_depth) != (depth_ >= options_.max_depth)) [[unlikely]] {
             if (agent_.control.is_none())
@@ -4436,6 +4460,7 @@ class Runtime {
                   slice<Value> arguments, const BytecodeBindings *bindings,
                   Option<CallRequest> *transfer, Value *caller_slot, const OrdinaryLink *link)
         -> Result<Completion, Diagnostic> {
+        rstd_try(check_agent({}));
         SynchronousFrame activation(*this, buffer, code);
         auto &frame = activation.frame;
         if (caller_slot)
@@ -4903,6 +4928,9 @@ class Runtime {
     }
 
     auto check_agent(Span span) const -> Result<rstd::empty, Diagnostic> {
+        if (stack_exhausted()) [[unlikely]]
+            return Err(Diagnostic{DiagnosticKind::ResourceLimit, span,
+                                  "native stack quota exceeded"_str});
         if (agent_.control.is_some() && agent_.control->stop_requested())
             return Err(
                 Diagnostic{DiagnosticKind::HostError, span, "Agent execution was stopped"_str});
@@ -5880,7 +5908,7 @@ class Runtime {
             return Err(Diagnostic{DiagnosticKind::HostError,
                                   {},
                                   "cannot run finalization jobs during execution"_str});
-        CounterGuard active(active_entries_);
+        EntryGuard active(*this);
         ContextGuard restore(*this);
         if (!running_checkpoint_)
             initialize_limits(options);
@@ -6006,7 +6034,7 @@ class Runtime {
         if (active_entries_ != 0)
             return Err(
                 Diagnostic{DiagnosticKind::HostError, {}, "cannot run jobs during execution"_str});
-        CounterGuard active(active_entries_);
+        EntryGuard active(*this);
         rstd_try(check_agent({}));
         running_jobs_ = true;
         auto result = [&]() -> Result<Execution, Diagnostic> {
@@ -6255,7 +6283,7 @@ class Runtime {
     auto invoke_rooted(Value function, Value receiver, slice<Value> arguments, RunOptions options,
                        Option<Value> new_target) -> Result<Execution, InvocationError> {
         bool reset_limits = active_entries_ == 0;
-        CounterGuard active(active_entries_);
+        EntryGuard active(*this);
         auto retain = [&](Value value) {
             return heap_.root(rstd::move(value)).map_err([](HeapError error) {
                 return InvocationError::Storage(error);
@@ -6290,7 +6318,7 @@ class Runtime {
     template <class F>
     auto with_host_context(F &&callback, RunOptions options = {}) -> Result<Execution, Diagnostic> {
         bool reset_limits = active_entries_ == 0;
-        CounterGuard active(active_entries_);
+        EntryGuard active(*this);
         if (reset_limits)
             initialize_limits(options);
         HostAdapter context{*this, {}, {}, None()};
@@ -6656,7 +6684,7 @@ class Runtime {
                                                   : Completion::normal(Value{});
             return Ok(Execution(heap_.root(*result.value()).unwrap(), rstd::move(result)));
         }
-        CounterGuard active(active_entries_);
+        EntryGuard active(*this);
         ContextGuard context(*this);
         activate_module(module.environment_.value(), module.realm_id());
         context_->set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
@@ -6695,7 +6723,7 @@ class Runtime {
     auto execute_async_module(LinkedModuleGraph &graph, usize index)
         -> Result<rstd::empty, Diagnostic> {
         auto &module = graph.records()[index].instance;
-        CounterGuard active(active_entries_);
+        EntryGuard active(*this);
         ContextGuard restore(*this);
         activate_module(module.environment_.value(), module.realm_id());
         context_->set_active_script(Some(ScriptOrModule(module.script_or_module()))).unwrap();
@@ -7124,7 +7152,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::UnsupportedFeature, {}, "use the module evaluation interface"_str});
         bool reset_limits = active_entries_ == 0;
-        CounterGuard active(active_entries_);
+        EntryGuard active(*this);
         ContextGuard context(*this);
         context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap()).unwrap();
         context_->set_variable(None()).unwrap();
