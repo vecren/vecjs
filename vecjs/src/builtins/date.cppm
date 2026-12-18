@@ -3,6 +3,7 @@ module;
 
 export module vecjs:builtins.date;
 import :builtins.common;
+import :builtins.intl_date;
 import :core.date;
 import rstd;
 
@@ -224,13 +225,21 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         return Ok(context.type_error("incompatible Date receiver"_str));
     if (function == NativeFunction::DateValueOf || function == NativeFunction::DateGetTime)
         return normal(Value::Number(*stored));
-    if (function == NativeFunction::DateToString || function == NativeFunction::DateToLocaleString)
+    if (function == NativeFunction::DateToLocaleDateString ||
+        function == NativeFunction::DateToLocaleTimeString ||
+        function == NativeFunction::DateToLocaleString) {
+        if (f64(*stored).is_nan())
+            return normal(Value::String(text("Invalid Date"_str)));
+        auto kind = function == NativeFunction::DateToLocaleDateString   ? intl_date::Kind::DateOnly
+                    : function == NativeFunction::DateToLocaleTimeString ? intl_date::Kind::TimeOnly
+                                                                         : intl_date::Kind::Both;
+        return intl_date::to_locale_string(context, Value::Number(*stored), args, kind, span);
+    }
+    if (function == NativeFunction::DateToString)
         return normal(Value::String(vecjs::date::format_utc(*stored)));
-    if (function == NativeFunction::DateToDateString ||
-        function == NativeFunction::DateToLocaleDateString)
+    if (function == NativeFunction::DateToDateString)
         return normal(Value::String(vecjs::date::format_date_utc(*stored)));
-    if (function == NativeFunction::DateToTimeString ||
-        function == NativeFunction::DateToLocaleTimeString)
+    if (function == NativeFunction::DateToTimeString)
         return normal(Value::String(vecjs::date::format_time_utc(*stored)));
     if (function == NativeFunction::DateToUTCString)
         return normal(Value::String(vecjs::date::format_utc_string(*stored)));

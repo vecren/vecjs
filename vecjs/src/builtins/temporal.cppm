@@ -3,6 +3,7 @@ module;
 
 export module vecjs:builtins.temporal;
 import :builtins.common;
+import :builtins.intl_date;
 import :core.temporal_iso;
 import :builtins.temporal_duration;
 import :builtins.temporal_date;
@@ -150,7 +151,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto result = value->rounded(precision.increment, precision.mode);
         if (round)
             return create(context, result);
-        return normal(Value::String(format(result, precision.digits, precision.offset)));
+        return normal(Value::String(format(result, precision.digits, precision.time_zone)));
     }
     case Fn::InstantAdd:
     case Fn::InstantSubtract: {
@@ -186,8 +187,9 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         result.balance(rounded_total(ns, precision.increment, precision.mode), precision.largest);
         return duration::create(context, result, Value{}, span);
     }
-    case Fn::InstantToJSON:
     case Fn::InstantToLocaleString:
+        return intl_date::to_locale_string(context, receiver, args, intl_date::Kind::Instant, span);
+    case Fn::InstantToJSON:
         return normal(Value::String(format(*value, -1, None())));
     default:
         return Ok(context.type_error("cannot convert Temporal.Instant to a primitive number"_str));

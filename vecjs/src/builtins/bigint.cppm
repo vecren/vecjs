@@ -3,6 +3,7 @@ module;
 
 export module vecjs:builtins.bigint;
 import :builtins.common;
+import :builtins.intl_number;
 import :execution.coercion;
 import rstd;
 
@@ -66,6 +67,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         return Ok(rstd::move(value));
     if (function == NativeFunction::BigIntValueOf)
         return Ok(rstd::move(value));
+    if (function == NativeFunction::BigIntToLocaleString)
+        return intl_number::to_locale_string(context, *value.value(), args, span);
     unsigned radix = 10;
     if (function == NativeFunction::BigIntToString && !argument(args, 0).is_Undefined()) {
         auto converted = rstd_try(coercion::to_integer(context, argument(args, 0), span));

@@ -6,6 +6,7 @@ import :builtins.temporal_fields;
 import :builtins.temporal_date;
 import :builtins.temporal_time;
 import :builtins.common;
+import :builtins.intl_date;
 import :core.temporal_iso;
 import :core.temporal_calendar;
 import :core.date;
@@ -31,9 +32,10 @@ auto create(Context &context, ZonedDateTime value, Value target = {}, Span span 
 }
 
 template <class Context>
-auto from_local(Context &context, PlainDateTime local, FixedZone zone)
+auto from_local(Context &context, PlainDateTime local, TimeZone zone,
+                Disambiguation choice = Disambiguation::Compatible, bool start_of_day = false)
     -> Result<Completion, Diagnostic> {
-    auto result = ZonedDateTime::from_local(local, zone);
+    auto result = ZonedDateTime::from_local(local, zone, choice, start_of_day);
     if (!result)
         return Ok(context.range_error("instant outside supported range"_str));
     return create(context, *result);
@@ -50,7 +52,7 @@ template <class Context>
 auto now(Context &context, Fn fn, Value first) -> Result<Completion, Diagnostic> {
     if (fn == Fn::NowTimeZoneId)
         return normal(Value::String(text("UTC"_str)));
-    FixedZone zone;
+    TimeZone zone;
     if (!first.is_Undefined()) {
         auto read = rstd_try(fields::time_zone(context, first, zone));
         if (read.abrupt())
@@ -71,7 +73,7 @@ auto now(Context &context, Fn fn, Value first) -> Result<Completion, Diagnostic>
 template <class Context>
 auto convert(Context &context, Fn fn, Value receiver, Value first, Value options, Span span)
     -> Result<Completion, Diagnostic> {
-    FixedZone zone;
+    TimeZone zone;
     if (fn == Fn::InstantToZonedDateTimeISO) {
         auto instant = context.heap().instant_value(receiver);
         if (!instant)
@@ -88,10 +90,11 @@ auto convert(Context &context, Fn fn, Value receiver, Value first, Value options
         auto read = rstd_try(fields::time_zone(context, first, zone));
         if (read.abrupt())
             return Ok(rstd::move(read));
-        auto dis = rstd_try(fields::disambiguation(context, options, span));
+        Disambiguation choice = Disambiguation::Compatible;
+        auto dis = rstd_try(fields::disambiguation(context, options, choice, span));
         if (dis.abrupt())
             return Ok(rstd::move(dis));
-        return from_local(context, *local, zone);
+        return from_local(context, *local, zone, choice);
     }
     auto date = context.heap().plain_date_value(receiver);
     if (!date)
@@ -114,17 +117,19 @@ auto convert(Context &context, Fn fn, Value receiver, Value first, Value options
                 if (parsed.abrupt())
                     return Ok(rstd::move(parsed));
             }
-            return from_local(context, local, zone);
+            return from_local(context, local, zone, Disambiguation::Compatible,
+                              time.value()->is_Undefined());
         }
     }
     auto read = rstd_try(fields::time_zone(context, first, zone));
     if (read.abrupt())
         return Ok(rstd::move(read));
-    return from_local(context, local, zone);
+    return from_local(context, local, zone, Disambiguation::Compatible, true);
 }
 
 template <class Context>
-auto transition(Context &context, Value input, Span span) -> Result<Completion, Diagnostic> {
+auto transition(Context &context, ZonedDateTime value, Value input, Span span)
+    -> Result<Completion, Diagnostic> {
     if (!input.is_String() && !input.is_Object())
         return Ok(context.type_error("invalid transition options"_str));
     auto field = rstd_try(input.is_String() ? normal(input)
@@ -137,14 +142,26 @@ auto transition(Context &context, Value input, Span span) -> Result<Completion, 
     auto &direction = name.value()->as_String().value;
     if (direction != text("previous"_str) && direction != text("next"_str))
         return Ok(context.range_error("invalid transition direction"_str));
-    return normal(Value::Null());
+    if (!value.zone.name)
+        return normal(Value::Null());
+    auto seconds = date::floor_div(value.instant.milliseconds(), 1000);
+    auto event =
+        direction == text("next"_str)
+            ? value.zone.name->next_transition(seconds)
+            : value.zone.name->previous_transition(seconds + (value.instant.fraction() != 0));
+    if (!event)
+        return normal(Value::Null());
+    auto instant = Instant::from_parts(*event / 86400, *event % 86400 * second);
+    if (!instant)
+        return normal(Value::Null());
+    return create(context, {*instant, value.zone, value.calendar});
 }
 
 template <class Context>
 auto format_zoned(Context &context, ZonedDateTime value, Value options, Span span)
     -> Result<Completion, Diagnostic> {
     Precision precision;
-    const char *suffix = "";
+    plain_date::CalendarDisplay suffix{};
     auto calendar = rstd_try(plain_date::calendar_name(context, options, suffix, span));
     if (calendar.abrupt())
         return Ok(rstd::move(calendar));
@@ -154,22 +171,25 @@ auto format_zoned(Context &context, ZonedDateTime value, Value options, Span spa
         return Ok(rstd::move(opts));
     auto instant = value.instant.rounded(precision.increment, precision.mode);
     date::DateText output;
-    date::append_iso(output, instant.local_parts(value.zone.offset), precision.digits != -2);
+    auto offset = value.zone.offset_at(instant);
+    date::append_iso(output, instant.local_parts(offset), precision.digits != -2);
     append_fraction(output, instant.fraction(), precision.digits);
     if (precision.show_offset)
-        append_offset(output, value.zone.offset);
+        append_offset(output, minute_offset(offset));
     if (precision.show_zone) {
         output.append(precision.critical_zone ? "[!" : "[");
         append_zone(output, value.zone);
         output.character(']');
     }
-    output.append(suffix);
+    plain_date::append_calendar(output, value.calendar, suffix);
     return normal(Value::String(output.finish()));
 }
 
 template <class Context>
 auto difference(Context &context, ZonedDateTime start, ZonedDateTime end, bool since, Value options,
                 Span span) -> Result<Completion, Diagnostic> {
+    if (start.calendar != end.calendar)
+        return Ok(context.range_error("incompatible calendars"_str));
     auto order = start.instant.compare(end.instant);
     Precision precision;
     auto opts = rstd_try(read_options(context, options, Operation::ZonedDifference,
@@ -184,12 +204,13 @@ auto difference(Context &context, ZonedDateTime start, ZonedDateTime end, bool s
     } else {
         if (start.zone != end.zone)
             return Ok(context.range_error("calendar difference requires matching time zones"_str));
-        auto range = DateSpan::between(start.local(), end.local());
-        range.utc_time = start.relative().utc_time;
-        auto rounded = range.rounded(precision.largest, precision.smallest,
-                                     precision.smallest <= 3 ? precision.calendar_increment
-                                                             : precision.increment,
-                                     precision.mode);
+        auto range = DateSpan::between(start, end);
+        if (!range)
+            return Ok(context.range_error("date-time outside supported range"_str));
+        auto rounded = range->rounded(precision.largest, precision.smallest,
+                                      precision.smallest <= 3 ? precision.calendar_increment
+                                                              : precision.increment,
+                                      precision.mode);
         if (!rounded)
             return Ok(context.range_error("calendar rounding outside supported range"_str));
         result = *rounded;
@@ -216,17 +237,18 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto instant = Instant::from_nanoseconds(ns.value()->as_BigInt().value);
         if (!instant)
             return Ok(context.range_error("invalid epoch nanoseconds"_str));
-        FixedZone zone;
+        TimeZone zone;
         auto read = rstd_try(fields::time_zone(context, options, zone, true));
         if (read.abrupt())
             return Ok(rstd::move(read));
+        CalendarId id = CalendarId::Iso;
         auto calendar = argument(args, 2);
         if (!calendar.is_Undefined()) {
-            auto check = rstd_try(fields::calendar(context, calendar, true));
+            auto check = rstd_try(fields::calendar(context, calendar, true, id));
             if (check.abrupt())
                 return Ok(rstd::move(check));
         }
-        return create(context, {*instant, zone}, target, span);
+        return create(context, {*instant, zone, id}, target, span);
     }
     auto parse = [&](Value input, Value opts, fields::Prepared &out) {
         return fields::prepare(context, input, opts, out, span, fields::Target::Zoned,
@@ -261,17 +283,19 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         return normal(Value::Number(value->instant.milliseconds()));
     case Fn::ZonedDateTimeEpochNanoseconds:
         return normal(Value::BigInt(value->instant.nanoseconds()));
-    case Fn::ZonedDateTimeHoursInDay:
-        if (!value->has_day_boundaries())
+    case Fn::ZonedDateTimeHoursInDay: {
+        auto bounds = day_bounds(local.date, zone);
+        if (!bounds)
             return Ok(context.range_error("day boundary outside supported range"_str));
-        return normal(Value::Number(24));
+        return normal(Value::Number(double(bounds->length()) / hour));
+    }
     case Fn::ZonedDateTimeOffsetNanoseconds:
-        return normal(Value::Number(zone.offset));
+        return normal(Value::Number(value->offset()));
     case Fn::ZonedDateTimeOffset:
     case Fn::ZonedDateTimeTimeZoneId: {
         date::DateText output;
         if (fn == Fn::ZonedDateTimeOffset)
-            append_offset(output, zone.offset);
+            append_offset(output, value->offset());
         else
             append_zone(output, zone);
         return normal(Value::String(output.finish()));
@@ -282,10 +306,11 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
     case Fn::ZonedDateTimeToPlainTime:
         return plain_time::create(context, local, fn == Fn::ZonedDateTimeToPlainDateTime);
     case Fn::ZonedDateTimeGetTimeZoneTransition:
-        return transition(context, first, span);
+        return transition(context, *value, first, span);
+    case Fn::ZonedDateTimeToLocaleString:
+        return intl_date::to_locale_string(context, receiver, args, intl_date::Kind::Zoned, span);
     case Fn::ZonedDateTimeToString:
     case Fn::ZonedDateTimeToJSON:
-    case Fn::ZonedDateTimeToLocaleString:
         return format_zoned(context, *value, fn == Fn::ZonedDateTimeToString ? first : Value{},
                             span);
     case Fn::ZonedDateTimeStartOfDay:
@@ -296,22 +321,23 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             if (read.abrupt())
                 return Ok(rstd::move(read));
         }
-        return from_local(context, local, zone);
+        return from_local(context, local, zone, Disambiguation::Compatible,
+                          fn == Fn::ZonedDateTimeStartOfDay || first.is_Undefined());
     }
     case Fn::ZonedDateTimeWithTimeZone: {
         auto read = rstd_try(fields::time_zone(context, first, zone));
         if (read.abrupt())
             return Ok(rstd::move(read));
-        return create(context, {value->instant, zone});
+        return create(context, {value->instant, zone, value->calendar});
     }
     case Fn::ZonedDateTimeWithCalendar: {
-        auto cal = rstd_try(fields::calendar(context, first, false));
+        auto cal = rstd_try(fields::calendar(context, first, false, value->calendar));
         if (cal.abrupt())
             return Ok(rstd::move(cal));
         return create(context, *value);
     }
     case Fn::ZonedDateTimeWith: {
-        fields::Prepared out{local, None(), value};
+        fields::Prepared out{local, value};
         auto read = rstd_try(fields::prepare(context, first, options, out, span,
                                              fields::Target::Zoned, fields::Use::With));
         if (read.abrupt())
@@ -327,7 +353,8 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             return Ok(rstd::move(read));
         if (fn == Fn::ZonedDateTimeEquals)
             return normal(Value::Boolean(value->instant.compare(other.zoned->instant) == 0 &&
-                                         zone == other.zoned->zone));
+                                         zone == other.zoned->zone &&
+                                         value->calendar == other.zoned->calendar));
         return difference(context, *value, *other.zoned, fn == Fn::ZonedDateTimeSince, options,
                           span);
     }
@@ -341,10 +368,10 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto opt = rstd_try(fields::overflow(context, options, constrain, span));
         if (opt.abrupt())
             return Ok(rstd::move(opt));
-        auto result = add_time(local, delta, fn == Fn::ZonedDateTimeAdd ? 1 : -1, true, constrain);
+        auto result = add_zoned(*value, delta, fn == Fn::ZonedDateTimeAdd ? 1 : -1, constrain);
         if (!result)
             return Ok(context.range_error("date-time outside supported range"_str));
-        return from_local(context, *result, zone);
+        return create(context, *result);
     }
     case Fn::ZonedDateTimeRound: {
         Precision precision;
@@ -352,12 +379,25 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             read_options(context, first, Operation::RoundDateTime, false, precision, span));
         if (read.abrupt())
             return Ok(rstd::move(read));
-        if (precision.increment == day && !value->has_day_boundaries())
-            return Ok(context.range_error("day boundary outside supported range"_str));
-        auto result = local.rounded(precision.increment, precision.mode, true);
-        if (!result)
+        if (precision.increment == day) {
+            auto bounds = day_bounds(local.date, zone);
+            if (!bounds)
+                return Ok(context.range_error("day boundary outside supported range"_str));
+            auto passed =
+                value->instant.nanoseconds().subtract(bounds->start.instant.nanoseconds());
+            auto half = passed.add(passed).compare(JsBigInt::from_i64(bounds->length()));
+            return create(context, round_up(!passed.is_zero(), half, precision.mode, false)
+                                       ? bounds->end
+                                       : bounds->start);
+        }
+        auto rounded = local.rounded(precision.increment, precision.mode, true);
+        if (!rounded)
             return Ok(context.range_error("rounded date-time outside supported range"_str));
-        return from_local(context, *result, zone);
+        auto result =
+            ZonedFields{*rounded, zone, Some(value->offset())}.resolve(OffsetMode::Prefer);
+        if (!result)
+            return Ok(context.range_error("rounded instant outside supported range"_str));
+        return create(context, *result);
     }
     default:
         return Ok(context.type_error("cannot convert temporal value to a primitive number"_str));

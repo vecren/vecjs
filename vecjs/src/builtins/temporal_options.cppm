@@ -86,7 +86,7 @@ auto relative_to(Context &context, Value options, Option<RelativeDate> &out, Spa
     auto read = rstd_try(fields::prepare(context, *relative.value(), Value{}, date, span,
                                          fields::Target::Relative, fields::Use::From));
     if (!read.abrupt())
-        out = Some(RelativeDate{date.local.date, date.utc_time});
+        out = Some(RelativeDate{date.local.date, date.zoned});
     return Ok(rstd::move(read));
 }
 struct Precision {
@@ -98,7 +98,7 @@ struct Precision {
     int digits{-1};
     unsigned largest{6};
     bool show_offset{true}, show_zone{true}, critical_zone{};
-    Option<Integer> offset;
+    Option<TimeZone> time_zone;
 };
 template <class Context>
 auto read_options(Context &context, Value options, Operation op, bool negative, Precision &out,
@@ -195,7 +195,7 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     auto smallest = rstd_try(shorthand ? normal(options) : string_option("smallestUnit"_str));
     if (smallest.abrupt())
         return Ok(rstd::move(smallest));
-    Option<Integer> offset;
+    Option<TimeZone> time_zone;
     if (op == Operation::FormatZoned) {
         auto opt = rstd_try(string_option("timeZoneName"_str));
         if (opt.abrupt())
@@ -215,11 +215,11 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
         if (zone.abrupt())
             return Ok(rstd::move(zone));
         if (!zone.value()->is_Undefined()) {
-            FixedZone parsed;
+            TimeZone parsed;
             auto check = rstd_try(fields::time_zone(context, *zone.value(), parsed));
             if (check.abrupt())
                 return Ok(rstd::move(check));
-            offset = Some(parsed.offset);
+            time_zone = Some(parsed);
         }
     }
     Unit unit = month_diff ? Unit{1, -6} : date_diff ? Unit{3, -4} : Unit{9, 9};
@@ -274,7 +274,7 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     out.increment = format ? increment : increment * unit.length();
     out.mode = mode;
     out.digits = digits;
-    out.offset = offset;
+    out.time_zone = time_zone;
     return normal(Value{});
 }
 } // namespace vecjs::builtins::temporal

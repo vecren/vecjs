@@ -349,6 +349,14 @@ enum class NativeFunction {
     ErrorIsError,
     ErrorGetStack,
     ErrorSetStack,
+    IntlNumberFormat,
+    NumberFormatSupportedLocalesOf,
+    NumberFormatResolvedOptions,
+    NumberFormatGetFormat,
+    NumberFormatFormat,
+    NumberFormatToParts,
+    NumberFormatRange,
+    NumberFormatRangeToParts,
     DisposableStack,
     StackDisposed,
     StackUse,
@@ -364,9 +372,71 @@ enum class NativeFunction {
     AsyncStackMove,
     AsyncStackDispose,
     AsyncIteratorDispose,
+    IntlCollator,
+    CollatorSupportedLocalesOf,
+    CollatorResolvedOptions,
+    CollatorGetCompare,
+    CollatorCompare,
+    IntlDateTimeFormat,
+    DateTimeFormatSupportedLocalesOf,
+    DateTimeFormatResolvedOptions,
+    DateTimeFormatGetFormat,
+    DateTimeFormatFormat,
+    DateTimeFormatToParts,
+    DateTimeFormatRange,
+    DateTimeFormatRangeToParts,
     ShadowRealm,
     ShadowRealmEvaluate,
     ShadowRealmImportValue,
+    IntlGetCanonicalLocales,
+    IntlSupportedValuesOf,
+    IntlLocale,
+    LocaleBaseName,
+    LocaleLanguage,
+    LocaleScript,
+    LocaleRegion,
+    LocaleVariants,
+    LocaleCalendar,
+    LocaleCollation,
+    LocaleFirstDayOfWeek,
+    LocaleHourCycle,
+    LocaleCaseFirst,
+    LocaleNumeric,
+    LocaleNumberingSystem,
+    LocaleGetCalendars,
+    LocaleGetCollations,
+    LocaleGetHourCycles,
+    LocaleGetNumberingSystems,
+    LocaleGetTextInfo,
+    LocaleGetTimeZones,
+    LocaleGetWeekInfo,
+    LocaleMaximize,
+    LocaleMinimize,
+    LocaleToString,
+    IntlPluralRules,
+    PluralRulesSupportedLocalesOf,
+    PluralRulesResolvedOptions,
+    PluralRulesSelect,
+    PluralRulesSelectRange,
+    IntlDisplayNames,
+    DisplayNamesSupportedLocalesOf,
+    DisplayNamesResolvedOptions,
+    DisplayNamesOf,
+    IntlDurationFormat,
+    DurationFormatSupportedLocalesOf,
+    DurationFormatResolvedOptions,
+    DurationFormatFormat,
+    DurationFormatToParts,
+    IntlListFormat,
+    ListFormatSupportedLocalesOf,
+    ListFormatResolvedOptions,
+    ListFormatFormat,
+    ListFormatToParts,
+    IntlRelativeTimeFormat,
+    RelativeTimeFormatSupportedLocalesOf,
+    RelativeTimeFormatResolvedOptions,
+    RelativeTimeFormatFormat,
+    RelativeTimeFormatToParts,
     ObjectValueOf,
     ObjectToString,
     HasOwnProperty,
@@ -1051,9 +1121,18 @@ inline auto native_constructor(NativeFunction function) -> bool {
     case NativeFunction::URIError:
     case NativeFunction::AggregateError:
     case NativeFunction::SuppressedError:
+    case NativeFunction::IntlNumberFormat:
     case NativeFunction::DisposableStack:
     case NativeFunction::AsyncDisposableStack:
+    case NativeFunction::IntlCollator:
+    case NativeFunction::IntlDateTimeFormat:
     case NativeFunction::ShadowRealm:
+    case NativeFunction::IntlLocale:
+    case NativeFunction::IntlPluralRules:
+    case NativeFunction::IntlDisplayNames:
+    case NativeFunction::IntlDurationFormat:
+    case NativeFunction::IntlListFormat:
+    case NativeFunction::IntlRelativeTimeFormat:
         return true;
     default:
         return false;

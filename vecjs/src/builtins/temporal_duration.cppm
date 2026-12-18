@@ -1,7 +1,8 @@
 module;
 #include <rstd/macro.hpp>
 export module vecjs:builtins.temporal_duration;
-export import :builtins.temporal_options;
+export import :builtins.temporal_duration_fields;
+import :builtins.intl_duration;
 import :builtins.common;
 import :core.temporal_calendar;
 import rstd;
@@ -24,57 +25,6 @@ auto create(Context &context, Duration value, Value target, Span span)
         proto = selected.value()->as_Object().id;
     }
     return normal(context.heap().make_duration(value, proto).unwrap().value());
-}
-
-template <class Context>
-auto read_field(Context &context, Value input, double &field, Span span)
-    -> Result<Completion, Diagnostic> {
-    auto n = rstd_try(coercion::to_number(context, input, span));
-    if (n.abrupt())
-        return Ok(rstd::move(n));
-    auto number = f64(n.value()->as_Number().value);
-    if (!number.is_finite() || number.trunc() != number)
-        return Ok(context.range_error("duration field must be integral"_str));
-    field = number == f64() ? 0 : number.to_primitive();
-    return normal(Value{});
-}
-
-template <class Context>
-auto convert(Context &context, Value input, Duration &out, bool partial, Span span)
-    -> Result<Completion, Diagnostic> {
-    if (!partial) {
-        if (auto existing = context.heap().duration_value(input)) {
-            out = *existing;
-            return normal(Value{});
-        }
-        if (input.is_String()) {
-            auto parsed = parse_duration(input.as_String().value);
-            if (!parsed)
-                return Ok(context.range_error("invalid ISO duration"_str));
-            out = *parsed;
-            return normal(Value{});
-        }
-    }
-    if (!input.is_Object())
-        return Ok(context.type_error("expected a duration object"_str));
-    constexpr unsigned order[] = {3, 4, 8, 7, 5, 1, 9, 6, 2, 0};
-    bool any = false;
-    for (auto index : order) {
-        auto value = rstd_try(context.get(input, text(duration_fields[index]), span));
-        if (value.abrupt())
-            return Ok(rstd::move(value));
-        if (value.value()->is_Undefined())
-            continue;
-        auto field = rstd_try(read_field(context, *value.value(), out.fields[index], span));
-        if (field.abrupt())
-            return Ok(rstd::move(field));
-        any = true;
-    }
-    if (!any)
-        return Ok(context.type_error("missing duration fields"_str));
-    if (!out.valid())
-        return Ok(context.range_error("invalid duration"_str));
-    return normal(Value{});
 }
 
 template <class Context>
@@ -116,7 +66,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         if (equal)
             return normal(Value::Number(0));
         if (left.largest() < 3 || right.largest() < 3 ||
-            (origin && origin->utc_time && (left.largest() == 3 || right.largest() == 3))) {
+            (origin && origin->zoned && (left.largest() == 3 || right.largest() == 3))) {
             if (!origin)
                 return Ok(context.range_error("calendar units require a relative date"_str));
             auto x = DateSpan::from_duration(*origin, left);
@@ -156,7 +106,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             return Ok(rstd::move(name));
         auto unit = parse_unit(name.value()->as_String().value, true);
         if (unit && origin) {
-            if (!origin->utc_time && value->sign() == 0)
+            if (!origin->zoned && value->sign() == 0)
                 return normal(Value::Number(0));
             auto range = DateSpan::from_duration(*origin, *value);
             if (!range)
@@ -178,7 +128,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         if (read.abrupt())
             return Ok(rstd::move(read));
         if (precision.relative) {
-            if (!precision.relative->utc_time && value->sign() == 0)
+            if (!precision.relative->zoned && value->sign() == 0)
                 return create(context, Duration{}, Value{}, span);
             auto range = DateSpan::from_duration(*precision.relative, *value);
             if (!range)
@@ -244,8 +194,9 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         }
         return normal(Value::String(format_duration(*value, precision.digits)));
     }
-    case Fn::DurationToJSON:
     case Fn::DurationToLocaleString:
+        return intl_duration::to_locale_string(context, *value, args, span);
+    case Fn::DurationToJSON:
         return normal(Value::String(format_duration(*value, -1)));
     default:
         return Ok(context.type_error("cannot convert Temporal.Duration to a primitive number"_str));

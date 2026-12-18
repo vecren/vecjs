@@ -1,10 +1,12 @@
 export module vecjs:core.temporal;
+export import liintl;
 import :core.date;
 import :core.value.bigint;
 import rstd;
 using namespace rstd::prelude;
 
 export namespace vecjs::temporal {
+using liintl::CalendarId;
 using Integer = rstd::int64_t;
 constexpr Integer second = 1000000000;
 constexpr Integer minute = 60 * second;
@@ -13,10 +15,12 @@ constexpr Integer day = 24 * hour;
 
 struct PlainDate {
     Integer days{};
-    static auto from_day(Integer n) -> Option<PlainDate> {
+    CalendarId calendar{CalendarId::Iso};
+    auto fields() const -> liintl::DateFields { return liintl::fields(calendar, days); }
+    static auto from_day(Integer n, CalendarId calendar = CalendarId::Iso) -> Option<PlainDate> {
         if (n < -100000001 || n > 100000000)
             return None();
-        return Some(PlainDate{n});
+        return Some(PlainDate{n, calendar});
     }
     static auto month_length(Integer year, unsigned month) -> unsigned {
         return unsigned(date::make_day(year, month, 1) - date::make_day(year, month - 1, 1));
@@ -37,18 +41,17 @@ struct PlainDate {
     auto week_number() const -> Integer {
         return (days + 4 - weekday() - date::day_from_year(week_year())) / 7 + 1;
     }
-    auto add(Integer months, Integer extra_days, bool constrain = true) const -> Option<PlainDate> {
-        auto p = parts();
-        auto month = p.month + months;
-        auto year = p.year + date::floor_div(month, 12);
-        if (year < -271821 || year > 275760)
+    auto add(Integer years, Integer months, Integer extra_days, bool constrain) const
+        -> Option<PlainDate> {
+        if (!years && !months)
+            return from_day(days + extra_days, calendar);
+        auto base = liintl::add_months(calendar, days, years, months, constrain);
+        if (!base)
             return None();
-        auto m = unsigned(date::modulo(month, 12)) + 1;
-        auto last = month_length(year, m);
-        if (!constrain && p.day > last)
-            return None();
-        return from_day(Integer(date::make_day(year, m - 1, p.day > last ? last : p.day)) +
-                        extra_days);
+        return from_day(*base + extra_days, calendar);
+    }
+    auto add(Integer months, Integer extra_days) const -> Option<PlainDate> {
+        return add(0, months, extra_days, true);
     }
 };
 
@@ -78,9 +81,21 @@ struct ReferenceDate {
         return Some(
             ReferenceDate{PlainDate::from_fields(1972, p.month + 1, p.day, false).unwrap()});
     }
+    static auto from_date(PlainDate input, bool ym, bool constrain = true)
+        -> Option<ReferenceDate> {
+        auto p = input.fields();
+        if (ym) {
+            input.days -= p.day - 1;
+        } else {
+            auto d = liintl::month_day_reference(input.calendar, p.code, p.day, constrain);
+            if (!d)
+                return None();
+            input.days = *d;
+        }
+        return Some(ReferenceDate{input});
+    }
     auto first() const -> Option<PlainDate> {
-        auto p = value.parts();
-        return PlainDate::from_fields(p.year, p.month + 1, 1, false);
+        return PlainDate::from_day(value.days - (value.fields().day - 1), value.calendar);
     }
 };
 
@@ -138,7 +153,7 @@ struct PlainDateTime {
     }
     auto rounded(Integer increment, Rounding mode, bool dated) const -> Option<PlainDateTime> {
         auto ns = round_clock(time.ns, increment, mode);
-        auto d = PlainDate::from_day(date.days + (dated ? ns / day : 0));
+        auto d = PlainDate::from_day(date.days + (dated ? ns / day : 0), date.calendar);
         if (!d)
             return None();
         PlainDateTime result{*d, {ns % day}};
@@ -224,59 +239,129 @@ class Instant {
     auto fraction() const -> unsigned { return unsigned(time_ % second); }
 };
 
-struct FixedZone {
-    Integer offset{};
-    bool utc{true};
-    auto operator==(const FixedZone &) const -> bool = default;
-};
+struct TimeZone {
+    Option<liintl::TimeZoneId> name{Some(liintl::TimeZoneId{})};
+    Integer fixed_offset{};
 
-struct RelativeDate {
-    PlainDate date;
-    Option<Integer> utc_time;
-};
-
-struct ZonedDateTime {
-    Instant instant;
-    FixedZone zone;
-    auto local() const -> PlainDateTime { return instant.local(zone.offset); }
-    auto has_day_boundaries() const -> bool {
-        auto start = local().date.days;
-        return Instant::from_parts(start, -zone.offset) &&
-               Instant::from_parts(start + 1, -zone.offset);
+    auto operator==(const TimeZone &other) const -> bool {
+        if (name)
+            return other.name && *name == *other.name;
+        return !other.name && fixed_offset == other.fixed_offset;
     }
-    auto relative() const -> RelativeDate {
-        auto value = local();
-        return {value.date, Some(value.time.ns - zone.offset)};
+    auto offset_at(Instant instant) const -> Integer {
+        if (!name)
+            return fixed_offset;
+        return name->offset_at(date::floor_div(instant.milliseconds(), 1000)) * second;
     }
-    static auto from_local(PlainDateTime local, FixedZone zone) -> Option<ZonedDateTime> {
-        auto instant = Instant::from_parts(local.date.days, local.time.ns - zone.offset);
-        if (!instant)
-            return None();
-        return Some(ZonedDateTime{*instant, zone});
+    auto offsets(PlainDateTime local) const -> liintl::LocalOffsets {
+        if (name)
+            return name->local_offsets(local.date.days * 86400 + local.time.ns / second);
+        auto offset = int(fixed_offset / second);
+        return {liintl::LocalOffsets::Kind::Unique, offset, offset};
     }
 };
 
 enum class OffsetMode { Reject, Use, Prefer, Ignore };
-struct ZonedFields {
-    PlainDateTime local;
-    FixedZone zone;
-    Option<Integer> offset;
-    bool exact{};
-    auto resolve(OffsetMode mode) const -> Option<ZonedDateTime> {
-        if (local.date.days < -100000000 && offset && !exact &&
-            (mode == OffsetMode::Prefer || mode == OffsetMode::Reject))
-            return None();
-        if (offset && (exact || mode != OffsetMode::Ignore)) {
-            if (exact || mode == OffsetMode::Use) {
-                auto instant = Instant::from_parts(local.date.days, local.time.ns - *offset);
-                if (!instant)
-                    return None();
-                return Some(ZonedDateTime{*instant, zone});
-            }
-            if (mode == OffsetMode::Reject && *offset != zone.offset)
-                return None();
-        }
-        return ZonedDateTime::from_local(local, zone);
+enum class Disambiguation { Compatible, Earlier, Later, Reject };
+
+inline auto minute_offset(Integer offset) -> Integer {
+    return (offset + (offset < 0 ? -minute / 2 : minute / 2)) / minute * minute;
+}
+
+struct ZonedDateTime {
+    Instant instant;
+    TimeZone zone;
+    CalendarId calendar{CalendarId::Iso};
+
+    auto offset() const -> Integer { return zone.offset_at(instant); }
+    auto local() const -> PlainDateTime {
+        auto result = instant.local(offset());
+        result.date.calendar = calendar;
+        return result;
+    }
+    static auto from_local(PlainDateTime local, TimeZone zone,
+                           Disambiguation choice = Disambiguation::Compatible,
+                           bool start_of_day = false) -> Option<ZonedDateTime>;
+};
+
+struct DayBounds {
+    ZonedDateTime start, end;
+    auto length() const -> Integer {
+        return (end.instant.milliseconds() - start.instant.milliseconds()) * 1000000;
     }
 };
+
+inline auto day_bounds(PlainDate date, TimeZone zone) -> Option<DayBounds> {
+    auto start = ZonedDateTime::from_local({date, {}}, zone, Disambiguation::Compatible, true);
+    ++date.days;
+    auto end = ZonedDateTime::from_local({date, {}}, zone, Disambiguation::Compatible, true);
+    if (!start || !end)
+        return None();
+    return Some(DayBounds{*start, *end});
+}
+
+struct RelativeDate {
+    PlainDate date;
+    Option<ZonedDateTime> zoned;
+};
+
+struct ZonedFields {
+    PlainDateTime local;
+    TimeZone zone;
+    Option<Integer> offset;
+    bool exact{}, minute_precision{}, start_of_day{};
+
+    auto resolve(OffsetMode mode, Disambiguation choice = Disambiguation::Compatible) const
+        -> Option<ZonedDateTime> {
+        auto at = [&](Integer offset) -> Option<ZonedDateTime> {
+            auto instant = Instant::from_parts(local.date.days, local.time.ns - offset);
+            if (!instant)
+                return None();
+            return Some(ZonedDateTime{*instant, zone, local.date.calendar});
+        };
+        if (offset && (exact || mode == OffsetMode::Use))
+            return at(*offset);
+        using Kind = liintl::LocalOffsets::Kind;
+        auto candidates = zone.offsets(local);
+        auto before = candidates.before * second, after = candidates.after * second;
+        if (offset && mode != OffsetMode::Ignore) {
+            if (local.date.days < -100000000)
+                return None();
+            auto matches = [&](Integer candidate) {
+                return candidate == *offset ||
+                       (minute_precision && minute_offset(candidate) == *offset);
+            };
+            if (candidates.kind != Kind::Gap) {
+                if (matches(before))
+                    return at(before);
+                if (matches(after))
+                    return at(after);
+            }
+            if (mode == OffsetMode::Reject)
+                return None();
+        }
+        if (candidates.kind == Kind::Unique)
+            return at(before);
+        if (start_of_day) {
+            if (candidates.kind == Kind::Overlap)
+                return at(before);
+            auto instant = Instant::from_parts(candidates.transition / 86400,
+                                               candidates.transition % 86400 * second);
+            if (!instant)
+                return None();
+            return Some(ZonedDateTime{*instant, zone, local.date.calendar});
+        }
+        if (choice == Disambiguation::Reject)
+            return None();
+        if (candidates.kind == Kind::Gap)
+            return at(choice == Disambiguation::Earlier ? after : before);
+        return at(choice == Disambiguation::Later ? after : before);
+    }
+};
+
+inline auto ZonedDateTime::from_local(PlainDateTime local, TimeZone zone, Disambiguation choice,
+                                      bool start_of_day) -> Option<ZonedDateTime> {
+    return ZonedFields{local, zone, None(), false, false, start_of_day}.resolve(OffsetMode::Ignore,
+                                                                                choice);
+}
 } // namespace vecjs::temporal

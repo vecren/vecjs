@@ -38,7 +38,16 @@ export import :builtins.promise;
 export import :builtins.array.iterator.async;
 import :builtins.error;
 export import :builtins.resource;
+export import :builtins.intl_collator;
+export import :builtins.intl_date;
 export import :builtins.shadow_realm;
+import :builtins.intl;
+import :builtins.intl_number;
+import :builtins.intl_plural;
+import :builtins.intl_display;
+import :builtins.intl_duration;
+import :builtins.intl_list;
+import :builtins.intl_relative;
 import :core.value.number;
 import :core.unicode.query;
 import rstd;
@@ -390,9 +399,33 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
         return array_from_async::invoke(context, receiver, args, span);
     if (async_iterator::handles(function))
         return async_iterator::invoke(context, function, receiver, args, span);
+    if (function >= NativeFunction::IntlCollator && function <= NativeFunction::CollatorCompare)
+        return intl_collator::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlNumberFormat &&
+        function <= NativeFunction::NumberFormatRangeToParts)
+        return intl_number::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlDateTimeFormat &&
+        function <= NativeFunction::DateTimeFormatRangeToParts)
+        return intl_date::invoke(context, function, receiver, args, new_target, span);
     if (function >= NativeFunction::ShadowRealm &&
         function <= NativeFunction::ShadowRealmImportValue)
         return shadow_realm::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlGetCanonicalLocales &&
+        function <= NativeFunction::LocaleToString)
+        return intl::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlPluralRules &&
+        function <= NativeFunction::PluralRulesSelectRange)
+        return intl_plural::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlDisplayNames && function <= NativeFunction::DisplayNamesOf)
+        return intl_display::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlDurationFormat &&
+        function <= NativeFunction::DurationFormatToParts)
+        return intl_duration::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlListFormat && function <= NativeFunction::ListFormatToParts)
+        return intl_list::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlRelativeTimeFormat &&
+        function <= NativeFunction::RelativeTimeFormatToParts)
+        return intl_relative::invoke(context, function, receiver, args, new_target, span);
     if (resource::handles(function))
         return resource::invoke(context, function, receiver, args, new_target, span);
     if (error::handles(function))
@@ -647,7 +680,7 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
         auto value = rstd_try(primitive_receiver(context, receiver, Value::Tag::Number));
         if (value.abrupt())
             return Ok(rstd::move(value));
-        return normal(Value::String(number::to_string(value.value()->as_Number().value)));
+        return intl_number::to_locale_string(context, *value.value(), args, span);
     }
     case NativeFunction::NumberToFixed:
     case NativeFunction::NumberToExponential:
@@ -728,20 +761,7 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
         auto object = rstd_try(context.to_object(receiver, span));
         if (object.abrupt())
             return Ok(rstd::move(object));
-        auto receiver_root = heap.root(*object.value()).unwrap();
-        auto current = heap.root(first).unwrap();
-        for (;;) {
-            rstd_try(context.tick(span));
-            auto proto = rstd_try(context.get_prototype(current.value(), span));
-            if (proto.abrupt())
-                return Ok(rstd::move(proto));
-            if (proto.value()->is_Null())
-                break;
-            if (same_value(*proto.value(), receiver_root.value()))
-                return normal(Value::Boolean(true));
-            current = heap.root(*proto.value()).unwrap();
-        }
-        return normal(Value::Boolean(false));
+        return has_prototype(context, first, object.value()->as_Object().id, span);
     }
     case NativeFunction::ObjectCreate: {
         if (!first.is_Object() && !first.is_Null())
@@ -955,6 +975,15 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     error::initialize(context, global);
     resource::initialize(context, global);
     shadow_realm::initialize(context, global);
+    auto intl_ns = intl::initialize(context, global);
+    intl_number::initialize(context, intl_ns.value().as_Object().id);
+    intl_plural::initialize(context, intl_ns.value().as_Object().id);
+    intl_display::initialize(context, intl_ns.value().as_Object().id);
+    intl_duration::initialize(context, intl_ns.value().as_Object().id);
+    intl_list::initialize(context, intl_ns.value().as_Object().id);
+    intl_relative::initialize(context, intl_ns.value().as_Object().id);
+    intl_collator::initialize(context, intl_ns.value().as_Object().id);
+    intl_date::initialize(context, intl_ns.value().as_Object().id);
     struct Method {
         NativeFunction function;
         ref<str> name;

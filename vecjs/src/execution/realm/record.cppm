@@ -118,9 +118,20 @@ class RealmRecord {
     Root uri_error_prototype_;
     Root aggregate_error_prototype_;
     Root suppressed_error_prototype_;
+    Root number_format_prototype_;
     Root disposable_prototype_;
     Root async_disposable_prototype_;
+    JsSymbol intl_fallback_{
+        JsSymbol::create(Some(JsString::from_utf8("IntlLegacyConstructedSymbol"_str)))};
+    Root collator_prototype_;
+    Root date_time_format_prototype_;
     Root shadow_realm_prototype_;
+    Root locale_prototype_;
+    Root plural_rules_prototype_;
+    Root display_names_prototype_;
+    Root duration_format_prototype_;
+    Root list_format_prototype_;
+    Root relative_time_format_prototype_;
     struct TemplateObject {
         Script script;
         ExpressionId site;
@@ -313,10 +324,28 @@ class RealmRecord {
             return id(aggregate_error_prototype_);
         case builtins::PrototypeIntrinsic::SuppressedError:
             return id(suppressed_error_prototype_);
+        case builtins::PrototypeIntrinsic::IntlNumberFormat:
+            return id(number_format_prototype_);
         case builtins::PrototypeIntrinsic::DisposableStack:
             return id(disposable_prototype_);
+        case builtins::PrototypeIntrinsic::IntlCollator:
+            return id(collator_prototype_);
+        case builtins::PrototypeIntrinsic::IntlDateTimeFormat:
+            return id(date_time_format_prototype_);
         case builtins::PrototypeIntrinsic::ShadowRealm:
             return id(shadow_realm_prototype_);
+        case builtins::PrototypeIntrinsic::IntlLocale:
+            return id(locale_prototype_);
+        case builtins::PrototypeIntrinsic::IntlPluralRules:
+            return id(plural_rules_prototype_);
+        case builtins::PrototypeIntrinsic::IntlDisplayNames:
+            return id(display_names_prototype_);
+        case builtins::PrototypeIntrinsic::IntlDurationFormat:
+            return id(duration_format_prototype_);
+        case builtins::PrototypeIntrinsic::IntlListFormat:
+            return id(list_format_prototype_);
+        case builtins::PrototypeIntrinsic::IntlRelativeTimeFormat:
+            return id(relative_time_format_prototype_);
         case builtins::PrototypeIntrinsic::AsyncDisposableStack:
             return id(async_disposable_prototype_);
         case builtins::PrototypeIntrinsic::Int8Array:
@@ -409,10 +438,20 @@ class RealmRecord {
                 id(regexp_prototype_),
                 id(regexp_constructor_),
                 id(array_constructor_),
+                id(number_format_prototype_),
                 id(disposable_prototype_),
                 id(async_disposable_prototype_),
                 id(async_iterator_prototype_),
-                id(shadow_realm_prototype_)};
+                intl_fallback_,
+                id(collator_prototype_),
+                id(date_time_format_prototype_),
+                id(shadow_realm_prototype_),
+                id(locale_prototype_),
+                id(plural_rules_prototype_),
+                id(display_names_prototype_),
+                id(duration_format_prototype_),
+                id(list_format_prototype_),
+                id(relative_time_format_prototype_)};
     }
     auto make_builtin(NativeFunction function, ref<str> name, unsigned length,
                       NativeClosure closure = NativeClosure::Empty()) -> Root {
@@ -733,9 +772,18 @@ class RealmRecord {
           uri_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
           aggregate_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
           suppressed_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
+          number_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           disposable_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           async_disposable_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
-          shadow_realm_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()) {
+          collator_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          date_time_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          shadow_realm_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          locale_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          plural_rules_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          display_names_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          duration_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          list_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          relative_time_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()) {
         for (unsigned i = 0; i < 12; ++i) {
             typed_array_prototypes_.push(
                 heap_.make_object(Some(id(typed_array_prototype_))).unwrap());

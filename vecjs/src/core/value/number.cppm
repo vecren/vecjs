@@ -546,6 +546,7 @@ auto to_precision(double value, unsigned precision) -> JsString {
 }
 
 auto from_string(const JsString &input) -> double;
+auto mathematical_value(const JsString &input) -> String;
 auto parse_float(const JsString &input) -> double;
 auto parse_integer(const JsString &input, rstd::int32_t radix) -> double;
 

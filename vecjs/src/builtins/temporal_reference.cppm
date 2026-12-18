@@ -5,6 +5,7 @@ import :builtins.temporal_date;
 import :builtins.temporal_duration;
 import :builtins.temporal_fields;
 import :builtins.common;
+import :builtins.intl_date;
 import :core.temporal_calendar;
 import :core.date;
 import rstd;
@@ -42,9 +43,9 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto date = context.heap().plain_date_value(receiver);
         if (!date)
             return Ok(context.type_error("expected a PlainDate"_str));
-        auto p = date->parts();
-        auto ref = ym ? ReferenceDate::year_month(p.year, p.month + 1, 1)
-                      : ReferenceDate::month_day(p.year, p.month + 1, p.day, false);
+        auto ref = ReferenceDate::from_date(*date, ym);
+        if (!ref)
+            return Ok(context.range_error("invalid reference date"_str));
         return create(context, ym, *ref);
     }
     if (fn == Fn::TemporalPlainYearMonth || fn == Fn::TemporalPlainMonthDay) {
@@ -56,9 +57,10 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             if (field.abrupt())
                 return Ok(rstd::move(field));
         }
+        CalendarId id = CalendarId::Iso;
         auto cal = argument(args, 2);
         if (!cal.is_Undefined()) {
-            auto check = rstd_try(fields::calendar(context, cal, true));
+            auto check = rstd_try(fields::calendar(context, cal, true, id));
             if (check.abrupt())
                 return Ok(rstd::move(check));
         }
@@ -75,6 +77,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             value = Some(ReferenceDate{*date});
         if (!value)
             return Ok(context.range_error("invalid ISO reference date"_str));
+        value->value.calendar = id;
         return create(context, ym, *value, target, span);
     }
     auto kind = ym ? fields::Target::YearMonth : fields::Target::MonthDay;
@@ -100,7 +103,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
                     : context.heap().plain_month_day_value(receiver);
     if (!value)
         return Ok(context.type_error("incompatible Temporal receiver"_str));
-    auto p = value->value.parts();
+    auto id = value->value.calendar;
     switch (fn) {
     case Fn::PlainYearMonthCalendarId:
         return plain_date::property(value->value, Fn::PlainDateCalendarId);
@@ -142,18 +145,37 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
     case Fn::PlainMonthDayToPlainDate: {
         if (!first.is_Object())
             return Ok(context.type_error("expected date fields"_str));
+        auto base = value->value.fields();
+        fields::DateInput input;
+        input.code = Some(base.code);
+        if (ym) {
+            input.has_year = true;
+            input.year = base.year;
+        } else {
+            input.day = base.day;
+        }
+        if (!ym && liintl::has_eras(id)) {
+            auto read = rstd_try(input.read_era(context, first, span));
+            if (read.abrupt())
+                return Ok(rstd::move(read));
+        }
         auto field = rstd_try(context.get(first, text(ym ? "day"_str : "year"_str), span));
         if (field.abrupt())
             return Ok(rstd::move(field));
-        if (field.value()->is_Undefined())
+        if (!field.value()->is_Undefined()) {
+            auto read = rstd_try(
+                fields::integer(context, *field.value(), ym ? input.day : input.year, span));
+            if (read.abrupt())
+                return Ok(rstd::move(read));
+            if (ym && input.day <= 0)
+                return Ok(context.range_error("expected a positive day"_str));
+            input.has_year = true;
+        }
+        if (!input.complete(id, false, false))
             return Ok(context.type_error("missing date field"_str));
-        double n;
-        auto read = rstd_try(fields::integer(context, *field.value(), n, span));
-        if (read.abrupt())
-            return Ok(rstd::move(read));
-        auto date = PlainDate::from_fields(ym ? p.year : n, p.month + 1, ym ? n : p.day, true);
+        auto date = input.resolve(id, false, false, true);
         if (!date)
-            return Ok(context.range_error("invalid ISO date"_str));
+            return Ok(context.range_error("invalid date"_str));
         return plain_date::create(context, *date);
     }
     case Fn::PlainYearMonthAdd:
@@ -172,8 +194,9 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto start = value->first();
         if (!start)
             return Ok(context.range_error("invalid start date"_str));
-        auto months = Integer(delta.fields[0]) * 12 + Integer(delta.fields[1]);
-        auto date = start->add(fn == Fn::PlainYearMonthAdd ? months : -months, 0, constrain);
+        auto direction = fn == Fn::PlainYearMonthAdd ? 1 : -1;
+        auto date = start->add(direction * Integer(delta.fields[0]),
+                               direction * Integer(delta.fields[1]), 0, constrain);
         if (!date)
             return Ok(context.range_error("date outside supported range"_str));
         return create(context, true, {*date});
@@ -187,7 +210,10 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         if (read.abrupt())
             return Ok(rstd::move(read));
         if (fn == Fn::PlainYearMonthEquals || fn == Fn::PlainMonthDayEquals)
-            return normal(Value::Boolean(value->value.days == other.local.date.days));
+            return normal(Value::Boolean(value->value.days == other.local.date.days &&
+                                         id == other.local.date.calendar));
+        if (id != other.local.date.calendar)
+            return Ok(context.range_error("incompatible calendars"_str));
         Precision precision;
         bool since = fn == Fn::PlainYearMonthSince;
         auto opts = rstd_try(read_options(context, options, Operation::MonthDifference,
@@ -204,7 +230,11 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         DateSpan range{*start, *end};
         if (precision.smallest == 1 && precision.calendar_increment == 1) {
             Duration exact;
-            exact.balance_months(since ? -range.months() : range.months(), precision.largest);
+            auto diff = range.difference(precision.largest == 0);
+            if (!diff)
+                return Ok(context.range_error("invalid date difference"_str));
+            exact.fields[0] = since ? -diff->years : diff->years;
+            exact.fields[1] = since ? -diff->months : diff->months;
             return duration::create(context, exact, Value{}, span);
         }
         auto result = range.rounded(precision.largest, precision.smallest,
@@ -215,22 +245,28 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             result->negate();
         return duration::create(context, *result, Value{}, span);
     }
+    case Fn::PlainYearMonthToLocaleString:
+        return intl_date::to_locale_string(context, receiver, args, intl_date::Kind::YearMonth,
+                                           span);
+    case Fn::PlainMonthDayToLocaleString:
+        return intl_date::to_locale_string(context, receiver, args, intl_date::Kind::MonthDay,
+                                           span);
     case Fn::PlainYearMonthToJSON:
     case Fn::PlainYearMonthToString:
-    case Fn::PlainYearMonthToLocaleString:
     case Fn::PlainMonthDayToJSON:
-    case Fn::PlainMonthDayToString:
-    case Fn::PlainMonthDayToLocaleString: {
-        const char *suffix = "";
+    case Fn::PlainMonthDayToString: {
+        auto p = value->value.parts();
+        plain_date::CalendarDisplay suffix{};
         if (fn == Fn::PlainYearMonthToString || fn == Fn::PlainMonthDayToString) {
             auto name = rstd_try(plain_date::calendar_name(context, first, suffix, span));
             if (name.abrupt())
                 return Ok(rstd::move(name));
         }
         date::DateText output;
-        if (*suffix) {
+        if (id != CalendarId::Iso || suffix == plain_date::CalendarDisplay::Always ||
+            suffix == plain_date::CalendarDisplay::Critical) {
             date::append_iso_date(output, p);
-            output.append(suffix);
+            plain_date::append_calendar(output, id, suffix);
         } else {
             if (ym) {
                 output.iso_year(p.year);

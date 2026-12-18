@@ -3,7 +3,11 @@ module;
 
 export module vecjs:builtins.string;
 import :builtins.common;
+import :builtins.intl;
+import :builtins.intl_collator;
 import :core.value.number;
+import liintl;
+import liunicode;
 import rstd;
 import :builtins.regexp;
 using namespace rstd::prelude;
@@ -476,17 +480,30 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         return normal(Value::Boolean(value.is_well_formed()));
     if (function == NativeFunction::StringToWellFormed)
         return normal(Value::String(value.to_well_formed()));
-    if (function == NativeFunction::StringToLowerCase ||
-        function == NativeFunction::StringToLocaleLowerCase)
+    if (function == NativeFunction::StringToLowerCase)
         return normal(Value::String(value.to_lowercase()));
-    if (function == NativeFunction::StringToUpperCase ||
-        function == NativeFunction::StringToLocaleUpperCase)
+    if (function == NativeFunction::StringToUpperCase)
         return normal(Value::String(value.to_uppercase()));
+    if (function == NativeFunction::StringToLocaleLowerCase ||
+        function == NativeFunction::StringToLocaleUpperCase) {
+        Vec<liintl::Locale> locales;
+        auto parsed = rstd_try(intl::canonicalize(context, argument(args, 0), locales, span));
+        if (parsed.abrupt())
+            return Ok(rstd::move(parsed));
+        bool lower = function == NativeFunction::StringToLocaleLowerCase;
+        if (locales.is_empty())
+            return normal(Value::String(value.case_convert(lower)));
+        auto points = value.code_points();
+        auto mode = lower ? liunicode::Case::Lower : liunicode::Case::Upper;
+        auto mapped = liintl::locale_case(locales[usize()], points.as_slice(), mode).unwrap();
+        return normal(Value::String(JsString::from_code_points(mapped.as_slice())));
+    }
     if (function == NativeFunction::StringLocaleCompare) {
         auto that = rstd_try(coercion::to_string(context, argument(args, 0), span));
         if (that.abrupt())
             return Ok(rstd::move(that));
-        return normal(Value::Number(value.locale_compare(that.value()->as_String().value)));
+        return intl_collator::locale_compare(context, value, that.value()->as_String().value,
+                                             argument(args, 1), argument(args, 2), span);
     }
     if (function == NativeFunction::StringNormalize) {
         auto form = NormalizationForm::NFC;

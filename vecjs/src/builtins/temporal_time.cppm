@@ -5,6 +5,7 @@ import :builtins.temporal_duration;
 import :builtins.temporal_fields;
 import :builtins.temporal_date;
 import :builtins.common;
+import :builtins.intl_date;
 import :core.temporal_calendar;
 import :core.date;
 import rstd;
@@ -70,9 +71,10 @@ auto construct(Context &context, bool dated, slice<Value> args, Value target, Sp
     }
     PlainDateTime value;
     if (dated) {
+        CalendarId id = CalendarId::Iso;
         auto cal = argument(args, 9);
         if (!cal.is_Undefined()) {
-            auto check = rstd_try(fields::calendar(context, cal, true));
+            auto check = rstd_try(fields::calendar(context, cal, true, id));
             if (check.abrupt())
                 return Ok(rstd::move(check));
         }
@@ -80,6 +82,7 @@ auto construct(Context &context, bool dated, slice<Value> args, Value target, Sp
         if (!day)
             return Ok(context.range_error("invalid ISO date"_str));
         value.date = *day;
+        value.date.calendar = id;
     }
     auto clock = PlainTime::from_fields(time, false);
     if (!clock)
@@ -147,7 +150,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         return create(context, value, true);
     }
     case Fn::PlainDateTimeWithCalendar: {
-        auto cal = rstd_try(fields::calendar(context, first, false));
+        auto cal = rstd_try(fields::calendar(context, first, false, value.date.calendar));
         if (cal.abrupt())
             return Ok(rstd::move(cal));
         return create(context, value, true);
@@ -170,7 +173,9 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             return Ok(rstd::move(check));
         auto order = value.compare(other);
         if (fn == Fn::PlainDateTimeEquals || fn == Fn::PlainTimeEquals)
-            return normal(Value::Boolean(order == 0));
+            return normal(Value::Boolean(order == 0 && value.date.calendar == other.date.calendar));
+        if (value.date.calendar != other.date.calendar)
+            return Ok(context.range_error("incompatible calendars"_str));
         bool since = fn == Fn::PlainDateTimeSince || fn == Fn::PlainTimeSince;
         Precision precision;
         auto opts = rstd_try(read_options(
@@ -209,17 +214,20 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             return Ok(context.range_error("date-time outside supported range"_str));
         return create(context, *result, dated);
     }
+    case Fn::PlainTimeToLocaleString:
+        return intl_date::to_locale_string(context, receiver, args, intl_date::Kind::Time, span);
+    case Fn::PlainDateTimeToLocaleString:
+        return intl_date::to_locale_string(context, receiver, args, intl_date::Kind::DateTime,
+                                           span);
     case Fn::PlainDateTimeRound:
     case Fn::PlainTimeRound:
     case Fn::PlainDateTimeToString:
     case Fn::PlainTimeToString:
     case Fn::PlainTimeToJSON:
-    case Fn::PlainDateTimeToJSON:
-    case Fn::PlainTimeToLocaleString:
-    case Fn::PlainDateTimeToLocaleString: {
+    case Fn::PlainDateTimeToJSON: {
         bool round = fn == Fn::PlainDateTimeRound || fn == Fn::PlainTimeRound;
         Precision precision;
-        const char *suffix = "";
+        plain_date::CalendarDisplay suffix{};
         if (fn == Fn::PlainDateTimeToString) {
             auto cal = rstd_try(plain_date::calendar_name(context, first, suffix, span));
             if (cal.abrupt())
@@ -247,7 +255,8 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
                               unsigned(value.time.component(1)), unsigned(value.time.component(2)),
                               precision.digits != -2);
         append_fraction(output, unsigned(value.time.ns % second), precision.digits);
-        output.append(suffix);
+        if (dated)
+            plain_date::append_calendar(output, value.date.calendar, suffix);
         return normal(Value::String(output.finish()));
     }
     default:

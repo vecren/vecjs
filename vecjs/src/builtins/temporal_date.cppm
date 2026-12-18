@@ -4,6 +4,7 @@ export module vecjs:builtins.temporal_date;
 import :builtins.temporal_duration;
 import :builtins.temporal_fields;
 import :builtins.common;
+import :builtins.intl_date;
 import :core.temporal_calendar;
 import :core.date;
 import rstd;
@@ -27,18 +28,24 @@ auto create(Context &context, PlainDate value, Value target = {}, Span span = {}
 }
 
 inline auto property(PlainDate value, Fn fn) -> Result<Completion, Diagnostic> {
-    auto p = value.parts();
+    auto p = value.fields();
     switch (fn) {
     case Fn::PlainDateCalendarId:
-        return normal(Value::String(text("iso8601"_str)));
+        return normal(Value::String(text(liintl::calendar_name(value.calendar))));
+    case Fn::PlainDateEra:
+        return normal(p.era.is_empty() ? Value{} : Value::String(text(p.era)));
+    case Fn::PlainDateEraYear:
+        return normal(p.era.is_empty() ? Value{} : Value::Number(p.era_year));
     case Fn::PlainDateYear:
         return normal(Value::Number(p.year));
     case Fn::PlainDateMonth:
-        return normal(Value::Number(p.month + 1));
+        return normal(Value::Number(p.month));
     case Fn::PlainDateMonthCode: {
         date::DateText output;
         output.character('M');
-        output.digits(p.month + 1, 2);
+        output.digits(p.code.number, 2);
+        if (p.code.leap)
+            output.character('L');
         return normal(Value::String(output.finish()));
     }
     case Fn::PlainDateDay:
@@ -46,21 +53,23 @@ inline auto property(PlainDate value, Fn fn) -> Result<Completion, Diagnostic> {
     case Fn::PlainDateDayOfWeek:
         return normal(Value::Number(value.weekday()));
     case Fn::PlainDateDayOfYear:
-        return normal(Value::Number(value.days - date::day_from_year(p.year) + 1));
+        return normal(Value::Number(p.day_of_year));
     case Fn::PlainDateWeekOfYear:
-        return normal(Value::Number(value.week_number()));
+        return normal(value.calendar == CalendarId::Iso ? Value::Number(value.week_number())
+                                                        : Value{});
     case Fn::PlainDateYearOfWeek:
-        return normal(Value::Number(value.week_year()));
+        return normal(value.calendar == CalendarId::Iso ? Value::Number(value.week_year())
+                                                        : Value{});
     case Fn::PlainDateDaysInWeek:
         return normal(Value::Number(7));
     case Fn::PlainDateDaysInMonth:
-        return normal(Value::Number(PlainDate::month_length(p.year, p.month + 1)));
+        return normal(Value::Number(p.days_in_month));
     case Fn::PlainDateDaysInYear:
-        return normal(Value::Number(date::leap_year(p.year) ? 366 : 365));
+        return normal(Value::Number(p.days_in_year));
     case Fn::PlainDateMonthsInYear:
-        return normal(Value::Number(12));
+        return normal(Value::Number(p.months_in_year));
     case Fn::PlainDateInLeapYear:
-        return normal(Value::Boolean(date::leap_year(p.year)));
+        return normal(Value::Boolean(p.leap_year));
     default:
         return normal(Value{});
     }
@@ -81,8 +90,19 @@ template <class Context> void properties(Context &context, ObjectId proto, Fn ba
             .unwrap();
     }
 }
+enum class CalendarDisplay { Auto, Always, Critical, Never };
+inline void append_calendar(date::DateText &output, CalendarId id, CalendarDisplay display) {
+    if (display == CalendarDisplay::Never ||
+        (display == CalendarDisplay::Auto && id == CalendarId::Iso))
+        return;
+    output.append(display == CalendarDisplay::Critical ? "[!u-ca=" : "[u-ca=");
+    for (auto byte : liintl::calendar_name(id).bytes())
+        output.character(char(byte.to_primitive()));
+    output.character(']');
+}
+
 template <class Context>
-auto calendar_name(Context &context, Value first, const char *&suffix, Span span)
+auto calendar_name(Context &context, Value first, CalendarDisplay &suffix, Span span)
     -> Result<Completion, Diagnostic> {
     if (!first.is_Undefined()) {
         if (!first.is_Object())
@@ -96,10 +116,12 @@ auto calendar_name(Context &context, Value first, const char *&suffix, Span span
                 return Ok(rstd::move(name));
             auto &mode = name.value()->as_String().value;
             if (mode == text("critical"_str))
-                suffix = "[!u-ca=iso8601]";
+                suffix = CalendarDisplay::Critical;
             else if (mode == text("always"_str))
-                suffix = "[u-ca=iso8601]";
-            else if (mode != text("auto"_str) && mode != text("never"_str))
+                suffix = CalendarDisplay::Always;
+            else if (mode == text("never"_str))
+                suffix = CalendarDisplay::Never;
+            else if (mode != text("auto"_str))
                 return Ok(context.range_error("invalid calendar display"_str));
         }
     }
@@ -119,15 +141,17 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             if (read.abrupt())
                 return Ok(rstd::move(read));
         }
+        CalendarId id = CalendarId::Iso;
         auto cal = argument(args, 3);
         if (!cal.is_Undefined()) {
-            auto check = rstd_try(fields::calendar(context, cal, true));
+            auto check = rstd_try(fields::calendar(context, cal, true, id));
             if (check.abrupt())
                 return Ok(rstd::move(check));
         }
         auto value = PlainDate::from_fields(parts[0], parts[1], parts[2], false);
         if (!value)
             return Ok(context.range_error("invalid ISO date"_str));
+        value->calendar = id;
         return create(context, *value, target, span);
     }
     if (fn == Fn::PlainDateFrom || fn == Fn::PlainDateCompare) {
@@ -157,7 +181,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         return create(context, *value);
     }
     case Fn::PlainDateWithCalendar: {
-        auto cal = rstd_try(fields::calendar(context, first, false));
+        auto cal = rstd_try(fields::calendar(context, first, false, value->calendar));
         if (cal.abrupt())
             return Ok(rstd::move(cal));
         return create(context, *value);
@@ -168,6 +192,8 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto read = rstd_try(fields::read_date(context, first, Value{}, other, span));
         if (read.abrupt())
             return Ok(rstd::move(read));
+        if (other.calendar != value->calendar)
+            return Ok(context.range_error("incompatible calendars"_str));
         Precision precision;
         bool since = fn == Fn::PlainDateSince;
         auto opts = rstd_try(read_options(
@@ -189,7 +215,8 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto read = rstd_try(fields::read_date(context, first, Value{}, other, span));
         if (read.abrupt())
             return Ok(rstd::move(read));
-        return normal(Value::Boolean(value->days == other.days));
+        return normal(
+            Value::Boolean(value->days == other.days && value->calendar == other.calendar));
     }
     case Fn::PlainDateAdd:
     case Fn::PlainDateSubtract: {
@@ -206,18 +233,19 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             return Ok(context.range_error("date outside supported range"_str));
         return create(context, *result);
     }
+    case Fn::PlainDateToLocaleString:
+        return intl_date::to_locale_string(context, receiver, args, intl_date::Kind::Date, span);
     case Fn::PlainDateToJSON:
-    case Fn::PlainDateToString:
-    case Fn::PlainDateToLocaleString: {
+    case Fn::PlainDateToString: {
         date::DateText output;
         date::append_iso_date(output, value->parts());
+        CalendarDisplay suffix{};
         if (fn == Fn::PlainDateToString) {
-            const char *suffix = "";
             auto name = rstd_try(calendar_name(context, first, suffix, span));
             if (name.abrupt())
                 return Ok(rstd::move(name));
-            output.append(suffix);
         }
+        append_calendar(output, value->calendar, suffix);
         return normal(Value::String(output.finish()));
     }
     default:

@@ -20,6 +20,7 @@ export import :core.array.buffer;
 export import :core.array.shared;
 export import :core.array.numeric;
 import rstd;
+import liintl;
 import :core.value.number;
 import :execution.bytecode.vm;
 import :execution.bytecode.code;
@@ -376,6 +377,23 @@ struct DisposableResource {
     bool async;
     bool sync_fallback{};
 };
+struct CollatorState {
+    liintl::Collator collator;
+    Value bound;
+};
+struct DateTimeFormatState {
+    liintl::Locale locale;
+    liintl::DateTimeOptions options;
+    temporal::TimeZone zone;
+    Value bound;
+};
+
+struct NumberFormatState {
+    liintl::Locale locale;
+    liintl::NumberOptions options;
+    Value bound;
+};
+
 struct DisposableState {
     Vec<DisposableResource> entries;
     Option<Value> failure;
@@ -393,10 +411,29 @@ struct DisposableState {
     }
 };
 
+struct DisplayNamesState {
+    liintl::Locale locale;
+    liintl::DisplayOptions options;
+};
+struct PluralRulesState {
+    liintl::Locale locale;
+    liintl::DigitOptions digits;
+    ref<str> type{"cardinal"_str};
+    ref<str> notation{"standard"_str};
+    ref<str> compact{"short"_str};
+};
+
 class ObjectData {
     RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RawJson),
               (RegExp, (Rc<regexp::Program> value; bool legacy;)), (ModuleSource, (JsString name;)),
-              (ShadowRealm, (RealmId realm;)),
+              (IntlCollator, (Box<CollatorState> state;)),
+              (DateTimeFormat, (Box<DateTimeFormatState> state;)), (ShadowRealm, (RealmId realm;)),
+              (IntlLocale, (Box<liintl::Locale> locale;)),
+              (IntlPluralRules, (Box<PluralRulesState> state;)),
+              (IntlDisplayNames, (Box<DisplayNamesState> state;)),
+              (IntlDurationFormat, (Box<liintl::DurationFormat> state;)),
+              (IntlListFormat, (Box<liintl::ListFormat> state;)),
+              (IntlRelativeTimeFormat, (Box<liintl::RelativeTimeFormat> state;)),
               (Host, (HostBrand brand; rstd::uint64_t identity; Vec<Value> references;)),
               (Ordinary, (mutable LiteralValues values;)), (Arguments),
               (Array, (ArrayElements elements;)), (Error, (JsString stack;)),
@@ -417,6 +454,7 @@ class ObjectData {
               (WeakRef, (Option<collection::WeakTarget> target;)),
               (WeakMap, (collection::WeakTable value;)), (WeakSet, (collection::WeakTable value;)),
               (FinalizationRegistry, (FinalizationData value;)),
+              (NumberFormat, (Box<NumberFormatState> state;)),
               (Disposable, (Box<DisposableState> state;)),
               (AsyncFromSyncIterator, (IteratorRecordData record;)),
               (IteratorWrapper, (IteratorRecordData record;)), (Generator, (GeneratorData value;)),
@@ -1060,6 +1098,12 @@ struct Object {
             value(data.as_Iterator().value.snapshot.source);
         if (data.is_IteratorWrapper())
             data.as_IteratorWrapper().record.trace(value);
+        if (data.is_IntlCollator())
+            value(data.as_IntlCollator().state->bound);
+        if (data.is_DateTimeFormat())
+            value(data.as_DateTimeFormat().state->bound);
+        if (data.is_NumberFormat())
+            value(data.as_NumberFormat().state->bound);
         if (data.is_Disposable())
             (*data.as_Disposable().state).trace(value);
         if (data.is_AsyncFromSyncIterator())
@@ -1138,6 +1182,12 @@ struct Object {
         if (data.is_Iterator())
             mark_value(data.as_Iterator().value.snapshot.source);
         auto mark_iterator = [&](const IteratorRecordData &record) { record.trace(mark_value); };
+        if (data.is_IntlCollator())
+            mark_value(data.as_IntlCollator().state->bound);
+        if (data.is_DateTimeFormat())
+            mark_value(data.as_DateTimeFormat().state->bound);
+        if (data.is_NumberFormat())
+            mark_value(data.as_NumberFormat().state->bound);
         if (data.is_Disposable())
             (*data.as_Disposable().state).trace(mark_value);
         if (data.is_AsyncFromSyncIterator())
@@ -4573,7 +4623,8 @@ class Heap {
             return None();
         return Some(temporal::PlainTime(data.as_PlainTime().value));
     }
-    auto make_zoned_date_time(temporal::ZonedDateTime value, ObjectId prototype) -> Result<Root, HeapError> {
+    auto make_zoned_date_time(temporal::ZonedDateTime value, ObjectId prototype)
+        -> Result<Root, HeapError> {
         auto result = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
             ObjectData::ZonedDateTime(value);
@@ -4627,7 +4678,8 @@ class Heap {
             return None();
         return Some(temporal::ReferenceDate(data.as_PlainMonthDay().value));
     }
-    auto make_plain_date_time(temporal::PlainDateTime value, ObjectId prototype) -> Result<Root, HeapError> {
+    auto make_plain_date_time(temporal::PlainDateTime value, ObjectId prototype)
+        -> Result<Root, HeapError> {
         auto result = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
             ObjectData::PlainDateTime(value);
@@ -4729,6 +4781,107 @@ class Heap {
             return Ok(Some(Value::String(data.as_String().value)));
         return Ok(None<Value>());
     }
+    auto make_display_names(ObjectId prototype, DisplayNamesState state)
+        -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlDisplayNames(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto display_names(const Value &value) const -> const DisplayNamesState * {
+        if (!value.is_Object())
+            return nullptr;
+        const auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlDisplayNames() ? &*data.as_IntlDisplayNames().state : nullptr;
+    }
+    auto make_duration_format(ObjectId prototype, liintl::DurationFormat state)
+        -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlDurationFormat(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto make_relative_time_format(ObjectId prototype, liintl::RelativeTimeFormat state)
+        -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlRelativeTimeFormat(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto relative_time_format(const Value &value) const -> const liintl::RelativeTimeFormat * {
+        if (!value.is_Object())
+            return nullptr;
+        const auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlRelativeTimeFormat() ? &*data.as_IntlRelativeTimeFormat().state
+                                                : nullptr;
+    }
+    auto make_list_format(ObjectId prototype, liintl::ListFormat state) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlListFormat(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto duration_format(const Value &value) const -> const liintl::DurationFormat * {
+        if (!value.is_Object())
+            return nullptr;
+        const auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlDurationFormat() ? &*data.as_IntlDurationFormat().state : nullptr;
+    }
+    auto list_format(const Value &value) const -> const liintl::ListFormat * {
+        if (!value.is_Object())
+            return nullptr;
+        const auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlListFormat() ? &*data.as_IntlListFormat().state : nullptr;
+    }
+    auto make_plural_rules(ObjectId prototype, PluralRulesState state) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlPluralRules(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto plural_rules(const Value &value) const -> const PluralRulesState * {
+        if (!value.is_Object())
+            return nullptr;
+        const auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlPluralRules() ? &*data.as_IntlPluralRules().state : nullptr;
+    }
+    auto make_locale(ObjectId prototype, liintl::Locale locale) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlLocale(allocate_payload(rstd::move(locale)));
+        return Ok(rstd::move(root));
+    }
+    auto locale(const Value &value) const -> const liintl::Locale * {
+        if (!value.is_Object())
+            return nullptr;
+        const auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlLocale() ? &*data.as_IntlLocale().locale : nullptr;
+    }
+    auto make_collator(ObjectId prototype, CollatorState state) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlCollator(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto collator(const Value &value) -> CollatorState * {
+        if (!value.is_Object())
+            return nullptr;
+        auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlCollator() ? &*data.as_IntlCollator().state : nullptr;
+    }
+    auto make_date_time_format(ObjectId prototype, DateTimeFormatState state)
+        -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::DateTimeFormat(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto date_time_format(const Value &value) -> DateTimeFormatState * {
+        if (!value.is_Object())
+            return nullptr;
+        auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_DateTimeFormat() ? &*data.as_DateTimeFormat().state : nullptr;
+    }
     auto make_shadow_realm(ObjectId prototype, RealmId realm) -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
@@ -4742,6 +4895,19 @@ class Heap {
         if (!data.is_ShadowRealm())
             return None();
         return Some(RealmId(data.as_ShadowRealm().realm));
+    }
+    auto make_number_format(ObjectId prototype, NumberFormatState state)
+        -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::NumberFormat(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto number_format(const Value &value) -> NumberFormatState * {
+        if (!value.is_Object())
+            return nullptr;
+        auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_NumberFormat() ? &*data.as_NumberFormat().state : nullptr;
     }
     auto make_disposable(ObjectId prototype, bool async) -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(Some(prototype)));
@@ -5315,7 +5481,16 @@ class Heap {
         case ObjectData::Tag::BigInt:
         case ObjectData::Tag::Iterator:
         case ObjectData::Tag::RawJson:
+        case ObjectData::Tag::IntlCollator:
+        case ObjectData::Tag::DateTimeFormat:
         case ObjectData::Tag::ShadowRealm:
+        case ObjectData::Tag::IntlLocale:
+        case ObjectData::Tag::IntlPluralRules:
+        case ObjectData::Tag::IntlDisplayNames:
+        case ObjectData::Tag::IntlDurationFormat:
+        case ObjectData::Tag::IntlListFormat:
+        case ObjectData::Tag::IntlRelativeTimeFormat:
+        case ObjectData::Tag::NumberFormat:
         case ObjectData::Tag::Disposable:
         case ObjectData::Tag::AsyncFromSyncIterator:
         case ObjectData::Tag::IteratorWrapper:

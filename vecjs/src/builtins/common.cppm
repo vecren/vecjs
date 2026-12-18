@@ -49,9 +49,18 @@ enum class PrototypeIntrinsic {
     URIError,
     AggregateError,
     SuppressedError,
+    IntlNumberFormat,
     DisposableStack,
     AsyncDisposableStack,
+    IntlCollator,
+    IntlDateTimeFormat,
     ShadowRealm,
+    IntlLocale,
+    IntlPluralRules,
+    IntlDisplayNames,
+    IntlDurationFormat,
+    IntlListFormat,
+    IntlRelativeTimeFormat,
     Int8Array,
     Uint8Array,
     Uint8ClampedArray,
@@ -114,10 +123,20 @@ struct Intrinsics {
     ObjectId regexp_prototype;
     ObjectId regexp_constructor;
     ObjectId array_constructor;
+    ObjectId number_format_prototype;
     ObjectId disposable_prototype;
     ObjectId async_disposable_prototype;
     ObjectId async_iterator_prototype;
+    JsSymbol intl_fallback;
+    ObjectId collator_prototype;
+    ObjectId date_time_format_prototype;
     ObjectId shadow_realm_prototype;
+    ObjectId locale_prototype;
+    ObjectId plural_rules_prototype;
+    ObjectId display_names_prototype;
+    ObjectId duration_format_prototype;
+    ObjectId list_format_prototype;
+    ObjectId relative_time_format_prototype;
 };
 inline auto text(ref<str> value) -> JsString { return JsString::from_utf8(value); }
 inline auto normal(Value value) -> Result<Completion, Diagnostic> {
@@ -130,6 +149,27 @@ inline void data(Heap &heap, ObjectId object, ref<str> key, Value value, bool en
     (void)heap.define_data_property(object, {text(key), rstd::move(value), true, enumerable, true})
         .unwrap();
 }
+template <class Context>
+auto has_prototype(Context &context, Value value, ObjectId prototype, Span span)
+    -> Result<Completion, Diagnostic> {
+    if (!value.is_Object())
+        return normal(Value::Boolean(false));
+    auto &heap = context.heap();
+    auto owner = heap.root(Value::Object(prototype)).unwrap();
+    auto current = heap.root(value).unwrap();
+    for (;;) {
+        rstd_try(context.tick(span));
+        auto proto = rstd_try(context.get_prototype(current.value(), span));
+        if (proto.abrupt())
+            return Ok(rstd::move(proto));
+        if (proto.value()->is_Null())
+            return normal(Value::Boolean(false));
+        if (same_value(*proto.value(), owner.value()))
+            return normal(Value::Boolean(true));
+        current = heap.root(*proto.value()).unwrap();
+    }
+}
+
 template <class Context>
 auto define(Context &context, ObjectId object, const PropertyKey &key,
             const PropertyDescriptor &desc, Span span) -> Result<Completion, Diagnostic> {

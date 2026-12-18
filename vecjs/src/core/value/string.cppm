@@ -302,47 +302,37 @@ class JsString {
         }
         return from_units(rstd::move(result));
     }
-    auto case_convert(bool lower) const -> JsString {
+    auto code_points() const -> Vec<unsigned> {
         Vec<unsigned> points;
         for (usize index{}; index < length();) {
             auto cp = code_point_at(index);
             points.push(unsigned(cp));
             index += usize(cp > 0xffff ? 2 : 1);
         }
+        return points;
+    }
+    static auto from_code_points(slice<unsigned> points) -> JsString {
+        Vec<u16> output;
+        output.reserve(points.len());
+        for (auto cp : points)
+            append_code_point(output, cp);
+        return from_units(rstd::move(output));
+    }
+    auto case_convert(bool lower) const -> JsString {
+        auto points = code_points();
         auto mapped = liunicode::convert_case(points.as_slice(), lower ? liunicode::Case::Lower
                                                                        : liunicode::Case::Upper)
                           .unwrap();
-        Vec<u16> output;
-        output.reserve(length());
-        for (auto cp : mapped)
-            append_code_point(output, cp);
-        return from_units(rstd::move(output));
+        return from_code_points(mapped.as_slice());
     }
     auto to_lowercase() const -> JsString { return case_convert(true); }
     auto to_uppercase() const -> JsString { return case_convert(false); }
-    auto locale_compare(const JsString &other) const -> int {
-        auto left = normalize(NormalizationForm::NFD);
-        auto right = other.normalize(NormalizationForm::NFD);
-        if (left < right)
-            return -1;
-        if (right < left)
-            return 1;
-        return 0;
-    }
     auto normalize(NormalizationForm form) const -> JsString {
-        Vec<unsigned> points;
-        for (usize index{}; index < length();) {
-            auto cp = code_point_at(index);
-            points.push(unsigned(cp));
-            index += usize(cp > 0xffff ? 2 : 1);
-        }
+        auto points = code_points();
         bool compatibility = form == NormalizationForm::NFKC || form == NormalizationForm::NFKD;
         bool composed = form == NormalizationForm::NFC || form == NormalizationForm::NFKC;
         auto normalized = normalization::normalize(points.as_slice(), compatibility, composed);
-        Vec<u16> output;
-        for (auto cp : normalized)
-            append_code_point(output, cp);
-        return from_units(rstd::move(output));
+        return from_code_points(normalized.as_slice());
     }
     auto index_of(const JsString &needle, usize start) const -> Option<usize> {
         if (needle.length() > length() || start > length() - needle.length())

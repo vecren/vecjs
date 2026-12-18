@@ -12,6 +12,7 @@ archive = "vecjs"
 [dependencies]
 ligraph = { workspace = true }
 liunicode = { workspace = true, pub = true }
+liintl = { workspace = true, pub = true }
 rstd-std = { workspace = true, pub = true }
 rstd-parse = { workspace = true, pub = true }
 rstd-json = { workspace = true }

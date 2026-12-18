@@ -1,5 +1,6 @@
 module vecjs:parse.number;
 import :core.value.number;
+import :core.value.bigint;
 import :parse.source;
 
 using rstd::ascii::digit_value;
@@ -58,49 +59,76 @@ auto decimal_prefix(const JsString &input, usize begin) -> usize {
     }
     return end;
 }
-auto decimal_value(const JsString &input, usize begin, usize end) -> double {
+auto decimal_text(const JsString &input, usize begin, usize end) -> String {
     String text;
     for (auto i = begin; i < end; ++i)
         text.push_ascii(static_cast<char>(input.at(i).to_primitive()));
-    if (text.as_str() == "Infinity"_str || text.as_str() == "+Infinity"_str)
+    return text;
+}
+auto decimal_value(ref<str> text) -> double {
+    if (text == "Infinity"_str || text == "+Infinity"_str)
         return infinity();
-    if (text.as_str() == "-Infinity"_str)
+    if (text == "-Infinity"_str)
         return -infinity();
-    auto value = decimal(text.as_str());
+    auto value = decimal(text);
     return value.is_ok() ? value.unwrap() : nan();
 }
-auto from_string(const JsString &input) -> double {
+struct NumericLiteral {
+    usize begin, end;
+    unsigned radix;
+};
+auto numeric_literal(const JsString &input) -> NumericLiteral {
     auto begin = start(input), end = input.length();
     while (end > begin && blank(input.at(end - usize(1)).to_primitive()))
         --end;
-    if (begin == end)
-        return 0;
     if (end - begin >= usize(2) && input.at(begin) == u16('0')) {
         auto marker = input.at(begin + usize(1)).to_primitive() | 0x20;
-        if (marker == 'x' || marker == 'b' || marker == 'o') {
-            unsigned radix = marker == 'x' ? 16 : marker == 'b' ? 2 : 8;
-            begin += usize(2);
-            if (begin == end)
+        if (marker == 'x' || marker == 'b' || marker == 'o')
+            return {begin + usize(2), end, marker == 'x' ? 16u : marker == 'b' ? 2u : 8u};
+    }
+    return {begin, end, 10};
+}
+auto from_string(const JsString &input) -> double {
+    auto [begin, end, radix] = numeric_literal(input);
+    if (begin == end)
+        return radix == 10 ? 0 : nan();
+    if (radix != 10) {
+        String digits;
+        for (auto i = begin; i < end; ++i) {
+            auto c = input.at(i).to_primitive();
+            auto digit = rstd::try_from<u8>(c).ok().and_then(
+                [radix](u8 byte) { return digit_value(byte, u8(radix)); });
+            if (digit.is_none())
                 return nan();
-            String digits;
-            for (auto i = begin; i < end; ++i) {
-                auto c = input.at(i).to_primitive();
-                auto digit = rstd::try_from<u8>(c).ok().and_then(
-                    [radix](u8 byte) { return digit_value(byte, u8(radix)); });
-                if (digit.is_none())
-                    return nan();
-                digits.push_ascii(static_cast<char>(c));
-            }
-            return radix_integer(digits.as_str(), radix);
+            digits.push_ascii(static_cast<char>(c));
         }
+        return radix_integer(digits.as_str(), radix);
     }
     if (decimal_prefix(input, begin) != end)
         return nan();
-    return decimal_value(input, begin, end);
+    return decimal_value(decimal_text(input, begin, end));
+}
+auto mathematical_value(const JsString &input) -> String {
+    auto [begin, end, radix] = numeric_literal(input);
+    if (radix != 10) {
+        auto integer = JsBigInt::parse_digits(input.substring(begin, end), radix);
+        return integer ? integer->to_string().to_utf8_lossy() : String::make("NaN"_str);
+    }
+    if (begin == end)
+        return String::make("0"_str);
+    if (decimal_prefix(input, begin) != end)
+        return String::make("NaN"_str);
+    auto source = decimal_text(input, begin, end);
+    auto value = decimal_value(source);
+    if (!f64(value).is_finite())
+        return to_string(value).to_utf8_lossy();
+    if (value == 0)
+        return String::make(f64(value).is_sign_negative() ? "-0"_str : "0"_str);
+    return source;
 }
 auto parse_float(const JsString &input) -> double {
     auto begin = start(input), end = decimal_prefix(input, begin);
-    return begin == end ? nan() : decimal_value(input, begin, end);
+    return begin == end ? nan() : decimal_value(decimal_text(input, begin, end));
 }
 auto parse_integer(const JsString &input, rstd::int32_t radix) -> double {
     if (radix != 0 && (radix < 2 || radix > 36))
