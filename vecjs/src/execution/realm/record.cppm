@@ -61,6 +61,8 @@ class RealmRecord {
     Root bigint_prototype_;
     Root date_prototype_;
     Root duration_prototype_;
+    Root plain_time_prototype_;
+    Root plain_date_time_prototype_;
     Root plain_date_prototype_;
     Root instant_prototype_;
     Root string_prototype_;
@@ -248,6 +250,10 @@ class RealmRecord {
             return id(number_prototype_);
         case builtins::PrototypeIntrinsic::TemporalDuration:
             return id(duration_prototype_);
+        case builtins::PrototypeIntrinsic::TemporalPlainTime:
+            return id(plain_time_prototype_);
+        case builtins::PrototypeIntrinsic::TemporalPlainDateTime:
+            return id(plain_date_time_prototype_);
         case builtins::PrototypeIntrinsic::TemporalPlainDate:
             return id(plain_date_prototype_);
         case builtins::PrototypeIntrinsic::TemporalInstant:
@@ -345,6 +351,8 @@ class RealmRecord {
             id(bigint_prototype_),
             id(date_prototype_),
             id(duration_prototype_),
+            id(plain_time_prototype_),
+            id(plain_date_time_prototype_),
             id(plain_date_prototype_),
             id(instant_prototype_),
             id(string_prototype_),
@@ -613,6 +621,8 @@ class RealmRecord {
           bigint_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           date_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           duration_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          plain_time_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          plain_date_time_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           plain_date_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           instant_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           string_prototype_(heap_.make_string(JsString{}, Some(id(object_prototype_))).unwrap()),

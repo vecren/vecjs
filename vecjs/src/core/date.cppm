@@ -259,16 +259,20 @@ inline void append_iso_date(DateText &output, const UtcParts &parts) {
     output.append("-");
     output.digits(parts.day, 2);
 }
+inline void append_iso_time(DateText &output, unsigned hour, unsigned minute, unsigned second,
+                            bool seconds) {
+    output.digits(hour, 2);
+    output.append(":");
+    output.digits(minute, 2);
+    if (seconds) {
+        output.append(":");
+        output.digits(second, 2);
+    }
+}
 inline void append_iso(DateText &output, const UtcParts &parts, bool seconds = true) {
     append_iso_date(output, parts);
     output.append("T");
-    output.digits(parts.hour, 2);
-    output.append(":");
-    output.digits(parts.minute, 2);
-    if (seconds) {
-        output.append(":");
-        output.digits(parts.second, 2);
-    }
+    append_iso_time(output, parts.hour, parts.minute, parts.second, seconds);
 }
 inline auto format_iso(double time) -> JsString {
     auto parts = utc_parts(time).unwrap();

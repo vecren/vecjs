@@ -181,6 +181,29 @@ class IsoReader {
         return annotations();
     }
 
+    auto short_date() -> bool {
+        bool prefix = peek() == '-' && at(pos_ + usize(1)) == '-';
+        if (prefix)
+            pos_ += usize(2);
+        int month = number(2);
+        take('-');
+        int d = number(2);
+        if (month >= 1 && month <= 12 && d >= 1 &&
+            unsigned(d) <= PlainDate::month_length(1972, month) &&
+            (peek() == '[' || pos_ == text_.len()))
+            return annotations();
+        if (prefix)
+            return false;
+        pos_ = usize();
+        bool negative = take('-');
+        int y = number(negative || take('+') ? 6 : 4);
+        if (y < 0 || (negative && y == 0))
+            return false;
+        take('-');
+        month = number(2);
+        return month >= 1 && month <= 12 && annotations();
+    }
+
   public:
     explicit IsoReader(const JsString &text) : text_(text.units()) {}
     auto calendar(bool id_only) -> bool {
@@ -203,26 +226,30 @@ class IsoReader {
                 return iso_;
         }
         pos_ = usize();
-        bool prefix = peek() == '-' && at(pos_ + usize(1)) == '-';
-        if (prefix)
-            pos_ += usize(2);
-        int month = number(2);
-        take('-');
-        int d = number(2);
-        if (month >= 1 && month <= 12 && d >= 1 &&
-            unsigned(d) <= PlainDate::month_length(1972, month) &&
-            (peek() == '[' || pos_ == text_.len()))
-            return annotations() && iso_;
-        if (prefix)
-            return false;
-        pos_ = usize();
-        bool negative = take('-');
-        int y = number(negative || take('+') ? 6 : 4);
-        if (y < 0 || (negative && y == 0))
-            return false;
-        take('-');
-        month = number(2);
-        return month >= 1 && month <= 12 && annotations() && iso_;
+        return short_date() && iso_;
+    }
+    auto plain_time() -> Option<PlainTime> {
+        auto full = *this;
+        if (full.date_time(true) && !full.utc_)
+            return Some(PlainTime{full.time_});
+        if (!take('T') && !take('t')) {
+            auto ambiguous = *this;
+            if (ambiguous.short_date())
+                return None();
+        }
+        if (!clock(time_, false))
+            return None();
+        if ((peek() == '-' || peek() == '+') && !numeric_offset(offset_, false))
+            return None();
+        if (!annotations())
+            return None();
+        return Some(PlainTime{time_});
+    }
+    auto plain_date_time() -> Option<PlainDateTime> {
+        auto result = plain_date(false);
+        if (!result)
+            return None();
+        return Some(PlainDateTime{result->date, {time_}});
     }
     auto plain_date(bool relative) -> Option<RelativeDate> {
         if (!date_time(false) || !iso_ || (utc_ && !(relative && zone_)))
@@ -266,6 +293,12 @@ class IsoReader {
 } // namespace vecjs::temporal
 
 export namespace vecjs::temporal {
+inline auto parse_time(const JsString &text) -> Option<PlainTime> {
+    return IsoReader(text).plain_time();
+}
+inline auto parse_date_time(const JsString &text) -> Option<PlainDateTime> {
+    return IsoReader(text).plain_date_time();
+}
 inline auto parse_offset(const JsString &text) -> Option<Integer> {
     return IsoReader(text).offset();
 }

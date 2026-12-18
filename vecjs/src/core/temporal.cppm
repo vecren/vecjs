@@ -61,6 +61,61 @@ inline auto round_up(bool nonzero, int half_order, Rounding mode, bool odd) -> b
              (half_order == 0 && (mode == Rounding::HalfUp || (mode == Rounding::HalfEven && odd)));
     return up;
 }
+inline auto round_clock(Integer time, Integer increment, Rounding mode, Integer days = 0)
+    -> Integer {
+    auto lower = time / increment;
+    auto remainder = time % increment;
+    // A day can contain an odd number of increments, so ties use epoch parity.
+    auto odd = (lower + (days % 2) * (day / increment)) % 2 != 0;
+    int half_order = remainder * 2 < increment ? -1 : remainder * 2 > increment ? 1 : 0;
+    bool up = round_up(remainder != 0, half_order, mode, odd);
+    return (lower + up) * increment;
+}
+
+constexpr Integer clock_scales[] = {hour, minute, second, 1000000, 1000, 1};
+constexpr Integer clock_limits[] = {24, 60, 60, 1000, 1000, 1000};
+
+struct PlainTime {
+    Integer ns{};
+    auto component(unsigned index) const -> Integer {
+        return ns / clock_scales[index] % clock_limits[index];
+    }
+    static auto from_fields(const double (&values)[6], bool constrain) -> Option<PlainTime> {
+        Integer ns{};
+        for (unsigned i = 0; i < 6; ++i) {
+            auto n = values[i];
+            if (n < 0 || n >= clock_limits[i]) {
+                if (!constrain)
+                    return None();
+                n = n < 0 ? 0 : clock_limits[i] - 1;
+            }
+            ns += Integer(n) * clock_scales[i];
+        }
+        return Some(PlainTime{ns});
+    }
+};
+
+struct PlainDateTime {
+    PlainDate date;
+    PlainTime time;
+    auto valid() const -> bool { return date.days != -100000001 || time.ns != 0; }
+    auto compare(PlainDateTime other) const -> int {
+        if (date.days != other.date.days)
+            return date.days < other.date.days ? -1 : 1;
+        return time.ns == other.time.ns ? 0 : time.ns < other.time.ns ? -1 : 1;
+    }
+    auto rounded(Integer increment, Rounding mode, bool dated) const -> Option<PlainDateTime> {
+        auto ns = round_clock(time.ns, increment, mode);
+        auto d = PlainDate::from_day(date.days + (dated ? ns / day : 0));
+        if (!d)
+            return None();
+        PlainDateTime result{*d, {ns % day}};
+        if (dated && !result.valid())
+            return None();
+        return Some(result);
+    }
+};
+
 inline void append_fraction(date::DateText &output, unsigned fraction, int digits) {
     if (digits == -1) {
         digits = 9;
@@ -124,13 +179,7 @@ class Instant {
         return time_ == other.time_ ? 0 : time_ < other.time_ ? -1 : 1;
     }
     auto rounded(Integer increment, Rounding mode) const -> Instant {
-        auto lower = time_ / increment;
-        auto remainder = time_ % increment;
-        // A day can contain an odd number of increments, so ties use epoch parity.
-        auto odd = (lower + (days_ % 2) * (day / increment)) % 2 != 0;
-        int half_order = remainder * 2 < increment ? -1 : remainder * 2 > increment ? 1 : 0;
-        bool up = round_up(remainder != 0, half_order, mode, odd);
-        return from_parts(days_, (lower + up) * increment).unwrap();
+        return from_parts(days_, round_clock(time_, increment, mode, days_)).unwrap();
     }
     auto local_parts(Integer offset) const -> date::UtcParts {
         auto time = time_ + offset;

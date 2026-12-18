@@ -24,7 +24,8 @@ auto integer(Context &context, Value input, double &result, Span span)
 
 template <class Context>
 auto calendar(Context &context, Value input, bool id_only) -> Result<Completion, Diagnostic> {
-    if (!id_only && context.heap().plain_date_value(input))
+    if (!id_only &&
+        (context.heap().plain_date_value(input) || context.heap().plain_date_time_value(input)))
         return normal(Value{});
     if (!input.is_String())
         return Ok(context.type_error("expected a calendar string"_str));
@@ -65,69 +66,107 @@ inline auto month_code(const JsString &s) -> int {
     return u.len() == usize(4) ? 100 : int(10 * a + b);
 }
 
-enum class Use { From, With, Relative };
+enum class Use { From, With };
+enum class Target { Date, Time, DateTime, Relative };
+struct Prepared {
+    PlainDateTime local;
+    Option<Integer> utc_time;
+};
 template <class Context>
-auto prepare_date(Context &context, Value input, Value options, RelativeDate &out, Span span,
-                  Use use) -> Result<Completion, Diagnostic> {
-    bool partial = use == Use::With, relative = use == Use::Relative, constrain = true;
-    if (auto value = context.heap().plain_date_value(input)) {
-        if (partial)
-            return Ok(context.type_error("expected partial date fields"_str));
-        out.date = *value;
+auto prepare(Context &context, Value input, Value options, Prepared &out, Span span, Target target,
+             Use use) -> Result<Completion, Diagnostic> {
+    bool partial = use == Use::With, relative = target == Target::Relative, constrain = true;
+    bool dated = target != Target::Time, timed = target != Target::Date;
+    if (partial &&
+        (context.heap().plain_date_value(input) || context.heap().plain_time_value(input) ||
+         context.heap().plain_date_time_value(input)))
+        return Ok(context.type_error("expected partial temporal fields"_str));
+    if (auto value = context.heap().plain_date_time_value(input)) {
+        out.local = *value;
+        return overflow(context, options, constrain, span);
+    }
+    if (dated) {
+        if (auto value = context.heap().plain_date_value(input)) {
+            out.local.date = *value;
+            return overflow(context, options, constrain, span);
+        }
+    } else if (auto value = context.heap().plain_time_value(input)) {
+        out.local.time = *value;
         return overflow(context, options, constrain, span);
     }
     if (input.is_String() && !partial) {
-        auto value = parse_date(input.as_String().value, relative);
-        if (!value)
-            return Ok(context.range_error("invalid ISO date"_str));
-        out = *value;
+        auto &str = input.as_String().value;
+        if (target == Target::Time) {
+            auto time = parse_time(str);
+            if (!time)
+                return Ok(context.range_error("invalid ISO time"_str));
+            out.local.time = *time;
+        } else if (target == Target::DateTime) {
+            auto value = parse_date_time(str);
+            if (!value)
+                return Ok(context.range_error("invalid ISO date-time"_str));
+            out.local = *value;
+        } else {
+            auto value = parse_date(str, relative);
+            if (!value)
+                return Ok(context.range_error("invalid ISO date"_str));
+            out.local.date = value->date;
+            out.utc_time = value->utc_time;
+        }
         return overflow(context, options, constrain, span);
     }
     if (!input.is_Object())
         return Ok(context.type_error("expected date fields"_str));
-    auto cal = rstd_try(context.get(input, text("calendar"_str), span));
-    if (cal.abrupt())
-        return Ok(rstd::move(cal));
-    if (!cal.value()->is_Undefined()) {
-        if (partial)
-            return Ok(context.type_error("unexpected calendar"_str));
-        auto check = rstd_try(calendar(context, *cal.value(), false));
-        if (check.abrupt())
-            return Ok(rstd::move(check));
-    }
-    if (partial) {
-        auto zone = rstd_try(context.get(input, text("timeZone"_str), span));
-        if (zone.abrupt())
-            return Ok(rstd::move(zone));
-        if (!zone.value()->is_Undefined())
-            return Ok(context.type_error("unexpected time zone"_str));
+    if (dated || partial) {
+        auto cal = rstd_try(context.get(input, text("calendar"_str), span));
+        if (cal.abrupt())
+            return Ok(rstd::move(cal));
+        if (!cal.value()->is_Undefined()) {
+            if (partial)
+                return Ok(context.type_error("unexpected calendar"_str));
+            auto check = rstd_try(calendar(context, *cal.value(), false));
+            if (check.abrupt())
+                return Ok(rstd::move(check));
+        }
+        if (partial) {
+            auto zone = rstd_try(context.get(input, text("timeZone"_str), span));
+            if (zone.abrupt())
+                return Ok(rstd::move(zone));
+            if (!zone.value()->is_Undefined())
+                return Ok(context.type_error("unexpected time zone"_str));
+        }
     }
     double year{}, month{}, day{};
     bool has_year = false;
     int code = -1;
-    Integer time{};
+    double clock[6]{};
+    bool has_time = false;
+    if (partial && timed)
+        for (unsigned i = 0; i < 6; ++i)
+            clock[i] = out.local.time.component(i);
     Option<Integer> offset, zone;
     enum Kind { Day, Time, Month, Code, Offset, Zone, Year };
     struct Field {
         ref<str> name;
         Kind kind;
-        Integer scale{};
+        unsigned index{};
     };
     constexpr Field order[] = {{"day"_str, Day},
-                               {"hour"_str, Time, vecjs::temporal::hour},
-                               {"microsecond"_str, Time, 1000},
-                               {"millisecond"_str, Time, 1000000},
-                               {"minute"_str, Time, minute},
+                               {"hour"_str, Time, 0},
+                               {"microsecond"_str, Time, 4},
+                               {"millisecond"_str, Time, 3},
+                               {"minute"_str, Time, 1},
                                {"month"_str, Month},
                                {"monthCode"_str, Code},
-                               {"nanosecond"_str, Time, 1},
+                               {"nanosecond"_str, Time, 5},
                                {"offset"_str, Offset},
-                               {"second"_str, Time, second},
+                               {"second"_str, Time, 2},
                                {"timeZone"_str, Zone},
                                {"year"_str, Year}};
     for (const auto &item : order) {
         auto kind = item.kind;
-        if (!relative && (kind == Time || kind == Offset || kind == Zone))
+        if ((!dated && kind != Time) || (!timed && kind == Time) ||
+            (!relative && (kind == Offset || kind == Zone)))
             continue;
         auto v = rstd_try(context.get(input, text(item.name), span));
         if (v.abrupt())
@@ -173,15 +212,17 @@ auto prepare_date(Context &context, Value input, Value options, RelativeDate &ou
                 has_year = true;
             }
             if (kind == Time) {
-                auto maximum = item.scale == hour ? 23 : item.scale >= second ? 59 : 999;
-                time += Integer(n < 0 ? 0 : n > maximum ? maximum : n) * item.scale;
+                clock[item.index] = n;
+                has_time = true;
             }
         }
     }
-    if (partial) {
-        if (!has_year && !day && !month && code < 0)
+    if (!dated && !has_time)
+        return Ok(context.type_error("expected a time field"_str));
+    if (partial && dated) {
+        if (!has_time && !has_year && !day && !month && code < 0)
             return Ok(context.type_error("expected partial date fields"_str));
-        auto p = out.date.parts();
+        auto p = out.local.date.parts();
         if (!has_year)
             year = p.year;
         if (!day)
@@ -192,6 +233,14 @@ auto prepare_date(Context &context, Value input, Value options, RelativeDate &ou
     auto opt = rstd_try(overflow(context, options, constrain, span));
     if (opt.abrupt())
         return Ok(rstd::move(opt));
+    if (timed) {
+        auto checked = PlainTime::from_fields(clock, constrain);
+        if (!checked)
+            return Ok(context.range_error("invalid time"_str));
+        out.local.time = *checked;
+        if (!dated)
+            return normal(Value{});
+    }
     if ((!partial && !has_year) || !day || (!month && code < 0))
         return Ok(context.type_error("missing date field"_str));
     if (code >= 0) {
@@ -203,23 +252,24 @@ auto prepare_date(Context &context, Value input, Value options, RelativeDate &ou
     if (!value)
         return Ok(context.range_error("date outside supported range"_str));
     if (zone) {
-        auto resolved = RelativeDate::fixed(*value, time, *zone, offset);
+        auto resolved = RelativeDate::fixed(*value, out.local.time.ns, *zone, offset);
         if (!resolved)
             return Ok(context.range_error(
                 "time zone offset mismatch or date outside supported range"_str));
-        out = *resolved;
+        out.local.date = resolved->date;
+        out.utc_time = resolved->utc_time;
     } else
-        out.date = *value;
+        out.local.date = *value;
     return normal(Value{});
 }
 
 template <class Context>
 auto read_date(Context &context, Value input, Value options, PlainDate &out, Span span,
                Use use = Use::From) -> Result<Completion, Diagnostic> {
-    RelativeDate result{out, None()};
-    auto read = rstd_try(prepare_date(context, input, options, result, span, use));
+    Prepared result{{out, {}}, None()};
+    auto read = rstd_try(prepare(context, input, options, result, span, Target::Date, use));
     if (!read.abrupt())
-        out = result.date;
+        out = result.local.date;
     return Ok(rstd::move(read));
 }
 } // namespace vecjs::builtins::temporal::fields

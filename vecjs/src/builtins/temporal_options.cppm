@@ -63,7 +63,13 @@ enum class Operation {
     FormatDuration,
     Difference,
     DateDifference,
-    RoundDuration
+    RoundDuration,
+    RoundTime,
+    RoundDateTime,
+    FormatTime,
+    FormatDateTime,
+    TimeDifference,
+    DateTimeDifference
 };
 template <class Context>
 auto relative_to(Context &context, Value options, Option<RelativeDate> &out, Span span)
@@ -73,11 +79,11 @@ auto relative_to(Context &context, Value options, Option<RelativeDate> &out, Spa
     auto relative = rstd_try(context.get(options, text("relativeTo"_str), span));
     if (relative.abrupt() || relative.value()->is_Undefined())
         return Ok(rstd::move(relative));
-    RelativeDate date;
-    auto read = rstd_try(fields::prepare_date(context, *relative.value(), Value{}, date, span,
-                                              fields::Use::Relative));
+    fields::Prepared date;
+    auto read = rstd_try(fields::prepare(context, *relative.value(), Value{}, date, span,
+                                         fields::Target::Relative, fields::Use::From));
     if (!read.abrupt())
-        out = Some(date);
+        out = Some(RelativeDate{date.local.date, date.utc_time});
     return Ok(rstd::move(read));
 }
 struct Precision {
@@ -94,9 +100,13 @@ template <class Context>
 auto read_options(Context &context, Value options, Operation op, bool negative, Precision &out,
                   Span span) -> Result<Completion, Diagnostic> {
     bool duration = op == Operation::RoundDuration;
-    bool round = op == Operation::RoundInstant || duration;
+    bool clock_round = op == Operation::RoundTime || op == Operation::RoundDateTime;
+    bool round = op == Operation::RoundInstant || duration || clock_round;
     bool date_diff = op == Operation::DateDifference;
-    bool difference = date_diff || op == Operation::Difference;
+    bool datetime_diff = op == Operation::DateTimeDifference;
+    bool difference = date_diff || datetime_diff || op == Operation::TimeDifference ||
+                      op == Operation::Difference;
+    bool calendar = duration || date_diff || datetime_diff;
     bool format = !round && !difference;
     bool shorthand = round && options.is_String();
     if (!options.is_Object() && !shorthand && (round || !options.is_Undefined()))
@@ -183,8 +193,10 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     }
     Unit unit = date_diff ? Unit{3, -4} : Unit{9, 9};
     if (!smallest.value()->is_Undefined()) {
-        auto selected = parse_unit(smallest.value()->as_String().value, duration || date_diff);
-        if (!selected || (date_diff && selected->index > 3) || (format && selected->index == 4) ||
+        auto selected = parse_unit(smallest.value()->as_String().value,
+                                   calendar || op == Operation::RoundDateTime);
+        if (!selected || (clock_round && selected->index < 3) ||
+            (date_diff && selected->index > 3) || (format && selected->index == 4) ||
             (op == Operation::FormatDuration && selected->index == 5))
             return Ok(context.range_error("invalid smallest unit"_str));
         unit = *selected;
@@ -196,13 +208,18 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     }
     if (op == Operation::RoundInstant && (day / unit.length()) % increment != 0)
         return Ok(context.range_error("rounding increment must divide a day"_str));
-    if (difference || duration) {
-        auto big = date_diff ? 3u : duration ? out.largest : 6u;
+    if (clock_round && unit.index == 3 && increment != 1)
+        return Ok(context.range_error("invalid day increment"_str));
+    if (difference || duration || clock_round) {
+        auto big = date_diff || datetime_diff        ? 3u
+                   : duration                        ? out.largest
+                   : op == Operation::TimeDifference ? 4u
+                                                     : 6u;
         if (unit.index < big)
             big = unit.index;
         if (!largest.value()->is_Undefined() &&
             largest.value()->as_String().value != text("auto"_str)) {
-            auto selected = parse_unit(largest.value()->as_String().value, duration || date_diff);
+            auto selected = parse_unit(largest.value()->as_String().value, calendar);
             if (!selected || selected->index > unit.index)
                 return Ok(context.range_error("invalid largest unit"_str));
             big = selected->index;

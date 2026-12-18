@@ -26,6 +26,85 @@ auto create(Context &context, PlainDate value, Value target = {}, Span span = {}
     return normal(context.heap().make_plain_date(value, proto).unwrap().value());
 }
 
+inline auto property(PlainDate value, Fn fn) -> Result<Completion, Diagnostic> {
+    auto p = value.parts();
+    switch (fn) {
+    case Fn::PlainDateCalendarId:
+        return normal(Value::String(text("iso8601"_str)));
+    case Fn::PlainDateYear:
+        return normal(Value::Number(p.year));
+    case Fn::PlainDateMonth:
+        return normal(Value::Number(p.month + 1));
+    case Fn::PlainDateMonthCode: {
+        date::DateText output;
+        output.character('M');
+        output.digits(p.month + 1, 2);
+        return normal(Value::String(output.finish()));
+    }
+    case Fn::PlainDateDay:
+        return normal(Value::Number(p.day));
+    case Fn::PlainDateDayOfWeek:
+        return normal(Value::Number(value.weekday()));
+    case Fn::PlainDateDayOfYear:
+        return normal(Value::Number(value.days - date::day_from_year(p.year) + 1));
+    case Fn::PlainDateWeekOfYear:
+        return normal(Value::Number(value.week_number()));
+    case Fn::PlainDateYearOfWeek:
+        return normal(Value::Number(value.week_year()));
+    case Fn::PlainDateDaysInWeek:
+        return normal(Value::Number(7));
+    case Fn::PlainDateDaysInMonth:
+        return normal(Value::Number(PlainDate::month_length(p.year, p.month + 1)));
+    case Fn::PlainDateDaysInYear:
+        return normal(Value::Number(date::leap_year(p.year) ? 366 : 365));
+    case Fn::PlainDateMonthsInYear:
+        return normal(Value::Number(12));
+    case Fn::PlainDateInLeapYear:
+        return normal(Value::Boolean(date::leap_year(p.year)));
+    default:
+        return normal(Value{});
+    }
+}
+
+template <class Context> void properties(Context &context, ObjectId proto, Fn base) {
+    auto &heap = context.heap();
+    constexpr ref<str> names[] = {
+        "calendarId"_str,  "era"_str,        "eraYear"_str,      "year"_str,
+        "month"_str,       "monthCode"_str,  "day"_str,          "dayOfWeek"_str,
+        "dayOfYear"_str,   "weekOfYear"_str, "yearOfWeek"_str,   "daysInWeek"_str,
+        "daysInMonth"_str, "daysInYear"_str, "monthsInYear"_str, "inLeapYear"_str};
+    unsigned i = 0;
+    for (auto name : names) {
+        auto label = rstd::format("get {}", name);
+        auto get = context.make_function(static_cast<Fn>(unsigned(base) + i++), label.as_str(), 0);
+        (void)heap.define_accessor_property(proto, {text(name), get.value(), Value{}, false, true})
+            .unwrap();
+    }
+}
+template <class Context>
+auto calendar_name(Context &context, Value first, const char *&suffix, Span span)
+    -> Result<Completion, Diagnostic> {
+    if (!first.is_Undefined()) {
+        if (!first.is_Object())
+            return Ok(context.type_error("expected date options"_str));
+        auto field = rstd_try(context.get(first, text("calendarName"_str), span));
+        if (field.abrupt())
+            return Ok(rstd::move(field));
+        if (!field.value()->is_Undefined()) {
+            auto name = rstd_try(coercion::to_string(context, *field.value(), span));
+            if (name.abrupt())
+                return Ok(rstd::move(name));
+            auto &mode = name.value()->as_String().value;
+            if (mode == text("critical"_str))
+                suffix = "[!u-ca=iso8601]";
+            else if (mode == text("always"_str))
+                suffix = "[u-ca=iso8601]";
+            else if (mode != text("auto"_str) && mode != text("never"_str))
+                return Ok(context.range_error("invalid calendar display"_str));
+        }
+    }
+    return normal(Value{});
+}
 template <class Context>
 auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value target, Span span)
     -> Result<Completion, Diagnostic> {
@@ -67,45 +146,8 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
     auto value = context.heap().plain_date_value(receiver);
     if (!value)
         return Ok(context.type_error("incompatible Temporal.PlainDate receiver"_str));
-    if (fn >= Fn::PlainDateCalendarId && fn <= Fn::PlainDateInLeapYear) {
-        auto p = value->parts();
-        switch (fn) {
-        case Fn::PlainDateCalendarId:
-            return normal(Value::String(text("iso8601"_str)));
-        case Fn::PlainDateYear:
-            return normal(Value::Number(p.year));
-        case Fn::PlainDateMonth:
-            return normal(Value::Number(p.month + 1));
-        case Fn::PlainDateMonthCode: {
-            date::DateText output;
-            output.character('M');
-            output.digits(p.month + 1, 2);
-            return normal(Value::String(output.finish()));
-        }
-        case Fn::PlainDateDay:
-            return normal(Value::Number(p.day));
-        case Fn::PlainDateDayOfWeek:
-            return normal(Value::Number(value->weekday()));
-        case Fn::PlainDateDayOfYear:
-            return normal(Value::Number(value->days - date::day_from_year(p.year) + 1));
-        case Fn::PlainDateWeekOfYear:
-            return normal(Value::Number(value->week_number()));
-        case Fn::PlainDateYearOfWeek:
-            return normal(Value::Number(value->week_year()));
-        case Fn::PlainDateDaysInWeek:
-            return normal(Value::Number(7));
-        case Fn::PlainDateDaysInMonth:
-            return normal(Value::Number(PlainDate::month_length(p.year, p.month + 1)));
-        case Fn::PlainDateDaysInYear:
-            return normal(Value::Number(date::leap_year(p.year) ? 366 : 365));
-        case Fn::PlainDateMonthsInYear:
-            return normal(Value::Number(12));
-        case Fn::PlainDateInLeapYear:
-            return normal(Value::Boolean(date::leap_year(p.year)));
-        default:
-            return normal(Value{});
-        }
-    }
+    if (fn >= Fn::PlainDateCalendarId && fn <= Fn::PlainDateInLeapYear)
+        return property(*value, fn);
     switch (fn) {
     case Fn::PlainDateWith: {
         auto result = rstd_try(
@@ -169,24 +211,12 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
     case Fn::PlainDateToLocaleString: {
         date::DateText output;
         date::append_iso_date(output, value->parts());
-        if (fn == Fn::PlainDateToString && !first.is_Undefined()) {
-            if (!first.is_Object())
-                return Ok(context.type_error("expected date options"_str));
-            auto field = rstd_try(context.get(first, text("calendarName"_str), span));
-            if (field.abrupt())
-                return Ok(rstd::move(field));
-            if (!field.value()->is_Undefined()) {
-                auto name = rstd_try(coercion::to_string(context, *field.value(), span));
-                if (name.abrupt())
-                    return Ok(rstd::move(name));
-                auto &mode = name.value()->as_String().value;
-                if (mode == text("critical"_str))
-                    output.append("[!u-ca=iso8601]");
-                else if (mode == text("always"_str))
-                    output.append("[u-ca=iso8601]");
-                else if (mode != text("auto"_str) && mode != text("never"_str))
-                    return Ok(context.range_error("invalid calendar display"_str));
-            }
+        if (fn == Fn::PlainDateToString) {
+            const char *suffix = "";
+            auto name = rstd_try(calendar_name(context, first, suffix, span));
+            if (name.abrupt())
+                return Ok(rstd::move(name));
+            output.append(suffix);
         }
         return normal(Value::String(output.finish()));
     }
@@ -214,19 +244,7 @@ template <class Context> void initialize(Context &context, ObjectId ns) {
         .unwrap();
     method(context, id, Fn::PlainDateCompare, "compare"_str, 2);
     method(context, id, Fn::PlainDateFrom, "from"_str, 1);
-    constexpr ref<str> names[] = {
-        "calendarId"_str,  "era"_str,        "eraYear"_str,      "year"_str,
-        "month"_str,       "monthCode"_str,  "day"_str,          "dayOfWeek"_str,
-        "dayOfYear"_str,   "weekOfYear"_str, "yearOfWeek"_str,   "daysInWeek"_str,
-        "daysInMonth"_str, "daysInYear"_str, "monthsInYear"_str, "inLeapYear"_str};
-    unsigned i = 0;
-    for (auto name : names) {
-        auto label = rstd::format("get {}", name);
-        auto get = context.make_function(static_cast<Fn>(unsigned(Fn::PlainDateCalendarId) + i++),
-                                         label.as_str(), 0);
-        (void)heap.define_accessor_property(proto, {text(name), get.value(), Value{}, false, true})
-            .unwrap();
-    }
+    properties(context, proto, Fn::PlainDateCalendarId);
     method(context, proto, Fn::PlainDateWith, "with"_str, 1);
     method(context, proto, Fn::PlainDateWithCalendar, "withCalendar"_str, 1);
     method(context, proto, Fn::PlainDateAdd, "add"_str, 1);

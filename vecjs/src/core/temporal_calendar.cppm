@@ -9,12 +9,45 @@ inline auto day_ns(Integer n) -> JsBigInt {
     return JsBigInt::from_i64(n).multiply(JsBigInt::from_i64(day));
 }
 
+inline auto add_time(PlainDateTime start, const Duration &delta, int direction, bool dated,
+                     bool constrain) -> Option<PlainDateTime> {
+    auto ns = delta.total(4);
+    auto scale = JsBigInt::from_i64(day);
+    auto time = start.time.ns + direction * Integer(ns.remainder(scale).unwrap().to_double());
+    start.time.ns = date::modulo(time, day);
+    if (dated) {
+        auto carry =
+            date::floor_div(time, day) + direction * Integer(ns.divide(scale).unwrap().to_double());
+        auto date = start.date.add(
+            direction * (Integer(delta.fields[0]) * 12 + Integer(delta.fields[1])),
+            carry + direction * (Integer(delta.fields[2]) * 7 + Integer(delta.fields[3])),
+            constrain);
+        if (!date)
+            return None();
+        start.date = *date;
+        if (!start.valid())
+            return None();
+    }
+    return Some(start);
+}
+
 struct DateSpan {
     PlainDate start;
     PlainDate end;
     Integer remainder{};
     Option<Integer> utc_time{};
 
+    static auto between(PlainDateTime a, PlainDateTime b) -> DateSpan {
+        auto rest = b.time.ns - a.time.ns;
+        if (a.date.days < b.date.days && rest < 0) {
+            --b.date.days;
+            rest += day;
+        } else if (a.date.days > b.date.days && rest > 0) {
+            ++b.date.days;
+            rest -= day;
+        }
+        return DateSpan{a.date, b.date, rest};
+    }
     static auto from_duration(RelativeDate origin, const Duration &value) -> Option<DateSpan> {
         auto date = add_date(origin.date, value);
         if (!date)
@@ -111,8 +144,11 @@ struct DateSpan {
             auto n = w->units + (up ? increment * sign() : 0);
             if (smallest == 2)
                 result.fields[2] = n;
-            else
+            else {
                 count = prefix + (smallest == 0 ? n * 12 : n);
+                if (smallest == 1 && largest == 0 && up && n * sign() >= 12)
+                    count = prefix + sign() * 12;
+            }
         } else {
             auto anchor = start.add(count, 0);
             if (!anchor)
@@ -133,11 +169,12 @@ struct DateSpan {
                 if (largest == 2) {
                     result.fields[2] = days / 7;
                     rounded = rounded.subtract(day_ns(days / 7 * 7));
-                } else if (rounded.compare(rest) != 0 && days != 0) {
+                } else if ((days - (end.days - anchor->days)) * sign() > 0) {
+                    // Only a carry into another day can advance the calendar unit.
                     auto next = start.add(count + sign(), 0);
                     if (next && (anchor->days + days - next->days) * sign() >= 0) {
                         count += sign();
-                        rounded = rounded.subtract(day_ns(next->days - anchor->days));
+                        rounded = JsBigInt{};
                     }
                 }
             }
