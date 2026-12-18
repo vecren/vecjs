@@ -90,7 +90,7 @@ struct NativeIteratorSnapshot {
 };
 
 enum class AsyncGeneratorStatus { SuspendedStart, SuspendedYield, Executing, Draining, Completed };
-enum class IteratorHelperKind { Map, Filter, Take, Drop, FlatMap };
+enum class IteratorHelperKind { Map, Filter, Take, Drop, FlatMap, Chunks, Windows };
 struct IteratorHelperSnapshot {
     IteratorHelperKind kind;
     IteratorRecordData outer;
@@ -100,7 +100,11 @@ struct IteratorHelperSnapshot {
     bool unlimited{};
     Option<IteratorRecordData> inner;
     bool started{};
+    bool allow_partial{};
+    Vec<Value> window{};
     auto clone() const -> IteratorHelperSnapshot {
+        Vec<Value> retained;
+        retained.extend_from_slice(window.as_slice());
         return {kind,
                 outer,
                 callback,
@@ -108,7 +112,9 @@ struct IteratorHelperSnapshot {
                 remaining,
                 unlimited,
                 inner.is_some() ? Some(IteratorRecordData(*inner)) : None(),
-                started};
+                started,
+                allow_partial,
+                rstd::move(retained)};
     }
 };
 
@@ -986,6 +992,8 @@ struct Object {
             const auto &state = *(*data.as_IteratorHelper().value).snapshot;
             state.outer.trace(value);
             value(state.callback);
+            for (const auto &entry : state.window)
+                value(entry);
             if (state.inner.is_some())
                 state.inner->trace(value);
         }
@@ -1068,6 +1076,8 @@ struct Object {
             if (state.is_some()) {
                 mark_iterator(state->outer);
                 mark_value(state->callback);
+                for (const auto &entry : state->window)
+                    mark_value(entry);
                 if (state->inner.is_some())
                     mark_iterator(*state->inner);
             }
@@ -1964,7 +1974,7 @@ class Heap {
         return Ok(data.as_RegExp().value->flags().contains(code_unit));
     }
     auto regexp_search(ObjectId id, const JsString &input, usize start = usize(),
-                       rstd::uint64_t max_steps = 100000) const
+                       rstd::uint64_t max_steps = 100000, usize max_states = usize(4096)) const
         -> Result<Option<regexp::Match>, RegExpSearchError> {
         auto resolved = storage_.get()->resolve(id);
         if (resolved.is_err())
@@ -1972,7 +1982,7 @@ class Heap {
         const auto &data = resolved.unwrap()->data;
         if (!data.is_RegExp())
             return Err(RegExpSearchError::Storage(HeapError::NotRegExp));
-        auto match = regexp::search(*data.as_RegExp().value, input, start, max_steps);
+        auto match = regexp::search(*data.as_RegExp().value, input, start, max_steps, max_states);
         if (match.is_err())
             return Err(RegExpSearchError::Match(match.unwrap_err()));
         return Ok(match.unwrap());
@@ -3508,6 +3518,8 @@ class Heap {
         -> Result<rstd::empty, HeapError> {
         rstd_try(validate_iterator_record(state.outer));
         rstd_try(storage_.get()->validate(state.callback));
+        for (const auto &entry : state.window)
+            rstd_try(storage_.get()->validate(entry));
         if (state.inner.is_some())
             rstd_try(validate_iterator_record(*state.inner));
         return Ok(rstd::empty{});

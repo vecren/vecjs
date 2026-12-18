@@ -175,7 +175,9 @@ auto builtin_exec(Context &context, Value receiver, const JsString &input, Span 
     bool indices = heap.regexp_has_flag(id, 'd').unwrap();
     if (!global && !sticky)
         last_index = 0;
-    auto matched = heap.regexp_search(id, input, usize(static_cast<rstd::uint64_t>(last_index)));
+    const auto &limits = context.run_options();
+    auto matched = heap.regexp_search(id, input, usize(static_cast<rstd::uint64_t>(last_index)),
+                                      limits.max_regexp_steps, limits.max_regexp_states);
     if (matched.is_err()) {
         auto failure = matched.unwrap_err();
         if (failure.is_Match()) {

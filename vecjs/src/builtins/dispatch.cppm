@@ -37,11 +37,30 @@ export import :builtins.promise;
 export import :builtins.array.iterator.async;
 import :builtins.error;
 import :core.value.number;
+import :core.unicode.query;
 import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace vecjs::builtins {
+inline auto native_source_name(const JsString &name) -> bool {
+    usize index{};
+    if (name.length() > usize(4)) {
+        auto prefix = name.substring(usize(), usize(4));
+        if (prefix == text("get "_str) || prefix == text("set "_str))
+            index = usize(4);
+    }
+    if (index == name.length() || !unicode::identifier_start(name.code_point_at(index)))
+        return false;
+    while (index < name.length()) {
+        auto point = name.code_point_at(index);
+        if (!unicode::identifier_continue(point))
+            return false;
+        index += usize(point > 0xffff ? 2 : 1);
+    }
+    return true;
+}
+
 inline auto numeric_builtin(NativeFunction function) -> Option<NumericBuiltin> {
     return math::handles(function) ? math::numeric_builtin(function) : None<NumericBuiltin>();
 }
@@ -517,6 +536,8 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
         auto name = target.is_Native() ? target.as_Native().initial_name
                     : target.is_Host() ? target.as_Host().code.name()
                                        : JsString{};
+        if (!native_source_name(name))
+            return normal(Value::String(text("function () { [native code] }"_str)));
         return normal(Value::String(
             text("function "_str).concat(name).concat(text("() { [native code] }"_str))));
     }

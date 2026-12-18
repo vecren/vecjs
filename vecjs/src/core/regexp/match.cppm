@@ -47,6 +47,7 @@ class Matcher {
     usize length_;
     rstd::uint64_t steps_{};
     rstd::uint64_t limit_;
+    usize max_states_;
 
     auto offset(usize position) const -> usize {
         return position == input_.len() ? length_ : input_[position].begin;
@@ -243,7 +244,7 @@ class Matcher {
         return Ok(rstd::empty{});
     }
     auto branch(Vec<Thread> &alternatives, Thread thread) -> Result<rstd::empty, MatchError> {
-        if (alternatives.len() >= usize(4096))
+        if (alternatives.len() >= max_states_)
             return Err(MatchError::Limit);
         alternatives.push(rstd::move(thread));
         return Ok(rstd::empty{});
@@ -252,7 +253,7 @@ class Matcher {
         -> Result<rstd::empty, MatchError> {
         if (count == ~0u)
             return Err(MatchError::Limit);
-        if (thread.pending.len() + usize(2) > usize(4096))
+        if (thread.pending.len() + usize(2) > max_states_)
             return Err(MatchError::Limit);
         for (unsigned capture = node.first_capture; capture <= node.last_capture; ++capture)
             thread.captures[usize(capture - 1)] = None<Span>();
@@ -438,7 +439,7 @@ class Matcher {
                 }
                 }
             }
-            if (current.pending.len() > usize(4096))
+            if (current.pending.len() > max_states_)
                 return Err(MatchError::Limit);
             if (!matched) {
                 if (alternatives.is_empty())
@@ -536,9 +537,9 @@ class Matcher {
     }
 
   public:
-    Matcher(const Program &program, const JsString &input, rstd::uint64_t limit)
+    Matcher(const Program &program, const JsString &input, rstd::uint64_t limit, usize max_states)
         : program_(program), input_(decode_code_points(input, program.flags())),
-          length_(input.length()), limit_(limit) {}
+          length_(input.length()), limit_(limit), max_states_(max_states) {}
     auto search(usize start) -> Result<Option<Match>, MatchError> {
         if (start > length_)
             return Ok(None<Match>());
@@ -577,7 +578,8 @@ class Matcher {
 
 export namespace vecjs::regexp {
 auto search(const Program &program, const JsString &input, usize start = usize(),
-            rstd::uint64_t max_steps = 100000) -> Result<Option<Match>, MatchError> {
-    return Matcher(program, input, max_steps).search(start);
+            rstd::uint64_t max_steps = 100000, usize max_states = usize(4096))
+    -> Result<Option<Match>, MatchError> {
+    return Matcher(program, input, max_steps, max_states).search(start);
 }
 } // namespace vecjs::regexp

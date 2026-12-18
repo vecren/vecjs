@@ -51,6 +51,9 @@ struct RunOptions {
     bool optimize_bytecode{true};
     // Disable when creating closures to let the host inspect uncaptured bindings.
     bool compact_closures{true};
+    rstd::uint64_t max_regexp_steps{100000};
+    usize max_regexp_states{4096};
+    usize max_json_nodes{1000000};
 };
 struct BytecodeStats {
     rstd::uint64_t compiled{};
@@ -69,6 +72,8 @@ struct AgentOptions {
     usize max_host_tasks{256};
     // Bytes from the outermost entry, excluding the host's own stack. Zero disables the quota.
     rstd::size_t native_stack_quota{};
+    // Optional headroom to unwind a JS RangeError before the hard host quota.
+    rstd::size_t stack_unwind_reserve{};
 };
 
 class InvocationError {
@@ -415,12 +420,18 @@ class Runtime {
                 runtime.stack_base_ = 0;
         }
     };
-    auto stack_exhausted() const -> bool {
+    auto stack_exhausted(rstd::size_t reserve = 0) const -> bool {
         if (!stack_base_)
             return false;
         const auto here = stack_position();
         const auto used = here < stack_base_ ? stack_base_ - here : here - stack_base_;
-        return used >= agent_.native_stack_quota;
+        return used >= agent_.native_stack_quota || reserve >= agent_.native_stack_quota - used;
+    }
+    auto call_stack_full() const -> bool {
+        return agent_.stack_unwind_reserve && stack_exhausted(agent_.stack_unwind_reserve);
+    }
+    auto call_stack_error() -> Completion {
+        return range_error("maximum call stack size exceeded"_str);
     }
     void set_depth(unsigned depth) {
         if ((depth >= options_.max_depth) != (depth_ >= options_.max_depth)) [[unlikely]] {
@@ -1292,6 +1303,7 @@ class Runtime {
     }
     struct OperationContext {
         Runtime &runtime;
+        auto run_options() const -> const RunOptions & { return runtime.options_; }
         auto realm_id() const -> RealmId { return runtime.realm().identity(); }
         auto random() -> double {
             auto hasher = runtime.random_state_.build_hasher();
@@ -2829,6 +2841,8 @@ class Runtime {
     auto run_prepared_call(const FunctionCode &code, PreparedFrame &frame)
         -> Result<bool, Diagnostic> {
         const auto target_realm = code.realm.is_some() ? *code.realm : realm_id();
+        if (call_stack_full()) [[unlikely]]
+            return Ok(finish_bytecode_call(frame.window.callee, call_stack_error()));
         rstd_try(check_bytecode_call(target_realm, frame.window.span));
         DepthGuard depth(*this);
         if (frame.call.body->needs_function_environment())
@@ -2880,6 +2894,8 @@ class Runtime {
     }
     auto call_linked_function(const BytecodeCall &window) -> Result<bool, Diagnostic> {
         // The caller owns the code and argument window throughout synchronous re-entry.
+        if (call_stack_full()) [[unlikely]]
+            return Ok(finish_bytecode_call(window.callee, call_stack_error()));
         const auto &link = *window.link;
         PreparedFrame frame{link.call, window, link.target};
         {
@@ -2941,6 +2957,8 @@ class Runtime {
     }
     auto invoke_view(CallView request, Value new_target, CallTarget *prepared_target)
         -> Result<Completion, Diagnostic> {
+        if (call_stack_full()) [[unlikely]]
+            return Ok(call_stack_error());
         Option<CallRequest> owned;
         // The argument range stays live until the call returns or ownership transfers.
         auto roots = heap_.retain_active(request);

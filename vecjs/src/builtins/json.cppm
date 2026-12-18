@@ -424,7 +424,8 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
     auto text_value = rstd_try(coercion::to_string(context, input.value(), span));
     if (text_value.abrupt())
         return Ok(rstd::move(text_value));
-    auto parsed = vecjs::json::parse_text(text_value.value()->as_String().value);
+    auto parsed = vecjs::json::parse_text(text_value.value()->as_String().value,
+                                          context.run_options().max_json_nodes);
     if (parsed.is_err()) {
         if (parsed.unwrap_err().kind == vecjs::json::ErrorKind::Limit)
             return Err(

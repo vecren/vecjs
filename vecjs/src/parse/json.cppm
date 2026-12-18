@@ -44,6 +44,7 @@ class Parser {
     rstd::json::Reader reader_;
     unsigned depth_{};
     Document document_;
+    usize max_nodes_;
 
     auto error(ErrorKind kind = ErrorKind::Invalid) const -> Error {
         return {kind, reader_.position()};
@@ -55,7 +56,7 @@ class Parser {
         });
     }
     auto add(Node node) -> Result<usize, Error> {
-        if (document_.nodes_.len() >= usize(1000000))
+        if (document_.nodes_.len() >= max_nodes_)
             return Err(error(ErrorKind::Limit));
         auto index = document_.nodes_.len();
         document_.nodes_.push(rstd::move(node));
@@ -118,7 +119,8 @@ class Parser {
     }
 
   public:
-    explicit Parser(const JsString &source) : reader_(source.units(), {.max_depth = usize(1025)}) {}
+    Parser(const JsString &source, usize max_nodes)
+        : reader_(source.units(), {.max_depth = usize(1025)}), max_nodes_(max_nodes) {}
     auto parse() -> Result<Document, Error> {
         auto root = rstd_try(value());
         rstd_try(read(reader_.finish()));
@@ -129,7 +131,7 @@ class Parser {
 } // namespace vecjs::json
 
 export namespace vecjs::json {
-auto parse_text(const JsString &source) -> Result<Document, Error> {
-    return Parser(source).parse();
+auto parse_text(const JsString &source, usize max_nodes = usize(1000000)) -> Result<Document, Error> {
+    return Parser(source, max_nodes).parse();
 }
 } // namespace vecjs::json

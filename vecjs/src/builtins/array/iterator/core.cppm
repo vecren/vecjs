@@ -74,6 +74,35 @@ auto resume(Context &context, Value receiver, bool returning, Span span)
         guard.yield(state.take().unwrap());
         return result(context, rstd::move(value), false);
     };
+    if (state->kind == IteratorHelperKind::Chunks || state->kind == IteratorHelperKind::Windows) {
+        auto group = heap.make_array(0, Some(context.intrinsics().array_prototype)).unwrap();
+        auto previous = rstd::move(state->window);
+        rstd::uint64_t count = 0;
+        auto append = [&](Value item) {
+            (void)heap
+                .define_data_property(group.value().as_Object().id,
+                                      {number::to_string(static_cast<double>(count)), item})
+                .unwrap();
+            if (state->kind == IteratorHelperKind::Windows && count != 0)
+                state->window.push(rstd::move(item));
+            ++count;
+        };
+        for (const auto &item : previous)
+            append(item);
+        while (count < state->remaining) {
+            rstd_try(context.tick(span));
+            auto next = rstd_try(iteration::step_value(context, outer, span));
+            if (next.abrupt())
+                return Ok(rstd::move(next));
+            if (next.value().is_none()) {
+                if (count && previous.is_empty() && state->allow_partial)
+                    return result(context, group.value(), false);
+                return result(context, Value{}, true);
+            }
+            append(*next.value());
+        }
+        return yield(group.value());
+    }
     for (;;) {
         rstd_try(context.tick(span));
         if (state->kind == IteratorHelperKind::FlatMap && inner.is_some()) {
@@ -208,6 +237,44 @@ auto consume(Context &context, NativeFunction function, iteration::Record &recor
     }
 }
 template <class Context>
+auto consume_values(Context &context, NativeFunction function, iteration::Record &record,
+                    Value search, double skip, const JsString &separator, Span span)
+    -> Result<Completion, Diagnostic> {
+    bool includes = function == NativeFunction::IteratorIncludes;
+    Vec<u16> output;
+    bool first = true;
+    for (;;) {
+        rstd_try(context.tick(span));
+        auto next = rstd_try(iteration::step_value(context, record, span));
+        if (next.abrupt())
+            return Ok(rstd::move(next));
+        if (next.value().is_none()) {
+            if (includes)
+                return normal(Value::Boolean(false));
+            return normal(Value::String(JsString::from_units(rstd::move(output))));
+        }
+        if (includes) {
+            if (skip > 0)
+                --skip;
+            else if (same_value_zero(search, *next.value()))
+                return iteration::close(context, record, Completion::normal(Value::Boolean(true)),
+                                        span);
+            continue;
+        }
+        if (!first)
+            output.extend_from_slice(separator.units());
+        first = false;
+        if (!next.value()->is_Null() && !next.value()->is_Undefined()) {
+            auto value = context.heap().root(*next.value()).unwrap();
+            auto part = rstd_try(coercion::to_string(context, value.value(), span));
+            if (part.abrupt())
+                return iteration::close(context, record, rstd::move(part), span);
+            output.extend_from_slice(part.value()->as_String().value.units());
+        }
+    }
+}
+
+template <class Context>
 auto invoke(Context &context, NativeFunction function, Value receiver, slice<Value> args, Span span)
     -> Result<Completion, Diagnostic> {
     auto &heap = context.heap();
@@ -256,7 +323,48 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     auto initial_root = heap.root(argument(args, 1)).unwrap();
     auto temporary = iteration::retain(heap, {receiver, Value{}, false}).unwrap();
     double limit = 0;
-    if (function == NativeFunction::IteratorTake || function == NativeFunction::IteratorDrop) {
+    bool partial = function == NativeFunction::IteratorChunks;
+    JsString separator;
+    if (function == NativeFunction::IteratorChunks || function == NativeFunction::IteratorWindows) {
+        if (!callback.is_Number() || !f64(callback.as_Number().value).is_finite() ||
+            number::to_integer(callback.as_Number().value) != callback.as_Number().value)
+            return iteration::close(context, temporary,
+                                    context.type_error("expected an integer size"_str), span);
+        limit = callback.as_Number().value;
+        if (limit < 1 || limit > 0xffffffffu)
+            return iteration::close(context, temporary,
+                                    context.range_error("invalid iterator size"_str), span);
+        auto mode = initial_root.value();
+        if (!partial && !mode.is_Undefined()) {
+            partial = mode.is_String() && mode.as_String().value == text("allow-partial"_str);
+            if (!partial && (!mode.is_String() || mode.as_String().value != text("only-full"_str)))
+                return iteration::close(context, temporary,
+                                        context.type_error("invalid window mode"_str), span);
+        }
+    } else if (function == NativeFunction::IteratorIncludes) {
+        auto skip = initial_root.value();
+        if (!skip.is_Undefined()) {
+            if (!skip.is_Number() ||
+                number::to_integer(skip.as_Number().value) != skip.as_Number().value)
+                return iteration::close(context, temporary,
+                                        context.type_error("expected an integer skip count"_str),
+                                        span);
+            limit = skip.as_Number().value;
+            if (limit < 0 || (f64(limit).is_finite() && limit > 9007199254740991.0))
+                return iteration::close(context, temporary,
+                                        context.range_error("invalid skip count"_str), span);
+        }
+    } else if (function == NativeFunction::IteratorJoin) {
+        if (callback.is_Undefined())
+            separator = text(","_str);
+        else {
+            auto converted = rstd_try(coercion::to_string(context, callback, span));
+            if (converted.abrupt())
+                return iteration::close(context, temporary, rstd::move(converted), span);
+            separator = converted.value()->as_String().value;
+        }
+    } else if (function == NativeFunction::IteratorTake ||
+               function == NativeFunction::IteratorDrop) {
         auto number = rstd_try(coercion::to_number(context, callback, span));
         if (number.abrupt())
             return iteration::close(context, temporary, rstd::move(number), span);
@@ -272,13 +380,17 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     if (acquired.is_Abrupt())
         return Ok(rstd::move(acquired.as_Abrupt().completion));
     auto &record = acquired.as_Iterator().record;
+    if (function == NativeFunction::IteratorIncludes || function == NativeFunction::IteratorJoin)
+        return consume_values(context, function, record, callback, limit, separator, span);
     if (function >= NativeFunction::IteratorReduce)
         return consume(context, function, record, callback, args, span);
-    auto kind = function == NativeFunction::IteratorMap      ? IteratorHelperKind::Map
-                : function == NativeFunction::IteratorFilter ? IteratorHelperKind::Filter
-                : function == NativeFunction::IteratorTake   ? IteratorHelperKind::Take
-                : function == NativeFunction::IteratorDrop   ? IteratorHelperKind::Drop
-                                                             : IteratorHelperKind::FlatMap;
+    auto kind = function == NativeFunction::IteratorMap       ? IteratorHelperKind::Map
+                : function == NativeFunction::IteratorFilter  ? IteratorHelperKind::Filter
+                : function == NativeFunction::IteratorTake    ? IteratorHelperKind::Take
+                : function == NativeFunction::IteratorDrop    ? IteratorHelperKind::Drop
+                : function == NativeFunction::IteratorChunks  ? IteratorHelperKind::Chunks
+                : function == NativeFunction::IteratorWindows ? IteratorHelperKind::Windows
+                                                              : IteratorHelperKind::FlatMap;
     IteratorHelperSnapshot state{
         kind,
         iteration::store(record),
@@ -288,6 +400,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         false,
         None(),
         false};
+    state.allow_partial = partial;
     state.unlimited = limit >= 0x1p64;
     state.remaining = state.unlimited ? 0 : static_cast<rstd::uint64_t>(limit);
     return normal(heap.make_iterator_helper(rstd::move(state), intrinsics.iterator_helper_prototype)
@@ -319,6 +432,10 @@ template <class Context> void initialize(Context &context) {
                               {NativeFunction::IteratorTake, "take"_str, 1},
                               {NativeFunction::IteratorDrop, "drop"_str, 1},
                               {NativeFunction::IteratorFlatMap, "flatMap"_str, 1},
+                              {NativeFunction::IteratorChunks, "chunks"_str, 1},
+                              {NativeFunction::IteratorWindows, "windows"_str, 1},
+                              {NativeFunction::IteratorIncludes, "includes"_str, 1},
+                              {NativeFunction::IteratorJoin, "join"_str, 1},
                               {NativeFunction::IteratorReduce, "reduce"_str, 1},
                               {NativeFunction::IteratorToArray, "toArray"_str, 0},
                               {NativeFunction::IteratorForEach, "forEach"_str, 1},
