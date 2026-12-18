@@ -6352,8 +6352,8 @@ class Runtime {
         return Ok(id);
     }
     auto has_host_tasks() const -> bool { return !host_tasks_.is_empty() || !pending_imports_.is_empty(); }
-    auto make_host_bytes(slice<u8> bytes) -> Result<Root, HeapError> {
-        auto buffer = rstd_try(heap_.make_array_buffer(bytes.len(), None<usize>(),
+    auto make_host_bytes(slice<u8> bytes, Option<usize> maximum = None()) -> Result<Root, HeapError> {
+        auto buffer = rstd_try(heap_.make_array_buffer(bytes.len(), maximum,
                                                        Some(id(realm().array_buffer_prototype()))));
         for (usize i{}; i < bytes.len(); ++i)
             heap_.write_array_buffer(buffer.value().as_Object().id, i, bytes[i]).unwrap();
