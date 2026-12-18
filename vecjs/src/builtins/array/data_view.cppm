@@ -131,12 +131,14 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         function == NativeFunction::DataViewByteOffsetGet) {
         auto current = heap.data_view_bounds(receiver.as_Object().id).unwrap().unwrap();
         if (current.out_of_bounds)
-            return Ok(context.type_error("DataView is out of bounds"_str));
+            return normal(Value::Number(0));
         auto value = function == NativeFunction::DataViewByteLengthGet ? current.byte_length
                                                                        : current.byte_offset;
         return normal(Value::Number(double(value.to_primitive())));
     }
     auto spec = method_spec(function);
+    if (spec.write && heap.is_immutable(view->buffer))
+        return Ok(context.type_error("immutable DataView buffer"_str));
     auto position = rstd_try(coercion::to_index(context, argument(args, 0), span));
     if (position.abrupt())
         return Ok(rstd::move(position));

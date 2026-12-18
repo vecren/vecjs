@@ -159,6 +159,36 @@ inline auto decode_into(slice<u16> input, bool component, auto &out) -> Result<r
 }
 } // namespace vecjs::uri
 export namespace vecjs::uri {
+inline auto unescape(const JsString &text) -> JsString {
+    static constexpr HexDigits digits{};
+    const auto input = text.units();
+    Vec<u16> output;
+    output.reserve(input.len());
+    for (usize i{}; i < input.len();) {
+        auto unit = input[i++];
+        if (unit == u16('%') && i < input.len()) {
+            const bool wide = input[i] == u16('u');
+            auto start = i + usize(wide ? 1 : 0);
+            const auto count = usize(wide ? 4 : 2);
+            if (input.len() - start >= count) {
+                unsigned value{};
+                usize n{};
+                for (; n < count; ++n) {
+                    const auto c = input[start + n].to_primitive();
+                    if (c >= 128 || digits.values[c] >= 16)
+                        break;
+                    value = (value << 4) | digits.values[c];
+                }
+                if (n == count) {
+                    unit = u16(static_cast<rstd::uint16_t>(value));
+                    i = start + count;
+                }
+            }
+        }
+        output.push(rstd::move(unit));
+    }
+    return JsString::from_units(rstd::move(output));
+}
 inline auto decode(const JsString &text, bool component) -> Result<JsString, Error> {
     const auto input = text.units();
     return JsString::from_bounded_units<Error>(

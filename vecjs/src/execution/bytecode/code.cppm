@@ -62,6 +62,8 @@ enum class Op {
     IteratorStep,
     IteratorValue,
     IteratorClose,
+    AddResource,
+    DisposeResources,
     EnterScope,
     EnterCatch,
     EnterWith,
@@ -304,6 +306,8 @@ constexpr InstructionInfo instruction_info[] = {
     {"IteratorStep"_str, Operand::IteratorStep, usize(0), usize(0), InstructionInfo::Flow::Branch},
     {"IteratorValue"_str, Operand::IteratorSlot, usize(0), usize(1)},
     {"IteratorClose"_str, Operand::IteratorSlot, usize(0), usize(0)},
+    {"AddResource"_str, Operand::Slot, usize(1), usize(1)},
+    {"DisposeResources"_str, Operand::Slot, usize(0), usize(0)},
     {"EnterScope"_str, Operand::Scope, usize(0), usize(0)},
     {"EnterCatch"_str, Operand::Pattern, usize(0), usize(0)},
     {"EnterWith"_str, Operand::None, usize(1), usize(0)},
@@ -315,7 +319,8 @@ constexpr InstructionInfo instruction_info[] = {
     {"DynamicImport"_str, Operand::None, usize(2), usize(1)},
     {"InitializeName"_str, Operand::NameConstant, usize(1), usize(0)},
     {"CopyBlockFunction"_str, Operand::NameConstant, usize(0), usize(0)},
-    {"ThrowInvalidAssignment"_str, Operand::None, usize(0), usize(0), InstructionInfo::Flow::Abrupt},
+    {"ThrowInvalidAssignment"_str, Operand::None, usize(0), usize(0),
+     InstructionInfo::Flow::Abrupt},
     {"CreatePropertyClosure"_str, Operand::Closure, usize(1), usize(2)},
     {"BeginArguments"_str, Operand::None, usize(0), usize(0)},
     {"AppendArgument"_str, Operand::None, usize(1), usize(0)},
@@ -522,14 +527,16 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
                       usize iterator_slots, const Script *script) -> bool {
     auto info = instruction_info[static_cast<unsigned>(instruction.op)];
     auto operand = instruction.operand;
+    if (instruction.op == Op::DynamicImport)
+        return operand == usize() && instruction.flags <= static_cast<unsigned>(ImportPhase::Defer);
     if (info.operand != Operand::UpdateSlot && info.operand != Operand::UpdateReference &&
         info.operand != Operand::LeaveTarget && info.operand != Operand::IteratorStep &&
         info.operand != Operand::ArgumentCount && instruction.op != Op::CreateClosure &&
         instruction.op != Op::CreateClass && instruction.op != Op::IteratorOpen &&
         instruction.op != Op::BindPattern && instruction.op != Op::EnterScope &&
         instruction.op != Op::LoadName && instruction.op != Op::LoadBinding &&
-        instruction.op != Op::CopyBlockFunction &&
-        instruction.flags != 0)
+        instruction.op != Op::AddResource && instruction.op != Op::DisposeResources &&
+        instruction.op != Op::CopyBlockFunction && instruction.flags != 0)
         return false;
     switch (info.operand) {
     case Operand::None:
@@ -549,6 +556,10 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
     case Operand::ArrayLength:
         return operand <= usize(u32::MAX.to_primitive());
     case Operand::Slot:
+        if (instruction.op == Op::AddResource || instruction.op == Op::DisposeResources)
+            return operand < slots.len() && slots[operand].kind == SlotKind::Var &&
+                   (instruction.flags <= 1 ||
+                    (instruction.op == Op::AddResource && instruction.flags == 3));
         return operand < slots.len() && (instruction.op != Op::LoadParameterBinding ||
                                          slots[operand].kind == SlotKind::Parameter);
     case Operand::LexicalSlot:
@@ -856,6 +867,8 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             }
         }
         if ((instruction.op == Op::Await && !can_await) ||
+            ((instruction.op == Op::AddResource || instruction.op == Op::DisposeResources) &&
+             instruction.flags != 0 && !can_await) ||
             (instruction.op == Op::IteratorOpen &&
              instruction.flags == static_cast<unsigned>(IterationMode::Async) && !can_await) ||
             ((instruction.op == Op::Yield || instruction.op == Op::YieldStar) && !can_yield) ||
@@ -867,6 +880,8 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
             if (!region || region->finally_end != pc + usize(1))
                 return Err(invalid(source, instruction.span, "EndFinally outside its region"_str));
         }
+        if (instruction.op == Op::DisposeResources && !table.cleanup(pc))
+            return Err(invalid(source, instruction.span, "DisposeResources outside cleanup"_str));
         if (instruction.op == Op::IteratorClose && !table.cleanup(pc))
             return Err(invalid(source, instruction.span, "IteratorClose outside cleanup"_str));
         if (instruction.op == Op::TailCall && table.covering(pc).is_some())
@@ -1223,7 +1238,7 @@ struct ScopeSlots {
         if (!scope.functions.is_empty())
             return false;
         for (const auto &decl : scope.lexical_names)
-            if (decl.kind != DeclarationKind::Let && decl.kind != DeclarationKind::Const)
+            if (decl.kind != DeclarationKind::Let && !is_const_binding(decl.kind))
                 return false;
         return true;
     }

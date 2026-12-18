@@ -48,6 +48,10 @@ enum class PrototypeIntrinsic {
     TypeError,
     URIError,
     AggregateError,
+    SuppressedError,
+    DisposableStack,
+    AsyncDisposableStack,
+    ShadowRealm,
     Int8Array,
     Uint8Array,
     Uint8ClampedArray,
@@ -97,7 +101,7 @@ struct Intrinsics {
     ObjectId iterator_constructor;
     ObjectId promise_constructor;
     ObjectId promise_prototype;
-    ObjectId error_prototypes[8];
+    ObjectId error_prototypes[9];
     ObjectId async_from_sync_prototype;
     ObjectId map_prototype;
     ObjectId map_iterator_prototype;
@@ -110,6 +114,10 @@ struct Intrinsics {
     ObjectId regexp_prototype;
     ObjectId regexp_constructor;
     ObjectId array_constructor;
+    ObjectId disposable_prototype;
+    ObjectId async_disposable_prototype;
+    ObjectId async_iterator_prototype;
+    ObjectId shadow_realm_prototype;
 };
 inline auto text(ref<str> value) -> JsString { return JsString::from_utf8(value); }
 inline auto normal(Value value) -> Result<Completion, Diagnostic> {
@@ -133,10 +141,65 @@ auto define(Context &context, ObjectId object, const PropertyKey &key,
     return normal(Value::Object(object));
 }
 template <class Context>
+auto set_ignoring_prototype(Context &context, Value receiver, PropertyKey key, Value value,
+                            Span span) -> Result<Completion, Diagnostic> {
+    auto queried = rstd_try(context.own_property(receiver, key, span));
+    if (queried.is_Abrupt())
+        return Ok(rstd::move(queried.as_Abrupt().value));
+    const auto &own = queried.as_Property().value;
+    auto written = own.is_none() ? rstd_try(define(context, receiver.as_Object().id, key,
+                                                   {.value = Some(Value(value)),
+                                                    .writable = Some(true),
+                                                    .enumerable = Some(true),
+                                                    .configurable = Some(true)},
+                                                   span))
+                                 : rstd_try(context.set(receiver, key, Value(value), span));
+    if (written.abrupt())
+        return Ok(rstd::move(written));
+    return normal(Value{});
+}
+template <class Context>
 void method(Context &context, ObjectId owner, NativeFunction function, ref<str> name,
             unsigned length) {
     auto value = context.make_function(function, name, length);
     data(context.heap(), owner, name, value.value());
+}
+template <class Context>
+auto copy_name_and_length(Context &context, Value destination, Value receiver, ref<str> prefix,
+                          usize offset, Span span) -> Result<Completion, Diagnostic> {
+    auto &heap = context.heap();
+    double length = 0;
+    auto own_length = rstd_try(context.own_property(receiver, text("length"_str), span));
+    if (own_length.is_Abrupt())
+        return Ok(rstd::move(own_length.as_Abrupt().value));
+    if (own_length.as_Property().value.is_some()) {
+        auto value = rstd_try(context.get(receiver, text("length"_str), span));
+        if (value.abrupt())
+            return Ok(rstd::move(value));
+        if (value.value()->is_Number()) {
+            auto target_length = f64(value.value()->as_Number().value);
+            if (!target_length.is_nan() && target_length > f64()) {
+                length = target_length.trunc().to_primitive() -
+                         static_cast<double>(offset.to_primitive());
+                if (length < 0)
+                    length = 0;
+            }
+        }
+    }
+    (void)heap
+        .define_data_property(destination.as_Object().id,
+                              {text("length"_str), Value::Number(length), false, false, true})
+        .unwrap();
+    auto name = rstd_try(context.get(receiver, text("name"_str), span));
+    if (name.abrupt())
+        return Ok(rstd::move(name));
+    auto suffix = name.value()->is_String() ? name.value()->as_String().value : JsString{};
+    (void)heap
+        .define_data_property(
+            destination.as_Object().id,
+            {text("name"_str), Value::String(text(prefix).concat(suffix)), false, false, true})
+        .unwrap();
+    return normal(destination);
 }
 template <class Context>
 auto prototype_from_constructor(Context &context, Value target, PrototypeIntrinsic fallback,

@@ -77,6 +77,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     if (snapshot.is_none())
         return Ok(context.type_error("incompatible ArrayBuffer receiver"_str));
     switch (function) {
+    case NativeFunction::ArrayBufferImmutableGet:
+        return normal(Value::Boolean(heap.is_immutable(id)));
     case NativeFunction::ArrayBufferByteLengthGet:
         return normal(Value::Number(double(snapshot->byte_length.to_primitive())));
     case NativeFunction::ArrayBufferDetachedGet:
@@ -102,6 +104,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         (void)heap.resize_array_buffer(id, requested).unwrap();
         return normal(Value{});
     }
+    case NativeFunction::ArrayBufferTransferToImmutable:
     case NativeFunction::ArrayBufferTransfer:
     case NativeFunction::ArrayBufferTransferToFixedLength: {
         auto requested = snapshot->byte_length;
@@ -115,6 +118,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         if (snapshot->detached)
             return Ok(context.type_error("ArrayBuffer is detached"_str));
         Option<usize> maximum;
+        if (heap.is_immutable(id))
+            return Ok(context.type_error("immutable ArrayBuffer"_str));
         if (function == NativeFunction::ArrayBufferTransfer && snapshot->resizable) {
             maximum = Some(snapshot->max_byte_length);
             if (requested > *maximum)
@@ -128,9 +133,12 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         auto count = requested < snapshot->byte_length ? requested : snapshot->byte_length;
         (void)heap.copy_array_buffer(id, output.value().as_Object().id, usize(), usize(), count)
             .unwrap();
+        if (function == NativeFunction::ArrayBufferTransferToImmutable)
+            (void)heap.make_immutable(output.value().as_Object().id).unwrap();
         (void)heap.detach_array_buffer(id).unwrap();
         return normal(output.value());
     }
+    case NativeFunction::ArrayBufferSliceToImmutable:
     case NativeFunction::ArrayBufferSlice: {
         if (snapshot->detached)
             return Ok(context.type_error("ArrayBuffer is detached"_str));
@@ -155,6 +163,21 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         auto count = last > double(first.to_primitive())
                          ? usize(last - double(first.to_primitive()))
                          : usize();
+        if (function == NativeFunction::ArrayBufferSliceToImmutable) {
+            snapshot = heap.array_buffer_snapshot(id).unwrap();
+            if (snapshot->detached)
+                return Ok(context.type_error("ArrayBuffer is detached"_str));
+            if (snapshot->byte_length < usize(last))
+                return Ok(context.range_error("ArrayBuffer shrank during slice"_str));
+            auto result =
+                heap.make_array_buffer(count, None(), Some(intrinsics.array_buffer_prototype))
+                    .unwrap();
+            auto target = result.value().as_Object().id;
+            if (count > usize())
+                (void)heap.copy_array_buffer(id, target, first, usize(), count).unwrap();
+            (void)heap.make_immutable(target).unwrap();
+            return normal(result.value());
+        }
         auto constructor = rstd_try(species_constructor(
             context, retained.value(), Value::Object(intrinsics.array_buffer_constructor), span));
         if (constructor.abrupt())
@@ -170,8 +193,9 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
             return Ok(context.type_error("ArrayBuffer species returned an invalid value"_str));
         auto result = heap.root(*made.value()).unwrap();
         auto target = heap.array_buffer_snapshot(result.value().as_Object().id).unwrap();
-        if (target.is_none() || target->detached || same_value(result.value(), retained.value()) ||
-            target->byte_length < count)
+        if (target.is_none() || target->detached ||
+            heap.is_immutable(result.value().as_Object().id) ||
+            same_value(result.value(), retained.value()) || target->byte_length < count)
             return Ok(context.type_error("ArrayBuffer species returned an invalid buffer"_str));
         snapshot = heap.array_buffer_snapshot(id).unwrap();
         if (snapshot->detached)
@@ -200,6 +224,10 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     data(heap, prototype, "constructor"_str, Value::Object(constructor));
     data(heap, global, "ArrayBuffer"_str, Value::Object(constructor));
     method(context, constructor, NativeFunction::ArrayBufferIsView, "isView"_str, 1);
+    method(context, prototype, NativeFunction::ArrayBufferSliceToImmutable, "sliceToImmutable"_str,
+           2);
+    method(context, prototype, NativeFunction::ArrayBufferTransferToImmutable,
+           "transferToImmutable"_str, 0);
     method(context, prototype, NativeFunction::ArrayBufferResize, "resize"_str, 1);
     method(context, prototype, NativeFunction::ArrayBufferSlice, "slice"_str, 2);
     method(context, prototype, NativeFunction::ArrayBufferTransfer, "transfer"_str, 0);
@@ -216,6 +244,8 @@ template <class Context> void initialize(Context &context, ObjectId global) {
              NativeFunction::ArrayBufferSpeciesGet, "get [Symbol.species]"_str);
     accessor(prototype, text("byteLength"_str), NativeFunction::ArrayBufferByteLengthGet,
              "get byteLength"_str);
+    accessor(prototype, text("immutable"_str), NativeFunction::ArrayBufferImmutableGet,
+             "get immutable"_str);
     accessor(prototype, text("detached"_str), NativeFunction::ArrayBufferDetachedGet,
              "get detached"_str);
     accessor(prototype, text("maxByteLength"_str), NativeFunction::ArrayBufferMaxByteLengthGet,

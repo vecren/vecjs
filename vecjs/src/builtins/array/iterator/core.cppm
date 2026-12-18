@@ -525,21 +525,7 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
             function == NativeFunction::IteratorConstructorSet
                 ? PropertyKey(text("constructor"_str))
                 : PropertyKey(context.symbols().well_known(WellKnownSymbol::ToStringTag));
-        auto queried = rstd_try(context.own_property(receiver, key, span));
-        if (queried.is_Abrupt())
-            return Ok(rstd::move(queried.as_Abrupt().value));
-        const auto &own = queried.as_Property().value;
-        auto written = own.is_none()
-                           ? rstd_try(define(context, receiver.as_Object().id, key,
-                                             {.value = Some(argument(args, 0)),
-                                              .writable = Some(true),
-                                              .enumerable = Some(true),
-                                              .configurable = Some(true)},
-                                             span))
-                           : rstd_try(context.set(receiver, key, argument(args, 0), span));
-        if (written.abrupt())
-            return Ok(rstd::move(written));
-        return normal(Value{});
+        return set_ignoring_prototype(context, receiver, key, argument(args, 0), span);
     }
     if (function == NativeFunction::IteratorIdentity)
         return normal(receiver);

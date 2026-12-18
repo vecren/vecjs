@@ -24,7 +24,7 @@ using vecjs::host::display;
 using vecjs::host::file_parse_options;
 using vecjs::host::FileModuleLoader;
 using vecjs::host::ImportHostState;
-using vecjs::host::load_dynamic_import;
+using vecjs::host::load_phase_import;
 using vecjs::host::load_source;
 using vecjs::host::report;
 
@@ -469,7 +469,7 @@ int main(int argc, char **argv) {
     Vec<JsString> attributes;
     attributes.push(JsString::from_utf8("type"_str));
     runtime.set_supported_import_attributes(rstd::move(attributes));
-    runtime.set_import_hook(load_dynamic_import, &imports);
+    runtime.set_phase_import_hook(load_phase_import, &imports);
     Option<Root> result_value, module_evaluation;
     Option<ModuleId> detected;
     if (!module && format == host::EntryFormat::Detect) {

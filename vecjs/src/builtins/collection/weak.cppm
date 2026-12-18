@@ -2,6 +2,7 @@ module;
 #include <rstd/macro.hpp>
 export module vecjs:builtins.collection.weak;
 import :builtins.common;
+import :builtins.collection.upsert;
 import :core.array.iterator.core;
 import rstd;
 using namespace rstd::prelude;
@@ -69,6 +70,9 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     if (!(map ? heap.is_weak_map(receiver) : heap.is_weak_set(receiver)).unwrap())
         return Ok(context.type_error("incompatible weak collection receiver"_str));
     auto id = receiver.as_Object().id;
+    if (function == NativeFunction::WeakMapGetOrInsert ||
+        function == NativeFunction::WeakMapGetOrInsertComputed)
+        return get_or_insert(context, function, receiver, first, argument(args, 1), span);
     if (function == NativeFunction::WeakMapSet || function == NativeFunction::WeakSetAdd) {
         if (!can_be_held_weakly(first))
             return Ok(context.type_error("invalid weak collection key"_str));
@@ -94,6 +98,8 @@ template <class Context> void initialize(Context &context) {
     auto set = intrinsics.weak_set_prototype;
     method(context, map, NativeFunction::WeakMapDelete, "delete"_str, 1);
     method(context, map, NativeFunction::WeakMapGet, "get"_str, 1);
+    method(context, map, NativeFunction::WeakMapGetOrInsert, "getOrInsert"_str, 2);
+    method(context, map, NativeFunction::WeakMapGetOrInsertComputed, "getOrInsertComputed"_str, 2);
     method(context, map, NativeFunction::WeakMapHas, "has"_str, 1);
     method(context, map, NativeFunction::WeakMapSet, "set"_str, 2);
     method(context, set, NativeFunction::WeakSetAdd, "add"_str, 1);

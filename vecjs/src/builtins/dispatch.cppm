@@ -6,6 +6,7 @@ export module vecjs:builtins.dispatch;
 export import :builtins.common;
 export import :execution.interpreter.request;
 import :builtins.array.core;
+export import :builtins.array.from_async;
 import :builtins.global.numeric;
 import :builtins.global.uri;
 import :builtins.json;
@@ -36,6 +37,8 @@ import :builtins.array.iterator.core;
 export import :builtins.promise;
 export import :builtins.array.iterator.async;
 import :builtins.error;
+export import :builtins.resource;
+export import :builtins.shadow_realm;
 import :core.value.number;
 import :core.unicode.query;
 import rstd;
@@ -49,6 +52,15 @@ inline auto native_source_name(const JsString &name) -> bool {
         auto prefix = name.substring(usize(), usize(4));
         if (prefix == text("get "_str) || prefix == text("set "_str))
             index = usize(4);
+    }
+    if (index < name.length() && name.at(index) == u16('[')) {
+        auto property = name.substring(index, name.length());
+        for (unsigned i = 0; i < static_cast<unsigned>(WellKnownSymbol::Count); ++i) {
+            auto symbol = text(symbol_name(static_cast<WellKnownSymbol>(i)));
+            if (property == text("[Symbol."_str).concat(symbol).concat(text("]"_str)))
+                return true;
+        }
+        return false;
     }
     if (index == name.length() || !unicode::identifier_start(name.code_point_at(index)))
         return false;
@@ -374,8 +386,15 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
         return data_view::invoke(context, function, receiver, args, new_target, span);
     if (typed_array::handles(function))
         return typed_array::invoke(context, function, receiver, args, new_target, span);
+    if (function == NativeFunction::ArrayFromAsync)
+        return array_from_async::invoke(context, receiver, args, span);
     if (async_iterator::handles(function))
         return async_iterator::invoke(context, function, receiver, args, span);
+    if (function >= NativeFunction::ShadowRealm &&
+        function <= NativeFunction::ShadowRealmImportValue)
+        return shadow_realm::invoke(context, function, receiver, args, new_target, span);
+    if (resource::handles(function))
+        return resource::invoke(context, function, receiver, args, new_target, span);
     if (error::handles(function))
         return error::invoke(context, function, callee, receiver, args, new_target, span);
     if (promise::handles(function))
@@ -438,6 +457,10 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
     auto first = argument(args, 0), second = argument(args, 1);
     if (function == NativeFunction::Empty)
         return normal(Value{});
+    if (function == NativeFunction::AbstractModuleSource)
+        return Ok(context.type_error("AbstractModuleSource cannot be constructed"_str));
+    if (function == NativeFunction::ModuleSourceTag)
+        return normal(heap.module_source_tag(receiver));
     if (function == NativeFunction::ThrowTypeError)
         return Ok(context.type_error("restricted function property"_str));
     if (function == NativeFunction::Call || function == NativeFunction::Apply) {
@@ -487,39 +510,8 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
                                          ? None()
                                          : Some(ObjectId(prototype.value()->as_Object().id)))
                 .unwrap();
-        double length = 0;
-        auto own_length = rstd_try(context.own_property(receiver, text("length"_str), span));
-        if (own_length.is_Abrupt())
-            return Ok(rstd::move(own_length.as_Abrupt().value));
-        if (own_length.as_Property().value.is_some()) {
-            auto value = rstd_try(context.get(receiver, text("length"_str), span));
-            if (value.abrupt())
-                return Ok(rstd::move(value));
-            if (value.value()->is_Number()) {
-                auto target_length = f64(value.value()->as_Number().value);
-                if (!target_length.is_nan() && target_length > f64()) {
-                    length = target_length.trunc().to_primitive() -
-                             static_cast<double>(bound_args.len().to_primitive());
-                    if (length < 0)
-                        length = 0;
-                }
-            }
-        }
-        (void)heap
-            .define_data_property(bound.value().as_Object().id,
-                                  {text("length"_str), Value::Number(length), false, false, true})
-            .unwrap();
-        auto name = rstd_try(context.get(receiver, text("name"_str), span));
-        if (name.abrupt())
-            return Ok(rstd::move(name));
-        auto suffix = name.value()->is_String() ? name.value()->as_String().value : JsString{};
-        (void)heap
-            .define_data_property(bound.value().as_Object().id,
-                                  {text("name"_str),
-                                   Value::String(text("bound "_str).concat(suffix)), false, false,
-                                   true})
-            .unwrap();
-        return normal(bound.value());
+        return copy_name_and_length(context, bound.value(), receiver, "bound "_str,
+                                    bound_args.len(), span);
     }
     if (function == NativeFunction::FunctionToString) {
         if (!context.is_callable(receiver))
@@ -961,6 +953,8 @@ template <class Context> void initialize(Context &context, ObjectId global) {
                                               false, false, false})
             .unwrap();
     error::initialize(context, global);
+    resource::initialize(context, global);
+    shadow_realm::initialize(context, global);
     struct Method {
         NativeFunction function;
         ref<str> name;

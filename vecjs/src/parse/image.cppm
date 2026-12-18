@@ -12,7 +12,7 @@ namespace vecjs::script_image {
 constexpr unsigned magic = 0x43534a56; // VJSC
 constexpr unsigned version = 1;
 // Bump when table layouts, tags, scope numbering or execution semantics change.
-constexpr unsigned semantics = 2;
+constexpr unsigned semantics = 3;
 
 template <class T> struct Fields;
 template <auto... Pointer> struct Members {
@@ -29,7 +29,8 @@ template <auto... Pointer> struct Members {
         using type = Members<__VA_ARGS__>;                                                         \
     };
 VECJS_SCRIPT_FIELDS(ModuleAttribute, &T::key, &T::value)
-VECJS_SCRIPT_FIELDS(ModuleRequest, &T::specifier, &T::attributes, &T::span, &T::namespace_only)
+VECJS_SCRIPT_FIELDS(ModuleRequest, &T::specifier, &T::attributes, &T::span, &T::namespace_only,
+                    &T::phase)
 VECJS_SCRIPT_FIELDS(ImportEntry, &T::request, &T::kind, &T::import_name, &T::local_name)
 VECJS_SCRIPT_FIELDS(ExportEntry, &T::kind, &T::request, &T::import_name, &T::local_name,
                     &T::export_name, &T::expression)
@@ -52,7 +53,7 @@ VECJS_SCRIPT_FIELDS(ExpressionData::Call_payload, &T::callee, &T::arguments)
 VECJS_SCRIPT_FIELDS(ExpressionData::Template_payload, &T::parts, &T::substitutions)
 VECJS_SCRIPT_FIELDS(ExpressionData::TaggedTemplate_payload, &T::callee, &T::literal)
 VECJS_SCRIPT_FIELDS(ExpressionData::New_payload, &T::callee, &T::arguments)
-VECJS_SCRIPT_FIELDS(ExpressionData::ImportCall_payload, &T::specifier, &T::options)
+VECJS_SCRIPT_FIELDS(ExpressionData::ImportCall_payload, &T::specifier, &T::options, &T::phase)
 VECJS_SCRIPT_FIELDS(ExpressionData::Object_payload, &T::entries, &T::trailing_comma)
 VECJS_SCRIPT_FIELDS(ExpressionData::Array_payload, &T::elements, &T::trailing_comma)
 VECJS_SCRIPT_FIELDS(ExpressionData::Member_payload, &T::base, &T::key)
@@ -134,7 +135,8 @@ template <class T> struct Container<Option<T>> {
 };
 
 constexpr auto last(UnaryOperator) { return UnaryOperator::Delete; }
-constexpr auto last(DeclarationKind) { return DeclarationKind::Import; }
+constexpr auto last(DeclarationKind) { return DeclarationKind::AwaitUsing; }
+constexpr auto last(ImportPhase) { return ImportPhase::Defer; }
 constexpr auto last(ImportNameKind) { return ImportNameKind::Namespace; }
 constexpr auto last(ExportKind) { return ExportKind::DefaultExpression; }
 constexpr auto last(BlockBinding) { return BlockBinding::Script; }

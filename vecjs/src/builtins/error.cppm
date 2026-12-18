@@ -27,20 +27,23 @@ inline auto index(NativeFunction function) -> unsigned {
         return 6;
     case NativeFunction::AggregateError:
         return 7;
+    case NativeFunction::SuppressedError:
+        return 8;
     default:
         rstd::panic("invalid error constructor");
     }
 }
 inline auto prototype_intrinsic(NativeFunction function) -> PrototypeIntrinsic {
     constexpr PrototypeIntrinsic prototypes[] = {
-        PrototypeIntrinsic::Error,       PrototypeIntrinsic::EvalError,
-        PrototypeIntrinsic::RangeError,  PrototypeIntrinsic::ReferenceError,
-        PrototypeIntrinsic::SyntaxError, PrototypeIntrinsic::TypeError,
-        PrototypeIntrinsic::URIError,    PrototypeIntrinsic::AggregateError};
+        PrototypeIntrinsic::Error,          PrototypeIntrinsic::EvalError,
+        PrototypeIntrinsic::RangeError,     PrototypeIntrinsic::ReferenceError,
+        PrototypeIntrinsic::SyntaxError,    PrototypeIntrinsic::TypeError,
+        PrototypeIntrinsic::URIError,       PrototypeIntrinsic::AggregateError,
+        PrototypeIntrinsic::SuppressedError};
     return prototypes[index(function)];
 }
 inline auto handles(NativeFunction function) -> bool {
-    return (function >= NativeFunction::Error && function <= NativeFunction::AggregateError) ||
+    return (function >= NativeFunction::Error && function <= NativeFunction::ErrorSetStack) ||
            function == NativeFunction::ErrorToString;
 }
 template <class Context>
@@ -78,6 +81,20 @@ auto install_cause(Context &context, Value object, Value options, Span span)
 template <class Context>
 auto invoke(Context &context, NativeFunction function, Value callee, Value receiver,
             slice<Value> args, Value new_target, Span span) -> Result<Completion, Diagnostic> {
+    if (function == NativeFunction::ErrorIsError)
+        return normal(Value::Boolean(context.heap().is_error(argument(args, 0))));
+    if (function == NativeFunction::ErrorGetStack || function == NativeFunction::ErrorSetStack) {
+        if (!receiver.is_Object())
+            return Ok(context.type_error("invalid stack receiver"_str));
+        if (function == NativeFunction::ErrorGetStack)
+            return normal(context.heap().error_stack(receiver.as_Object().id));
+        if (!argument(args, 0).is_String())
+            return Ok(context.type_error("stack must be a string"_str));
+        if (receiver.as_Object().id == context.intrinsics().error_prototypes[0])
+            return Ok(context.type_error("cannot assign Error.prototype.stack"_str));
+        return set_ignoring_prototype(context, receiver, text("stack"_str), argument(args, 0),
+                                      span);
+    }
     if (function == NativeFunction::ErrorToString) {
         if (!receiver.is_Object())
             return Ok(context.type_error("error receiver is not an object"_str));
@@ -105,19 +122,28 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
     }
     auto &heap = context.heap();
     bool aggregate = function == NativeFunction::AggregateError;
-    auto message = argument(args, aggregate ? 1 : 0);
+    bool suppressed = function == NativeFunction::SuppressedError;
+    auto message = argument(args, suppressed ? 2 : aggregate ? 1 : 0);
     auto options = argument(args, aggregate ? 2 : 1);
     auto proto = rstd_try(
         prototype_from_constructor(context, new_target.is_Undefined() ? callee : new_target,
                                    prototype_intrinsic(function), span));
     if (proto.abrupt())
         return Ok(rstd::move(proto));
-    auto object = heap.make_error(proto.value()->as_Object().id).unwrap();
+    JsString stack;
+    if constexpr (requires { context.error_stack(span); })
+        stack = context.error_stack(span);
+    auto object = heap.make_error(proto.value()->as_Object().id, rstd::move(stack)).unwrap();
     if (!message.is_Undefined()) {
         auto converted = rstd_try(coercion::to_string(context, message, span));
         if (converted.abrupt())
             return Ok(rstd::move(converted));
         data(heap, object.value().as_Object().id, "message"_str, *converted.value());
+    }
+    if (suppressed) {
+        data(heap, object.value().as_Object().id, "error"_str, argument(args, 0));
+        data(heap, object.value().as_Object().id, "suppressed"_str, argument(args, 1));
+        return normal(object.value());
     }
     auto cause = rstd_try(install_cause(context, object.value(), options, span));
     if (cause.abrupt())
@@ -148,15 +174,17 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     auto &heap = context.heap();
     auto intrinsics = context.intrinsics();
     const NativeFunction functions[] = {
-        NativeFunction::Error,          NativeFunction::EvalError,     NativeFunction::RangeError,
-        NativeFunction::ReferenceError, NativeFunction::SyntaxError,   NativeFunction::TypeError,
-        NativeFunction::URIError,       NativeFunction::AggregateError};
-    const ref<str> names[] = {"Error"_str,          "EvalError"_str,     "RangeError"_str,
-                              "ReferenceError"_str, "SyntaxError"_str,   "TypeError"_str,
-                              "URIError"_str,       "AggregateError"_str};
+        NativeFunction::Error,          NativeFunction::EvalError,
+        NativeFunction::RangeError,     NativeFunction::ReferenceError,
+        NativeFunction::SyntaxError,    NativeFunction::TypeError,
+        NativeFunction::URIError,       NativeFunction::AggregateError,
+        NativeFunction::SuppressedError};
+    const ref<str> names[] = {"Error"_str,          "EvalError"_str,      "RangeError"_str,
+                              "ReferenceError"_str, "SyntaxError"_str,    "TypeError"_str,
+                              "URIError"_str,       "AggregateError"_str, "SuppressedError"_str};
     Option<ObjectId> base;
-    for (unsigned i = 0; i < 8; ++i) {
-        auto value = context.make_function(functions[i], names[i], i == 7 ? 2 : 1);
+    for (unsigned i = 0; i < 9; ++i) {
+        auto value = context.make_function(functions[i], names[i], i == 8 ? 3 : i == 7 ? 2 : 1);
         auto id = value.value().as_Object().id;
         auto prototype = intrinsics.error_prototypes[i];
         (void)heap
@@ -172,6 +200,14 @@ template <class Context> void initialize(Context &context, ObjectId global) {
         else
             (void)heap.set_prototype(id, base).unwrap();
     }
+    method(context, *base, NativeFunction::ErrorIsError, "isError"_str, 1);
+    auto get_stack = context.make_function(NativeFunction::ErrorGetStack, "get stack"_str, 0);
+    auto set_stack = context.make_function(NativeFunction::ErrorSetStack, "set stack"_str, 1);
+    (void)heap
+        .define_accessor_property(
+            intrinsics.error_prototypes[0],
+            {text("stack"_str), get_stack.value(), set_stack.value(), false, true})
+        .unwrap();
     method(context, intrinsics.error_prototypes[0], NativeFunction::ErrorToString, "toString"_str,
            0);
 }

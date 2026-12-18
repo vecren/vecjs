@@ -216,7 +216,7 @@ auto to_int32(double value) -> rstd::int32_t { return int32_from_bits(to_uint32(
 
 auto to_integer(double value) -> double {
     auto number = f64(value);
-    if (number.is_nan() || value == 0)
+    if (number.is_nan() || (value > -1 && value < 1))
         return 0;
     return number.trunc().to_primitive();
 }

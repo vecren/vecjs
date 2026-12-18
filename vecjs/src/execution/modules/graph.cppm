@@ -31,6 +31,11 @@ class ExportResolution {
               (Binding, (ModuleId module; JsString name;)), (Namespace, (ModuleId module;)))
 };
 
+class ModuleData {
+    RSTD_ENUM(ModuleData, (Text, (JsString value;)), (Bytes, (Vec<u8> value;)),
+              (SourceObject, (Root value;)))
+};
+
 class ModuleGraph {
     struct Dependency {
         Option<ModuleId> target;
@@ -41,6 +46,7 @@ class ModuleGraph {
         Option<json::Document> json_document;
         Vec<Dependency> dependencies;
         Option<Vec<HostModuleExport>> host_exports;
+        Option<ModuleData> data;
     };
     struct Visit {
         ModuleId module;
@@ -96,7 +102,7 @@ class ModuleGraph {
                 names.push(JsString(entry.name));
             return Ok(rstd::move(names));
         }
-        if (module->json_document.is_some()) {
+        if (module->json_document.is_some() || module->data.is_some()) {
             Vec<JsString> names;
             names.push(JsString::from_utf8("default"_str));
             return Ok(rstd::move(names));
@@ -130,7 +136,7 @@ class ModuleGraph {
                     return Ok(ExportResolution::Binding(id, JsString(name)));
             return Ok(ExportResolution::Missing());
         }
-        if (module->json_document.is_some())
+        if (module->json_document.is_some() || module->data.is_some())
             return name == JsString::from_utf8("default"_str)
                        ? Ok(ExportResolution::Binding(id, JsString(name)))
                        : Ok(ExportResolution::Missing());
@@ -142,6 +148,8 @@ class ModuleGraph {
             for (const auto &import : script.import_entries()) {
                 if (import.local_name != entry.local_name)
                     continue;
+                if (script.module_requests()[import.request].phase == ImportPhase::Defer)
+                    return Ok(ExportResolution::Binding(id, JsString(import.local_name)));
                 if (import.kind == ImportNameKind::Namespace)
                     return Ok(ExportResolution::Namespace(
                         rstd_try(dependency(id, import.request, &lookup))));
@@ -212,6 +220,16 @@ class ModuleGraph {
             return Ok(rstd::empty{});
         };
         for (const auto &import : script.import_entries()) {
+            if (script.module_requests()[import.request].phase == ImportPhase::Source &&
+                module->dependencies[import.request].target) {
+                auto source = module_source(*module->dependencies[import.request].target);
+                if (!source) {
+                    auto error = source.unwrap_err();
+                    error.span = script.module_requests()[import.request].span;
+                    error.set_source(script.source());
+                    return Err(rstd::move(error));
+                }
+            }
             if (import.kind == ImportNameKind::Namespace)
                 continue;
             if (allow_unconnected && !module->dependencies[import.request].target)
@@ -262,6 +280,23 @@ class ModuleGraph {
     }
     auto add_json(const JsString &source) -> Result<ModuleId, Diagnostic> {
         return add_json(Source(source));
+    }
+    auto add_data(ModuleData value) -> ModuleId {
+        auto id = ModuleId{this, nodes_.len()};
+        nodes_.push(Node{None<Script>(), None<json::Document>(), {}, {}, Some(rstd::move(value))});
+        return id;
+    }
+    auto data(ModuleId id) const -> Result<const ModuleData *, Diagnostic> {
+        const auto *module = rstd_try(node(id));
+        return Ok(module->data ? &*module->data : static_cast<const ModuleData *>(nullptr));
+    }
+    auto module_source(ModuleId id) const -> Result<Value, Diagnostic> {
+        const auto *value = rstd_try(data(id));
+        if (!value || !value->is_SourceObject())
+            return Err(Diagnostic{DiagnosticKind::SyntaxError,
+                                  {},
+                                  "requested module has no source representation"_str});
+        return Ok(value->as_SourceObject().value.value());
     }
     auto add_host(Vec<HostModuleExport> exports) -> Result<ModuleId, Diagnostic> {
         for (usize i{}; i < exports.len(); ++i) {

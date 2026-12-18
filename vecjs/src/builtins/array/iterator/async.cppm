@@ -118,6 +118,15 @@ auto resume(Context &context, const NativeClosure &closure, Value value, Span sp
     return iteration::close(context, record, Completion::throw_(value), span);
 }
 template <class Context>
+auto from_sync(Context &context, const iteration::Record &record, Span span)
+    -> Result<iteration::Acquisition, Diagnostic> {
+    auto wrapper = context.heap()
+                       .make_async_from_sync(iteration::store(record),
+                                             context.intrinsics().async_from_sync_prototype)
+                       .unwrap();
+    return iteration::direct(context, wrapper.value(), span);
+}
+template <class Context>
 auto get(Context &context, Value object, Span span) -> Result<iteration::Acquisition, Diagnostic> {
     auto root = context.heap().root(object).unwrap();
     auto method = rstd_try(iteration::method(
@@ -129,11 +138,7 @@ auto get(Context &context, Value object, Span span) -> Result<iteration::Acquisi
     auto sync = rstd_try(iteration::get(context, object, span));
     if (sync.is_Abrupt())
         return Ok(rstd::move(sync));
-    auto wrapper = context.heap()
-                       .make_async_from_sync(iteration::store(sync.as_Iterator().record),
-                                             context.intrinsics().async_from_sync_prototype)
-                       .unwrap();
-    return iteration::direct(context, wrapper.value(), span);
+    return from_sync(context, sync.as_Iterator().record, span);
 }
 template <class Context>
 auto next(Context &context, const IteratorRecordData &data, Span span)

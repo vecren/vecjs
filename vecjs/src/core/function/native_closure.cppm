@@ -14,8 +14,35 @@ struct ProxyRevocation {
 struct PromiseResolution {
     bool called{};
 };
+enum class ArrayFromAsyncStep { Input, Mapped, Close };
+struct ArrayFromAsyncState {
+    PromiseCapability capability;
+    Value mapper;
+    Value receiver;
+    Value target;
+    Value array_like;
+    Option<IteratorRecordData> iterator;
+    double length{};
+    double index{};
+    ArrayFromAsyncStep step{ArrayFromAsyncStep::Input};
+    Value error;
+    template <class Visit> void trace(Visit &visit) const {
+        capability.trace(visit);
+        visit(mapper);
+        visit(receiver);
+        visit(target);
+        visit(array_like);
+        if (iterator)
+            iterator->trace(visit);
+        visit(error);
+    }
+    template <class Visit, class Env> void trace(Visit &visit, Env &) const { trace(visit); }
+};
 class NativeClosure {
     RSTD_ENUM(NativeClosure, (ProxyRevoke, (Rc<ProxyRevocation> state;)),
+              (DisposeResume, (Value stack; PromiseCapability cap; bool reject;)), (DisposeIgnore),
+              (ShadowCall, (Value target;)), (ShadowImport, (JsString name; bool reject;)),
+              (ArrayFromAsync, (Rc<ArrayFromAsyncState> state; bool reject;)),
               (AsyncFromSyncUnwrap, (bool done;)),
               (AsyncFromSyncClose, (IteratorRecordData record;)),
               (AsyncGeneratorResume, (Value generator; bool reject; bool draining;)),
@@ -42,6 +69,8 @@ class NativeClosure {
         };
         if (is_PromiseElement())
             payload(as_PromiseElement().group);
+        else if (is_ArrayFromAsync())
+            payload(as_ArrayFromAsync().state);
         else if (is_PromiseExecutor())
             payload(as_PromiseExecutor().capability);
         else {
@@ -55,6 +84,13 @@ class NativeClosure {
     template <class Visit> void trace(Visit &visit) const {
         if (is_ProxyRevoke())
             visit(as_ProxyRevoke().state->proxy);
+        else if (is_ShadowCall())
+            visit(as_ShadowCall().target);
+        else if (is_DisposeResume()) {
+            visit(as_DisposeResume().stack);
+            as_DisposeResume().cap.trace(visit);
+        } else if (is_ArrayFromAsync())
+            as_ArrayFromAsync().state->trace(visit);
         else if (is_AsyncFromSyncClose())
             as_AsyncFromSyncClose().record.trace(visit);
         else if (is_AsyncGeneratorResume())

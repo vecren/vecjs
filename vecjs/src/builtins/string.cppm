@@ -118,7 +118,60 @@ template <class Context> void initialize(Context &context, ObjectId constructor)
 } // namespace vecjs::builtins::string_factory
 export namespace vecjs::builtins::string {
 inline auto handles(NativeFunction function) -> bool {
-    return function >= NativeFunction::StringAt && function <= NativeFunction::StringNormalize;
+    return function >= NativeFunction::StringAt && function <= NativeFunction::StringSup;
+}
+struct HtmlMethod {
+    NativeFunction function;
+    ref<str> name;
+    ref<str> tag;
+    ref<str> attribute{""_str};
+};
+inline constexpr HtmlMethod html_methods[] = {
+    {NativeFunction::StringAnchor, "anchor"_str, "a"_str, "name"_str},
+    {NativeFunction::StringBig, "big"_str, "big"_str},
+    {NativeFunction::StringBlink, "blink"_str, "blink"_str},
+    {NativeFunction::StringBold, "bold"_str, "b"_str},
+    {NativeFunction::StringFixed, "fixed"_str, "tt"_str},
+    {NativeFunction::StringFontColor, "fontcolor"_str, "font"_str, "color"_str},
+    {NativeFunction::StringFontSize, "fontsize"_str, "font"_str, "size"_str},
+    {NativeFunction::StringItalics, "italics"_str, "i"_str},
+    {NativeFunction::StringLink, "link"_str, "a"_str, "href"_str},
+    {NativeFunction::StringSmall, "small"_str, "small"_str},
+    {NativeFunction::StringStrike, "strike"_str, "strike"_str},
+    {NativeFunction::StringSub, "sub"_str, "sub"_str},
+    {NativeFunction::StringSup, "sup"_str, "sup"_str},
+};
+template <class Context>
+auto create_html(Context &context, const HtmlMethod &spec, const JsString &input, Value argument,
+                 Span span) -> Result<Completion, Diagnostic> {
+    Vec<u16> output;
+    auto append = [&](ref<str> ascii) {
+        for (auto byte : ascii.bytes())
+            output.push(u16(byte.to_primitive()));
+    };
+    append("<"_str);
+    append(spec.tag);
+    if (!spec.attribute.is_empty()) {
+        auto attr = rstd_try(coercion::to_string(context, argument, span));
+        if (attr.abrupt())
+            return Ok(rstd::move(attr));
+        append(" "_str);
+        append(spec.attribute);
+        append("=\""_str);
+        for (auto unit : attr.value()->as_String().value.units()) {
+            if (unit == u16('"'))
+                append("&quot;"_str);
+            else
+                output.push(rstd::move(unit));
+        }
+        append("\""_str);
+    }
+    append(">"_str);
+    output.extend_from_slice(input.units());
+    append("</"_str);
+    append(spec.tag);
+    append(">"_str);
+    return normal(Value::String(JsString::from_units(rstd::move(output))));
 }
 template <class Context>
 auto require_global_regexp(Context &context, Value search, Span span)
@@ -168,7 +221,7 @@ auto regexp_method(Context &context, Value receiver, Value pattern, WellKnownSym
     auto receiver_root = heap.root(receiver).unwrap();
     auto pattern_root = heap.root(pattern).unwrap();
     auto key = context.symbols().well_known(symbol);
-    if (!pattern_root.value().is_Undefined() && !pattern_root.value().is_Null()) {
+    if (pattern_root.value().is_Object()) {
         auto method = rstd_try(context.get(pattern_root.value(), key, span));
         if (method.abrupt())
             return Ok(rstd::move(method));
@@ -212,7 +265,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     if (function == NativeFunction::StringMatchAll) {
         auto pattern = argument(args, 0);
         auto key = context.symbols().well_known(WellKnownSymbol::MatchAll);
-        if (!pattern.is_Undefined() && !pattern.is_Null()) {
+        if (pattern.is_Object()) {
             auto validated = rstd_try(require_global_regexp(context, pattern, span));
             if (validated.abrupt())
                 return Ok(rstd::move(validated));
@@ -250,7 +303,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     if (function == NativeFunction::StringSplit) {
         auto separator = argument(args, 0);
         auto limit = argument(args, 1);
-        if (!separator.is_Undefined() && !separator.is_Null()) {
+        if (separator.is_Object()) {
             auto method = rstd_try(
                 context.get(separator, context.symbols().well_known(WellKnownSymbol::Split), span));
             if (method.abrupt())
@@ -321,7 +374,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         bool all = function == NativeFunction::StringReplaceAll;
         auto search = argument(args, 0);
         auto replacement = argument(args, 1);
-        if (!search.is_Undefined() && !search.is_Null()) {
+        if (search.is_Object()) {
             if (all) {
                 auto validated = rstd_try(require_global_regexp(context, search, span));
                 if (validated.abrupt())
@@ -415,6 +468,10 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         return Ok(rstd::move(converted));
     auto value = converted.value()->as_String().value;
     double count = static_cast<double>(value.length().to_primitive());
+    if (function >= NativeFunction::StringAnchor)
+        for (const auto &spec : html_methods)
+            if (function == spec.function)
+                return create_html(context, spec, value, argument(args, 0), span);
     if (function == NativeFunction::StringIsWellFormed)
         return normal(Value::Boolean(value.is_well_formed()));
     if (function == NativeFunction::StringToWellFormed)
@@ -633,8 +690,12 @@ template <class Context> void initialize(Context &context, ObjectId prototype) {
     method(context, prototype, NativeFunction::StringPadStart, "padStart"_str, 1);
     method(context, prototype, NativeFunction::StringPadEnd, "padEnd"_str, 1);
     method(context, prototype, NativeFunction::StringTrim, "trim"_str, 0);
-    method(context, prototype, NativeFunction::StringTrimStart, "trimStart"_str, 0);
-    method(context, prototype, NativeFunction::StringTrimEnd, "trimEnd"_str, 0);
+    auto start = context.make_function(NativeFunction::StringTrimStart, "trimStart"_str, 0);
+    auto end = context.make_function(NativeFunction::StringTrimEnd, "trimEnd"_str, 0);
+    data(context.heap(), prototype, "trimStart"_str, start.value());
+    data(context.heap(), prototype, "trimEnd"_str, end.value());
+    data(context.heap(), prototype, "trimLeft"_str, start.value());
+    data(context.heap(), prototype, "trimRight"_str, end.value());
     method(context, prototype, NativeFunction::StringIsWellFormed, "isWellFormed"_str, 0);
     method(context, prototype, NativeFunction::StringToWellFormed, "toWellFormed"_str, 0);
     method(context, prototype, NativeFunction::StringToLowerCase, "toLowerCase"_str, 0);
@@ -643,5 +704,7 @@ template <class Context> void initialize(Context &context, ObjectId prototype) {
     method(context, prototype, NativeFunction::StringToLocaleLowerCase, "toLocaleLowerCase"_str, 0);
     method(context, prototype, NativeFunction::StringToLocaleUpperCase, "toLocaleUpperCase"_str, 0);
     method(context, prototype, NativeFunction::StringNormalize, "normalize"_str, 0);
+    for (const auto &spec : html_methods)
+        method(context, prototype, spec.function, spec.name, spec.attribute.is_empty() ? 0 : 1);
 }
 } // namespace vecjs::builtins::string

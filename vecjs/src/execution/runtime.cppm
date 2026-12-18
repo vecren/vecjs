@@ -144,7 +144,11 @@ class LinkedModuleGraph {
     enum class EvaluationStatus { Linked, Evaluating, EvaluatingAsync, Evaluated };
     struct Record {
         ModuleInstance instance;
-        Vec<usize> dependencies;
+        struct Request {
+            usize target;
+            bool defer;
+        };
+        Vec<Request> requests;
         EvaluationStatus status{EvaluationStatus::Linked};
         usize dfs_index{};
         usize ancestor_index{};
@@ -154,6 +158,7 @@ class LinkedModuleGraph {
         Vec<usize> async_parents;
         Option<PromiseCapability> top_level_capability;
         Vec<Root> capability_roots;
+        Option<Root> deferred_namespace;
     };
     struct Storage {
         Vec<Record> records;
@@ -197,6 +202,11 @@ class Runtime {
                                                             const Option<ScriptOrModule> &,
                                                             const JsString &,
                                                             slice<ModuleAttribute>);
+    using PhaseImportHook = Result<ImportResult, Diagnostic> (*)(Runtime &, void *,
+                                                                 const Option<ScriptOrModule> &,
+                                                                 const JsString &,
+                                                                 slice<ModuleAttribute>,
+                                                                 ImportPhase);
     using AsyncImportHook = Result<rstd::empty, Diagnostic> (*)(Runtime &, void *, HostTaskId,
                                                                const Option<ScriptOrModule> &,
                                                                const JsString &, slice<ModuleAttribute>);
@@ -260,6 +270,7 @@ class Runtime {
             JsString specifier;
             Vec<ModuleAttribute> attributes;
             PromiseCapability capability;
+            ImportPhase phase{};
             Option<Box<Result<ImportResult, Diagnostic>>> result;
         };
         Option<Import> imported;
@@ -301,9 +312,16 @@ class Runtime {
         Root execution;
     };
     Vec<Option<ModuleJob>> module_jobs_;
+    struct DeferredNamespace {
+        ObjectId object;
+        rstd::rc::Weak<LinkedModuleGraph::Storage> graph;
+        usize index;
+    };
+    HashMap<usize, DeferredNamespace> deferred_namespaces_;
     usize next_module_async_order_{};
     unsigned active_module_evaluations_{};
     ImportHook import_hook_{};
+    PhaseImportHook phase_import_hook_{};
     AsyncImportHook async_import_hook_{};
     void *import_state_{};
     Vec<JsString> supported_import_attributes_;
@@ -752,6 +770,8 @@ class Runtime {
         auto object_root = heap_.root(Value::Object(object)).unwrap();
         auto value_root = heap_.root(value).unwrap();
         auto view = heap_.typed_array_snapshot(object).unwrap().unwrap();
+        if (heap_.is_immutable(view.buffer))
+            return Ok(Completion::normal(Value::Boolean(false)));
         OperationContext context{*this};
         auto converted = binary_numeric::bigint(view.type)
                              ? rstd_try(coercion::to_bigint(context, value, span))
@@ -790,6 +810,9 @@ class Runtime {
             return proxy_operations::define(context, *snapshot, key, descriptor, span);
         }
         if (heap_.is_module_namespace(object).unwrap() && key.is_string()) {
+            auto ready = rstd_try(prepare_namespace(object, &key));
+            if (ready.abrupt())
+                return Ok(rstd::move(ready));
             auto entry = heap_.module_namespace_export(object, key).unwrap();
             if (entry.is_none())
                 return Ok(Completion::normal(Value::Boolean(false)));
@@ -976,6 +999,37 @@ class Runtime {
         auto result = rstd_try(invoke(rstd::move(getter), rstd::move(receiver), {}, span));
         return Ok(ValueResult::from_completion(rstd::move(result)));
     }
+    auto deferred_namespace(LinkedModuleGraph &graph, usize index, bool linked) -> Value {
+        auto &record = graph.records()[index];
+        if (!record.deferred_namespace) {
+            auto root = heap_.make_module_namespace(true).unwrap();
+            if (linked)
+                heap_.copy_deferred_exports(id(record.instance.namespace_object_), id(root))
+                    .unwrap();
+            (void)deferred_namespaces_.insert(
+                id(root).slot, DeferredNamespace{id(root), graph.storage_.downgrade(), index});
+            record.deferred_namespace = Some(rstd::move(root));
+        }
+        return record.deferred_namespace->value();
+    }
+    auto prepare_namespace(ObjectId object, const PropertyKey *key = nullptr)
+        -> Result<Completion, Diagnostic> {
+        if (deferred_namespaces_.is_empty() ||
+            (key && (!key->is_string() || key->string().equals_ascii("then"_str))))
+            return Ok(Completion::normal());
+        auto entry = deferred_namespaces_.get(object.slot);
+        if (!entry || (**entry).object != object)
+            return Ok(Completion::normal());
+        auto storage = (**entry).graph.upgrade();
+        if (!storage)
+            return Ok(type_error("deferred module graph was released"_str));
+        LinkedModuleGraph graph;
+        graph.storage_ = storage.unwrap();
+        auto result = rstd_try(evaluate_deferred(graph, (**entry).index));
+        if (!result.abrupt())
+            (void)deferred_namespaces_.remove(object.slot);
+        return Ok(rstd::move(result));
+    }
     auto namespace_export_value(const ModuleNamespaceExport &entry) -> Completion {
         if (entry.namespace_object.is_some())
             return Completion::normal(Value::Object(*entry.namespace_object));
@@ -1007,6 +1061,9 @@ class Runtime {
         case PropertyLookup::Tag::ModuleNamespace: {
             auto current_root = heap_.root(Value::Object(object)).unwrap();
             auto receiver_root = heap_.root_if_traced(receiver).unwrap();
+            auto ready = rstd_try(prepare_namespace(object, &key));
+            if (ready.abrupt())
+                return Ok(ValueResult::from_completion(rstd::move(ready)));
             auto entry = heap_.module_namespace_export(object, key).unwrap();
             return Ok(entry.is_some() ? ValueResult::from_completion(namespace_export_value(*entry))
                                       : ValueResult::normal(Value{}));
@@ -1304,6 +1361,17 @@ class Runtime {
     struct OperationContext {
         Runtime &runtime;
         auto run_options() const -> const RunOptions & { return runtime.options_; }
+        auto error_stack(Span span) const -> JsString {
+            auto script = runtime.active_script();
+            if (!script)
+                return {};
+            const auto &source = script->source();
+            if (span.begin > source.text().length())
+                return {};
+            auto position = source.position(span.begin);
+            return string(rstd::format("at {}:{}:{}", source.name(), position.line, position.column)
+                              .as_str());
+        }
         auto realm_id() const -> RealmId { return runtime.realm().identity(); }
         auto random() -> double {
             auto hasher = runtime.random_state_.build_hasher();
@@ -1390,6 +1458,9 @@ class Runtime {
             }
             auto id = object.as_Object().id;
             if (runtime.heap_.is_module_namespace(id).unwrap() && key.is_string()) {
+                auto ready = rstd_try(runtime.prepare_namespace(id, &key));
+                if (ready.abrupt())
+                    return Ok(OwnPropertyResult::Abrupt(rstd::move(ready)));
                 auto entry = runtime.heap_.module_namespace_export(id, key).unwrap();
                 if (entry.is_none())
                     return Ok(OwnPropertyResult::property(runtime.heap_, None<Property>()));
@@ -1412,6 +1483,12 @@ class Runtime {
                 return proxy_operations::own_keys(*this, *snapshot, span);
             }
 
+            if (!runtime.deferred_namespaces_.is_empty() &&
+                runtime.heap_.is_module_namespace(object.as_Object().id).unwrap()) {
+                auto ready = rstd_try(runtime.prepare_namespace(object.as_Object().id));
+                if (ready.abrupt())
+                    return Ok(OwnKeysResult::Abrupt(rstd::move(ready)));
+            }
             return Ok(OwnKeysResult::Keys(runtime.heap_.own_keys(object.as_Object().id).unwrap()));
         }
         auto get_prototype(Value object, Span span) -> Result<Completion, Diagnostic> {
@@ -1472,6 +1549,12 @@ class Runtime {
                 return proxy_operations::has_or_delete(*this, *snapshot, key, true, span);
             }
 
+            if (!runtime.deferred_namespaces_.is_empty() &&
+                runtime.heap_.is_module_namespace(object.as_Object().id).unwrap()) {
+                auto ready = rstd_try(runtime.prepare_namespace(object.as_Object().id, &key));
+                if (ready.abrupt())
+                    return Ok(rstd::move(ready));
+            }
             return Ok(Completion::normal(Value::Boolean(
                 runtime.heap_.delete_property(object.as_Object().id, key).unwrap())));
         }
@@ -1489,6 +1572,12 @@ class Runtime {
             auto id = object.as_Object().id;
             for (;;) {
                 rstd_try(runtime.tick(span));
+                if (!runtime.deferred_namespaces_.is_empty() &&
+                    runtime.heap_.is_module_namespace(id).unwrap()) {
+                    auto ready = rstd_try(runtime.prepare_namespace(id, &key));
+                    if (ready.abrupt())
+                        return Ok(rstd::move(ready));
+                }
                 auto lookup = runtime.heap_.lookup_property(id, key, PropertyQuery::Has).unwrap();
                 if (lookup.is_Presence())
                     return Ok(Completion::normal(Value::Boolean(lookup.as_Presence().found)));
@@ -1567,6 +1656,37 @@ class Runtime {
         }
         auto intrinsics() -> builtins::Intrinsics { return runtime.realm().intrinsics(); }
         auto &regexp_statics() { return runtime.realm().regexp_statics(); }
+        auto create_realm() -> RealmId { return runtime.create_realm(); }
+        auto make_wrapped_function(RealmId realm, Value target) -> Root {
+            return runtime.realm(realm).make_builtin(NativeFunction::Closure, ""_str, 0,
+                                                     NativeClosure::ShadowCall(rstd::move(target)));
+        }
+        auto shadow_eval(RealmId target, Value source, Span span)
+            -> Result<Completion, Diagnostic> {
+            bool syntax_error{};
+            ContextGuard guard(runtime, Some(runtime.global_context(target)));
+            runtime.caller_script_ = nullptr;
+            auto result =
+                rstd_try(runtime.perform_eval(rstd::move(source), false, span, &syntax_error));
+            guard.restore_context();
+            if (syntax_error)
+                return Ok(this->syntax_error("invalid ShadowRealm source"_str));
+            if (result.abrupt())
+                return Ok(type_error("ShadowRealm evaluation threw"_str));
+            return Ok(rstd::move(result));
+        }
+        auto shadow_import(RealmId target, Value specifier, Span span)
+            -> Result<Completion, Diagnostic> {
+            auto referrer = runtime.active_script_or_module();
+            ContextGuard guard(runtime, Some(runtime.global_context(target)));
+            runtime.caller_script_ = nullptr;
+            if (referrer)
+                runtime.context_
+                    ->set_active_script(Some(ScriptOrModule(referrer->script(), target)))
+                    .unwrap();
+            return runtime.dynamic_import(rstd::move(specifier), Value{}, span,
+                                          ImportPhase::Evaluation);
+        }
         auto make_closure(NativeClosure closure, unsigned length) -> Root {
             return runtime.make_builtin(NativeFunction::Closure, ""_str, length,
                                         rstd::move(closure));
@@ -1691,7 +1811,7 @@ class Runtime {
         OperationContext context{*this};
         return coercion::to_string(context, rstd::move(value), span);
     }
-    auto dynamic_import(Value specifier, Value options, Span span)
+    auto dynamic_import(Value specifier, Value options, Span span, ImportPhase phase)
         -> Result<Completion, Diagnostic> {
         auto referrer = active_script_or_module();
         OperationContext context{*this};
@@ -1763,15 +1883,18 @@ class Runtime {
             for (usize j{i};
                  j > usize() && import_attributes[j].key < import_attributes[j - usize(1)].key; --j)
                 rstd::swap(import_attributes[j], import_attributes[j - usize(1)]);
-        if (!import_hook_ && !async_import_hook_)
+        if (!phase_import_hook_ &&
+            (phase != ImportPhase::Evaluation || (!import_hook_ && !async_import_hook_)))
             return builtins::promise::reject_abrupt(
                 context, capability, type_error("dynamic module loading is not configured"_str),
                 span);
         QueuedJob job{
             None<PromiseJob>(),
             Some(QueuedJob::Import{rstd::move(referrer), converted.value()->as_String().value,
-                                   rstd::move(import_attributes), capability}),
-            rstd::move(roots), Some(realm().identity()), realm().identity(),
+                                   rstd::move(import_attributes), capability, phase}),
+            rstd::move(roots),
+            Some(realm().identity()),
+            realm().identity(),
             active_script_or_module()};
         if (async_import_hook_) {
             auto task = rstd_try(allocate_host_task());
@@ -1795,6 +1918,9 @@ class Runtime {
     auto load_import(QueuedJob::Import &request) -> Result<ImportResult, Diagnostic> {
         if (request.result)
             return rstd::move(**request.result);
+        if (phase_import_hook_)
+            return phase_import_hook_(*this, import_state_, request.referrer, request.specifier,
+                                      request.attributes.as_slice(), request.phase);
         if (import_hook_)
             return import_hook_(*this, import_state_, request.referrer, request.specifier,
                                 request.attributes.as_slice());
@@ -1903,6 +2029,12 @@ class Runtime {
         auto root =
             heap_.make_script_function(rstd::move(code), prototype_id, rstd::move(name), length)
                 .unwrap();
+        // Legacy callers may probe this property, but never expose active call frames.
+        if (info.kind == FunctionKind::Ordinary && !info.strict)
+            (void)heap_
+                .define_data_property(id(root),
+                                      {string("caller"_str), Value::Null(), false, false, false})
+                .unwrap();
         if (info.kind == FunctionKind::Ordinary || generator) {
             auto prototype =
                 heap_
@@ -1957,6 +2089,10 @@ class Runtime {
         return Completion::normal();
     }
     auto add_private(ObjectId object, PrivateElement element) -> Completion {
+        // Proxies have no [[Extensible]] slot. Private fields must not invoke proxy traps.
+        auto extensible = heap_.extensible(object);
+        if (extensible && !*extensible)
+            return type_error("cannot add a private element to a non-extensible object"_str);
         auto result = heap_.private_add(object, rstd::move(element));
         if (result.is_err()) {
             rstd_assert(result.unwrap_err() == HeapError::DuplicatePrivateElement);
@@ -2107,7 +2243,8 @@ class Runtime {
         context_->set_strict(true);
         context_->set_generator_kind(GeneratorKind::None);
     }
-    auto perform_eval(Value value, bool direct, Span span) -> Result<Completion, Diagnostic> {
+    auto perform_eval(Value value, bool direct, Span span, bool *parse_failed = nullptr)
+        -> Result<Completion, Diagnostic> {
         rstd_try(tick(span));
         DepthGuard depth(*this);
         if (!value.is_String())
@@ -2136,6 +2273,8 @@ class Runtime {
             auto error = parsed.unwrap_err();
             if (error.kind != DiagnosticKind::SyntaxError)
                 return Err(rstd::move(error));
+            if (parse_failed)
+                *parse_failed = true;
             return Ok(binding_error({BindingFailureKind::SyntaxError, JsString{}, error.message}));
         }
         auto script = parsed.unwrap();
@@ -3156,6 +3295,20 @@ class Runtime {
                                                      closure.namespace_object, span));
                 return Ok(Completion::normal(Value{}));
             }
+            if (native_closure.is_ShadowCall())
+                return builtins::shadow_realm::call(context, native_closure.as_ShadowCall().target,
+                                                    receiver, arguments, span);
+            if (native_closure.is_ShadowImport())
+                return builtins::shadow_realm::import_result(context, native_closure,
+                                                             argument_at(arguments, {}), span);
+            if (native_closure.is_DisposeIgnore())
+                return Ok(Completion::normal(Value{}));
+            if (native_closure.is_DisposeResume())
+                return builtins::resource::resume(context, native_closure,
+                                                  argument_at(arguments, {}), span);
+            if (native_closure.is_ArrayFromAsync())
+                return builtins::array_from_async::resume(context, native_closure,
+                                                          argument_at(arguments, {}), span);
             if (native_closure.is_AsyncFromSyncUnwrap() || native_closure.is_AsyncFromSyncClose())
                 return builtins::async_iterator::resume(context, native_closure,
                                                         argument_at(arguments, {}), span);
@@ -3444,6 +3597,15 @@ class Runtime {
         -> Result<Completion, Diagnostic> {
         OperationContext context{*this};
         return builtins::async_iterator::close(context, record, span);
+    }
+    auto add_resource(Value &stack, Value input, bool async_stack, bool async, Span span)
+        -> Result<Completion, Diagnostic> {
+        OperationContext context{*this};
+        if (stack.is_Undefined())
+            stack = builtins::resource::make(context, async_stack).value();
+        else if (!heap_.disposable_state(stack))
+            return Err(Diagnostic{DiagnosticKind::HostError, span, "invalid resource stack"_str});
+        return builtins::resource::add(context, stack, rstd::move(input), async, span);
     }
     auto finish_async_iterator_close(Completion result, Completion pending) -> Completion {
         OperationContext context{*this};
@@ -3858,6 +4020,9 @@ class Runtime {
             -> bool {
             if (runtime.remaining_steps_ < instructions)
                 return false;
+            if (!runtime.deferred_namespaces_.is_empty() &&
+                runtime.heap_.is_module_namespace(base).unwrap())
+                return false;
             auto removed = runtime.heap_.delete_property(base, key);
             if (removed.is_err() || !removed.unwrap())
                 return false;
@@ -3922,9 +4087,9 @@ class Runtime {
         auto import_meta(Span span) -> Result<Completion, Diagnostic> {
             return runtime.import_meta(span);
         }
-        auto dynamic_import(Value specifier, Value options, Span span)
+        auto dynamic_import(Value specifier, Value options, Span span, ImportPhase phase)
             -> Result<Completion, Diagnostic> {
-            return runtime.dynamic_import(rstd::move(specifier), rstd::move(options), span);
+            return runtime.dynamic_import(rstd::move(specifier), rstd::move(options), span, phase);
         }
         auto read(Reference reference, Span span, Value *receiver)
             -> Result<ValueResult, Diagnostic> {
@@ -4427,6 +4592,15 @@ class Runtime {
         auto close_async_iterator(IteratorRecordData &record, Span span)
             -> Result<Completion, Diagnostic> {
             return runtime.close_async_iterator(record, span);
+        }
+        auto add_resource(Value &stack, Value input, bool async_stack, bool async, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.add_resource(stack, rstd::move(input), async_stack, async, span);
+        }
+        auto dispose_resources(Value stack, const Completion &feedback, Span span)
+            -> Result<Completion, Diagnostic> {
+            OperationContext context{runtime};
+            return builtins::resource::dispose_resources(context, stack, feedback, span);
         }
         auto finish_async_iterator_close(Completion result, Completion pending) -> Completion {
             return runtime.finish_async_iterator_close(rstd::move(result), rstd::move(pending));
@@ -5288,6 +5462,15 @@ class Runtime {
             -> Result<Completion, Diagnostic> {
             return runtime.close_async_iterator(record, span);
         }
+        auto add_resource(Value &stack, Value input, bool async_stack, bool async, Span span)
+            -> Result<Completion, Diagnostic> {
+            return runtime.add_resource(stack, rstd::move(input), async_stack, async, span);
+        }
+        auto dispose_resources(Value stack, const Completion &feedback, Span span)
+            -> Result<Completion, Diagnostic> {
+            OperationContext context{runtime};
+            return builtins::resource::dispose_resources(context, stack, feedback, span);
+        }
         auto finish_async_iterator_close(Completion result, Completion pending) -> Completion {
             return runtime.finish_async_iterator_close(rstd::move(result), rstd::move(pending));
         }
@@ -5386,9 +5569,9 @@ class Runtime {
             OperationContext context{runtime};
             return coercion::to_string(context, rstd::move(value), span);
         }
-        auto dynamic_import(Value specifier, Value options, Span span)
+        auto dynamic_import(Value specifier, Value options, Span span, ImportPhase phase)
             -> Result<Completion, Diagnostic> {
-            return runtime.dynamic_import(rstd::move(specifier), rstd::move(options), span);
+            return runtime.dynamic_import(rstd::move(specifier), rstd::move(options), span, phase);
         }
         auto leaf(const Script &script, ExpressionId expression, const Option<JsString> &name)
             -> Result<Completion, Diagnostic> {
@@ -6060,12 +6243,20 @@ class Runtime {
         poll_atomic_waits();
         return Ok(has_jobs());
     }
+    void set_phase_import_hook(PhaseImportHook hook, void *state = nullptr) {
+        import_hook_ = nullptr;
+        async_import_hook_ = nullptr;
+        phase_import_hook_ = hook;
+        import_state_ = state;
+    }
     void set_import_hook(ImportHook hook, void *state = nullptr) {
+        phase_import_hook_ = nullptr;
         import_hook_ = hook;
         async_import_hook_ = nullptr;
         import_state_ = state;
     }
     void set_async_import_hook(AsyncImportHook hook, void *state = nullptr) {
+        phase_import_hook_ = nullptr;
         import_hook_ = nullptr;
         async_import_hook_ = hook;
         import_state_ = state;
@@ -6182,7 +6373,9 @@ class Runtime {
                             if (completion.value() && completion.value()->is_Object()) {
                                 auto namespace_object =
                                     heap_.is_module_namespace(completion.value()->as_Object().id);
-                                valid = namespace_object.is_ok() && namespace_object.unwrap();
+                                valid = namespace_object.is_ok() &&
+                                        (request.phase == ImportPhase::Source ||
+                                         namespace_object.unwrap());
                             }
                             if (!valid)
                                 completion = type_error(
@@ -6259,6 +6452,16 @@ class Runtime {
     auto heap() -> Heap & { return heap_; }
     auto global_object() const -> Value { return realm().global().value(); }
     auto realm_id() const -> RealmId { return realm().identity(); }
+    auto abstract_module_source(RealmId identity) -> Result<Value, Diagnostic> {
+        if (!owns_realm(identity))
+            return Err(
+                Diagnostic{DiagnosticKind::HostError, {}, "invalid module source Realm"_str});
+        ContextGuard restore(*this, Some(global_context(identity)));
+        return Ok(realm().abstract_module_source());
+    }
+    auto make_module_source(JsString name) -> Result<Root, HeapError> {
+        return realm().make_module_source(rstd::move(name));
+    }
     auto global_object(RealmId identity) const -> Result<Value, Diagnostic> {
         if (!owns_realm(identity))
             return Err(Diagnostic{
@@ -6557,7 +6760,38 @@ class Runtime {
                 heap_.make_module_environment(Some(realm().environment().lexical())).unwrap();
             linked.ids().push(ModuleId(id));
             auto namespace_object = heap_.make_module_namespace().unwrap();
-            if (rstd_try(graph.is_host(id))) {
+            if (const auto *data = rstd_try(graph.data(id))) {
+                auto make_value = [&]() -> Result<Root, HeapError> {
+                    if (data->is_Text())
+                        return heap_.root(Value::String(data->as_Text().value));
+                    if (data->is_SourceObject())
+                        return heap_.root(data->as_SourceObject().value.value());
+                    auto bytes = data->as_Bytes().value.as_slice();
+                    auto buffer = rstd_try(make_host_bytes(bytes));
+                    auto buffer_id = buffer.value().as_Object().id;
+                    rstd_try(heap_.make_immutable(buffer_id));
+                    constexpr auto type = builtins::typed_array::Type::Uint8;
+                    return heap_.make_typed_array(
+                        buffer_id, type, usize(), Some(bytes.len()),
+                        Some(realm().prototype(builtins::PrototypeIntrinsic::Uint8Array)));
+                };
+                auto value = make_value();
+                if (!value)
+                    return Err(Diagnostic{
+                        DiagnosticKind::HostError, {}, "cannot instantiate data module"_str});
+                Vec<HostModuleExport> exports;
+                auto name = string("default"_str);
+                heap_.create_binding(lexical.value(), JsString(name), true).unwrap();
+                heap_
+                    .initialize_binding(lexical.value(), name,
+                                        data->is_SourceObject() ? value->value() : Value{})
+                    .unwrap();
+                exports.push({rstd::move(name), value.unwrap()});
+                linked.records().push(LinkedModuleGraph::Record{
+                    ModuleInstance(rstd::move(exports), rstd::move(lexical),
+                                   rstd::move(namespace_object), realm().identity()),
+                    {}});
+            } else if (rstd_try(graph.is_host(id))) {
                 Vec<HostModuleExport> exports;
                 for (const auto &entry : rstd_try(graph.host_exports(id))) {
                     auto rooted = heap_.root(entry.value.value());
@@ -6609,7 +6843,12 @@ class Runtime {
                     heap_
                         .initialize_binding(
                             record.instance.environment_.value(), entry.local_name,
-                            linked.records()[index_of(target)].instance.namespace_object_.value())
+                            record.instance.script().module_requests()[entry.request].phase ==
+                                    ImportPhase::Defer
+                                ? deferred_namespace(linked, index_of(target),
+                                                     index_of(target) < first_new)
+                                : linked.records()[index_of(target)]
+                                      .instance.namespace_object_.value())
                         .unwrap();
                     continue;
                 }
@@ -6641,8 +6880,11 @@ class Runtime {
                 auto target = index_of(rstd_try(graph.requested(linked.ids()[i], request)));
                 if (rstd_try(graph.is_deferred(linked.ids()[i], request)))
                     deferred.push(usize(target));
-                else
-                    record.dependencies.push(usize(target));
+                else {
+                    auto phase = record.instance.script().module_requests()[request].phase;
+                    if (phase != ImportPhase::Source)
+                        record.requests.push({target, phase == ImportPhase::Defer});
+                }
             }
             if (!deferred.is_empty()) {
                 auto evaluate = [this, weak = linked.storage_.downgrade(),
@@ -6709,6 +6951,11 @@ class Runtime {
                 .set_module_namespace_exports(
                     record.instance.namespace_object_.value().as_Object().id, rstd::move(exports))
                 .unwrap();
+            if (record.deferred_namespace)
+                heap_
+                    .copy_deferred_exports(id(record.instance.namespace_object_),
+                                           id(*record.deferred_namespace))
+                    .unwrap();
         }
         return Ok(rstd::empty{});
     }
@@ -6971,8 +7218,12 @@ class Runtime {
         graph.records()[index].pending_async_dependencies = usize();
         stack.push(usize(index));
         Vec<usize> dependencies;
-        for (auto dependency : graph.records()[index].dependencies)
-            dependencies.push(usize(dependency));
+        for (auto request : graph.records()[index].requests) {
+            if (request.defer)
+                gather_async(graph, request.target, dependencies);
+            else
+                dependencies.push(usize(request.target));
+        }
         for (auto dependency : dependencies) {
             auto evaluated = evaluate_graph_record(graph, dependency, stack, next_index, depth + 1);
             auto completion = rstd_try(rstd::move(evaluated));
@@ -7051,6 +7302,31 @@ class Runtime {
         return Ok(rstd::move(result));
     }
 
+    static auto module_cycle_evaluated(const LinkedModuleGraph &graph, usize index) -> bool {
+        const auto &record = graph.records()[index];
+        return graph.records()[record.cycle_root].status ==
+               LinkedModuleGraph::EvaluationStatus::Evaluated;
+    }
+    static void gather_async(const LinkedModuleGraph &graph, usize index, Vec<usize> &out) {
+        using Status = LinkedModuleGraph::EvaluationStatus;
+        Vec<usize> pending;
+        pending.push(usize(index));
+        rstd::collections::HashSet<usize> visited;
+        while (!pending.is_empty()) {
+            auto next = pending.pop().unwrap();
+            if (!visited.insert(usize(next)))
+                continue;
+            const auto &record = graph.records()[next];
+            if (record.status == Status::Evaluating || module_cycle_evaluated(graph, next))
+                continue;
+            if (record.instance.has_top_level_await()) {
+                out.push(usize(next));
+                continue;
+            }
+            for (auto i = record.requests.len(); i > usize();)
+                pending.push(usize(record.requests[--i].target));
+        }
+    }
     auto evaluate_deferred(LinkedModuleGraph &graph, usize index)
         -> Result<Completion, Diagnostic> {
         using Status = LinkedModuleGraph::EvaluationStatus;
@@ -7067,12 +7343,13 @@ class Runtime {
             const auto &record = graph.records()[next];
             if (record.status == Status::Evaluating)
                 return Ok(type_error("cannot synchronously evaluate a module cycle"_str));
+            if (module_cycle_evaluated(graph, next))
+                continue;
             if (record.status == Status::EvaluatingAsync || record.instance.has_top_level_await())
                 return Ok(
                     type_error("cannot synchronously evaluate a graph with top-level await"_str));
-            if (record.status != Status::Evaluated)
-                for (auto dependency : record.dependencies)
-                    pending.push(usize(dependency));
+            for (auto request : record.requests)
+                pending.push(usize(request.target));
         }
         CounterGuard evaluating(active_module_evaluations_);
         auto result = rstd_try(evaluate_graph_entry(graph, index));
@@ -7150,6 +7427,48 @@ class Runtime {
     auto evaluate_module_graph_async(LinkedModuleGraph &graph, RunOptions options = {})
         -> Result<Execution, Diagnostic> {
         return evaluate_linked_module_async(graph, graph.root(), options);
+    }
+    auto import_deferred(LinkedModuleGraph &graph, ModuleId module, RunOptions options)
+        -> Result<ImportResult, Diagnostic> {
+        usize index{};
+        while (index < graph.ids().len() && graph.ids()[index] != module)
+            ++index;
+        if (index == graph.ids().len() || !owns_realm(graph.records()[index].instance.realm_id()))
+            return Err(Diagnostic{DiagnosticKind::HostError, {}, "unlinked deferred module"_str});
+        auto object = deferred_namespace(graph, index, true);
+        Vec<usize> dependencies;
+        gather_async(graph, index, dependencies);
+        if (dependencies.is_empty())
+            return Ok(ImportResult{Completion::normal(object), {}});
+        OperationContext context{*this};
+        auto created = rstd_try(
+            builtins::promise::capability(context, realm().promise_constructor().value(), {}));
+        if (created.is_Abrupt())
+            return Ok(ImportResult{rstd::move(created.as_Abrupt().completion), {}});
+        auto capability = created.as_Capability().value;
+        auto roots = builtins::promise::retain(context, capability);
+        auto remaining = make_rc<usize>(dependencies.len());
+        Vec<Value> captures;
+        captures.push(Value(capability.resolve));
+        auto fulfilled = make_host_function(
+            ""_str, 1,
+            [remaining](HostContext context, Value, slice<Value>,
+                        slice<Value> captures) -> Result<Completion, Diagnostic> {
+                auto counter = remaining;
+                if (--*counter.get() == usize())
+                    return context->call(captures[usize()], Value{}, {});
+                return Ok(Completion::normal(Value{}));
+            },
+            rstd::move(captures));
+        if (!fulfilled)
+            return Err(Diagnostic{
+                DiagnosticKind::HostError, {}, "cannot create async module reaction"_str});
+        for (auto dep : dependencies) {
+            auto execution = rstd_try(evaluate_linked_module_async(graph, dep, options));
+            (void)builtins::promise::perform_then(context, *execution.completion().value(),
+                                                  fulfilled->value(), capability.reject);
+        }
+        return Ok(ImportResult{Completion::normal(object), Some(Value(capability.promise))});
     }
     auto evaluate_module_graph_module_async(LinkedModuleGraph &graph, ModuleId module,
                                             RunOptions options = {})

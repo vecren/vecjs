@@ -46,6 +46,8 @@ class RealmRecord {
     Root object_prototype_;
     Root function_prototype_;
     Root throw_type_error_;
+    Option<Root> abstract_module_source_;
+    Option<Root> module_source_prototype_;
     Root array_prototype_;
     Root array_constructor_;
     Root array_buffer_prototype_;
@@ -115,6 +117,10 @@ class RealmRecord {
     Root eval_error_prototype_;
     Root uri_error_prototype_;
     Root aggregate_error_prototype_;
+    Root suppressed_error_prototype_;
+    Root disposable_prototype_;
+    Root async_disposable_prototype_;
+    Root shadow_realm_prototype_;
     struct TemplateObject {
         Script script;
         ExpressionId site;
@@ -305,6 +311,14 @@ class RealmRecord {
             return id(uri_error_prototype_);
         case builtins::PrototypeIntrinsic::AggregateError:
             return id(aggregate_error_prototype_);
+        case builtins::PrototypeIntrinsic::SuppressedError:
+            return id(suppressed_error_prototype_);
+        case builtins::PrototypeIntrinsic::DisposableStack:
+            return id(disposable_prototype_);
+        case builtins::PrototypeIntrinsic::ShadowRealm:
+            return id(shadow_realm_prototype_);
+        case builtins::PrototypeIntrinsic::AsyncDisposableStack:
+            return id(async_disposable_prototype_);
         case builtins::PrototypeIntrinsic::Int8Array:
             return id(typed_array_prototypes_[usize(0)]);
         case builtins::PrototypeIntrinsic::Uint8Array:
@@ -333,67 +347,72 @@ class RealmRecord {
         rstd::panic("invalid prototype intrinsic");
     }
     auto intrinsics() const -> builtins::Intrinsics {
-        return {
-            id(object_prototype_),
-            id(function_prototype_),
-            id(array_prototype_),
-            id(array_buffer_prototype_),
-            id(array_buffer_constructor_),
-            id(shared_array_buffer_prototype_),
-            id(shared_array_buffer_constructor_),
-            id(data_view_prototype_),
-            id(typed_array_prototype_),
-            {id(typed_array_prototypes_[usize(0)]), id(typed_array_prototypes_[usize(1)]),
-             id(typed_array_prototypes_[usize(2)]), id(typed_array_prototypes_[usize(3)]),
-             id(typed_array_prototypes_[usize(4)]), id(typed_array_prototypes_[usize(5)]),
-             id(typed_array_prototypes_[usize(6)]), id(typed_array_prototypes_[usize(7)]),
-             id(typed_array_prototypes_[usize(8)]), id(typed_array_prototypes_[usize(9)]),
-             id(typed_array_prototypes_[usize(10)]), id(typed_array_prototypes_[usize(11)])},
-            {id(typed_array_constructors_[usize(0)]), id(typed_array_constructors_[usize(1)]),
-             id(typed_array_constructors_[usize(2)]), id(typed_array_constructors_[usize(3)]),
-             id(typed_array_constructors_[usize(4)]), id(typed_array_constructors_[usize(5)]),
-             id(typed_array_constructors_[usize(6)]), id(typed_array_constructors_[usize(7)]),
-             id(typed_array_constructors_[usize(8)]), id(typed_array_constructors_[usize(9)]),
-             id(typed_array_constructors_[usize(10)]), id(typed_array_constructors_[usize(11)])},
-            id(boolean_prototype_),
-            id(number_prototype_),
-            id(bigint_prototype_),
-            id(date_prototype_),
-            id(duration_prototype_),
-            id(plain_time_prototype_),
-            id(zoned_date_time_prototype_),
-            id(plain_year_month_prototype_),
-            id(plain_month_day_prototype_),
-            id(plain_date_time_prototype_),
-            id(plain_date_prototype_),
-            id(instant_prototype_),
-            id(string_prototype_),
-            id(symbol_prototype_),
-            id(iterator_prototype_),
-            id(array_iterator_prototype_),
-            id(string_iterator_prototype_),
-            id(regexp_string_iterator_prototype_),
-            id(iterator_wrapper_prototype_),
-            id(iterator_helper_prototype_),
-            id(array_values_),
-            id(iterator_constructor_),
-            id(promise_constructor_),
-            id(promise_prototype_),
-            {id(error_prototype_), id(eval_error_prototype_), id(range_error_prototype_),
-             id(reference_error_prototype_), id(syntax_error_prototype_), id(type_error_prototype_),
-             id(uri_error_prototype_), id(aggregate_error_prototype_)},
-            id(async_from_sync_prototype_),
-            id(map_prototype_),
-            id(map_iterator_prototype_),
-            id(set_prototype_),
-            id(set_iterator_prototype_),
-            id(weak_map_prototype_),
-            id(weak_set_prototype_),
-            id(weak_ref_prototype_),
-            id(finalization_prototype_),
-            id(regexp_prototype_),
-            id(regexp_constructor_),
-            id(array_constructor_)};
+        return {id(object_prototype_),
+                id(function_prototype_),
+                id(array_prototype_),
+                id(array_buffer_prototype_),
+                id(array_buffer_constructor_),
+                id(shared_array_buffer_prototype_),
+                id(shared_array_buffer_constructor_),
+                id(data_view_prototype_),
+                id(typed_array_prototype_),
+                {id(typed_array_prototypes_[usize(0)]), id(typed_array_prototypes_[usize(1)]),
+                 id(typed_array_prototypes_[usize(2)]), id(typed_array_prototypes_[usize(3)]),
+                 id(typed_array_prototypes_[usize(4)]), id(typed_array_prototypes_[usize(5)]),
+                 id(typed_array_prototypes_[usize(6)]), id(typed_array_prototypes_[usize(7)]),
+                 id(typed_array_prototypes_[usize(8)]), id(typed_array_prototypes_[usize(9)]),
+                 id(typed_array_prototypes_[usize(10)]), id(typed_array_prototypes_[usize(11)])},
+                {id(typed_array_constructors_[usize(0)]), id(typed_array_constructors_[usize(1)]),
+                 id(typed_array_constructors_[usize(2)]), id(typed_array_constructors_[usize(3)]),
+                 id(typed_array_constructors_[usize(4)]), id(typed_array_constructors_[usize(5)]),
+                 id(typed_array_constructors_[usize(6)]), id(typed_array_constructors_[usize(7)]),
+                 id(typed_array_constructors_[usize(8)]), id(typed_array_constructors_[usize(9)]),
+                 id(typed_array_constructors_[usize(10)]),
+                 id(typed_array_constructors_[usize(11)])},
+                id(boolean_prototype_),
+                id(number_prototype_),
+                id(bigint_prototype_),
+                id(date_prototype_),
+                id(duration_prototype_),
+                id(plain_time_prototype_),
+                id(zoned_date_time_prototype_),
+                id(plain_year_month_prototype_),
+                id(plain_month_day_prototype_),
+                id(plain_date_time_prototype_),
+                id(plain_date_prototype_),
+                id(instant_prototype_),
+                id(string_prototype_),
+                id(symbol_prototype_),
+                id(iterator_prototype_),
+                id(array_iterator_prototype_),
+                id(string_iterator_prototype_),
+                id(regexp_string_iterator_prototype_),
+                id(iterator_wrapper_prototype_),
+                id(iterator_helper_prototype_),
+                id(array_values_),
+                id(iterator_constructor_),
+                id(promise_constructor_),
+                id(promise_prototype_),
+                {id(error_prototype_), id(eval_error_prototype_), id(range_error_prototype_),
+                 id(reference_error_prototype_), id(syntax_error_prototype_),
+                 id(type_error_prototype_), id(uri_error_prototype_),
+                 id(aggregate_error_prototype_), id(suppressed_error_prototype_)},
+                id(async_from_sync_prototype_),
+                id(map_prototype_),
+                id(map_iterator_prototype_),
+                id(set_prototype_),
+                id(set_iterator_prototype_),
+                id(weak_map_prototype_),
+                id(weak_set_prototype_),
+                id(weak_ref_prototype_),
+                id(finalization_prototype_),
+                id(regexp_prototype_),
+                id(regexp_constructor_),
+                id(array_constructor_),
+                id(disposable_prototype_),
+                id(async_disposable_prototype_),
+                id(async_iterator_prototype_),
+                id(shadow_realm_prototype_)};
     }
     auto make_builtin(NativeFunction function, ref<str> name, unsigned length,
                       NativeClosure closure = NativeClosure::Empty()) -> Root {
@@ -412,6 +431,35 @@ class RealmRecord {
                 id(root), {string("name"_str), Value::String(string(name)), false, false, true})
             .unwrap();
         return root;
+    }
+    auto abstract_module_source() -> Value {
+        if (!abstract_module_source_) {
+            auto ctor =
+                make_builtin(NativeFunction::AbstractModuleSource, "AbstractModuleSource"_str, 0);
+            auto prototype = heap_.make_object(Some(id(object_prototype_))).unwrap();
+            auto getter =
+                make_builtin(NativeFunction::ModuleSourceTag, "get [Symbol.toStringTag]"_str, 0);
+            (void)heap_
+                .define_data_property(
+                    id(ctor), {string("prototype"_str), prototype.value(), false, false, false})
+                .unwrap();
+            (void)heap_
+                .define_data_property(id(prototype),
+                                      {string("constructor"_str), ctor.value(), true, false, true})
+                .unwrap();
+            (void)heap_
+                .define_accessor_property(id(prototype),
+                                          {JsSymbol::well_known(WellKnownSymbol::ToStringTag),
+                                           getter.value(), Value{}, false, true})
+                .unwrap();
+            module_source_prototype_ = Some(heap_.make_object(Some(id(prototype))).unwrap());
+            abstract_module_source_ = Some(rstd::move(ctor));
+        }
+        return abstract_module_source_->value();
+    }
+    auto make_module_source(JsString name) -> Result<Root, HeapError> {
+        (void)abstract_module_source();
+        return heap_.make_module_source(id(*module_source_prototype_), rstd::move(name));
     }
     template <class Context> void initialize(Context &context) {
         rstd_assert(context.intrinsics().object_prototype == id(object_prototype_));
@@ -683,7 +731,11 @@ class RealmRecord {
           range_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
           eval_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
           uri_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
-          aggregate_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()) {
+          aggregate_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
+          suppressed_error_prototype_(heap_.make_object(Some(id(error_prototype_))).unwrap()),
+          disposable_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          async_disposable_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          shadow_realm_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()) {
         for (unsigned i = 0; i < 12; ++i) {
             typed_array_prototypes_.push(
                 heap_.make_object(Some(id(typed_array_prototype_))).unwrap());

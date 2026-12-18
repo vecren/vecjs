@@ -34,16 +34,24 @@ struct ScopeId {
     usize index;
 };
 enum class UnaryOperator { Plus, Minus, Not, BitNot, Void, TypeOf, Delete };
-enum class DeclarationKind { Var, Let, Const, Import };
+enum class DeclarationKind { Var, Let, Const, Import, Using, AwaitUsing };
+constexpr auto is_resource_binding(DeclarationKind kind) -> bool {
+    return kind == DeclarationKind::Using || kind == DeclarationKind::AwaitUsing;
+}
+constexpr auto is_const_binding(DeclarationKind kind) -> bool {
+    return kind == DeclarationKind::Const || is_resource_binding(kind);
+}
 struct ModuleAttribute {
     JsString key;
     JsString value;
 };
+enum class ImportPhase { Evaluation, Source, Defer };
 struct ModuleRequest {
     JsString specifier;
     Vec<ModuleAttribute> attributes;
     Span span{};
     bool namespace_only{};
+    ImportPhase phase{};
     auto matches(const JsString &name, slice<ModuleAttribute> other) const -> bool {
         if (specifier != name || attributes.len() != other.len())
             return false;
@@ -57,7 +65,7 @@ struct ModuleRequest {
         return true;
     }
     auto equivalent(const ModuleRequest &other) const -> bool {
-        return matches(other.specifier, other.attributes.as_slice());
+        return phase == other.phase && matches(other.specifier, other.attributes.as_slice());
     }
 };
 enum class ImportNameKind { Default, Named, Namespace };
@@ -140,7 +148,7 @@ class ExpressionData {
         (Template, (Vec<TemplatePart> parts; Vec<ExpressionId> substitutions;)),
         (TaggedTemplate, (ExpressionId callee; ExpressionId literal;)),
         (New, (ExpressionId callee; Vec<ExpressionElement> arguments;)), (NewTarget), (ImportMeta),
-        (ImportCall, (ExpressionId specifier; Option<ExpressionId> options;)),
+        (ImportCall, (ExpressionId specifier; Option<ExpressionId> options; ImportPhase phase;)),
         (Object, (Vec<ObjectEntry> entries; bool trailing_comma;)),
         (Array, (Vec<Option<ExpressionElement>> elements; bool trailing_comma;)),
         (Member, (ExpressionId base; ExpressionId key;)),
@@ -206,6 +214,17 @@ struct ScopeInfo {
     Vec<DeclaredName> var_names;
     Vec<FunctionDeclaration> functions;
     bool var_scope{};
+
+    auto resource_kind() const -> Option<DeclarationKind> {
+        Option<DeclarationKind> kind;
+        for (const auto &binding : lexical_names) {
+            if (binding.kind == DeclarationKind::AwaitUsing)
+                return Some(DeclarationKind::AwaitUsing);
+            if (binding.kind == DeclarationKind::Using)
+                kind = Some(DeclarationKind::Using);
+        }
+        return kind;
+    }
 };
 
 struct SwitchClause {

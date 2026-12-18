@@ -17,8 +17,12 @@ class ImportHostState {
     using GraphStorage = ::alloc::boxed::Box<LinkedModuleGraph>;
     Vec<GraphStorage> graphs_;
     RunOptions options_;
-    auto evaluate(Runtime &runtime, RealmId identity, ModuleId module)
+    auto evaluate(Runtime &runtime, RealmId identity, ModuleId module, ImportPhase phase)
         -> Result<ImportResult, Diagnostic> {
+        if (phase == ImportPhase::Source) {
+            auto source = rstd_try(loader_.graph().module_source(module));
+            return Ok(ImportResult{Completion::normal(rstd::move(source)), {}});
+        }
         auto *graph = graph_for(identity);
         if (!graph) {
             auto linked = rstd_try(runtime.link_module_graph(identity, loader_.graph(), module));
@@ -26,6 +30,8 @@ class ImportHostState {
             graph = graph_for(identity);
         } else
             rstd_try(runtime.extend_module_graph(*graph, loader_.graph(), module));
+        if (phase == ImportPhase::Defer)
+            return runtime.import_deferred(*graph, module, options_);
         auto evaluated =
             rstd_try(runtime.evaluate_module_graph_module_async(*graph, module, options_));
         auto namespace_object = rstd_try(runtime.module_graph_namespace_for(*graph, module));
@@ -88,23 +94,31 @@ class ImportHostState {
         requires(rstd::mtp::same_as<Referrer, RealmId> ||
                  rstd::mtp::same_as<Referrer, ScriptOrModule>)
     auto load(Runtime &runtime, const Referrer &referrer, const JsString &specifier,
-              slice<ModuleAttribute> attributes) -> Result<ImportResult, Diagnostic> {
+              slice<ModuleAttribute> attributes, ImportPhase phase = {})
+        -> Result<ImportResult, Diagnostic> {
         auto loaded = loader_.load_request(referrer, specifier, attributes);
         if (loaded.is_err())
             return Err(loaded.unwrap_err().diagnostic);
         if constexpr (rstd::mtp::same_as<Referrer, RealmId>)
-            return evaluate(runtime, referrer, loaded.unwrap());
+            return evaluate(runtime, referrer, loaded.unwrap(), phase);
         else
-            return evaluate(runtime, referrer.realm_id(), loaded.unwrap());
+            return evaluate(runtime, referrer.realm_id(), loaded.unwrap(), phase);
     }
 };
+inline auto load_phase_import(Runtime &runtime, void *opaque,
+                              const Option<ScriptOrModule> &referrer, const JsString &specifier,
+                              slice<ModuleAttribute> attributes, ImportPhase phase)
+    -> Result<ImportResult, Diagnostic> {
+    auto &state = *static_cast<ImportHostState *>(opaque);
+    if (referrer.is_none())
+        return state.load(runtime, runtime.realm_id(), specifier, attributes, phase);
+    return state.load(runtime, *referrer, specifier, attributes, phase);
+}
 inline auto load_dynamic_import(Runtime &runtime, void *opaque,
                                 const Option<ScriptOrModule> &referrer, const JsString &specifier,
                                 slice<ModuleAttribute> attributes)
     -> Result<ImportResult, Diagnostic> {
-    auto &state = *static_cast<ImportHostState *>(opaque);
-    if (referrer.is_none())
-        return state.load(runtime, runtime.realm_id(), specifier, attributes);
-    return state.load(runtime, *referrer, specifier, attributes);
+    return load_phase_import(runtime, opaque, referrer, specifier, attributes,
+                             ImportPhase::Evaluation);
 }
 } // namespace vecjs::host

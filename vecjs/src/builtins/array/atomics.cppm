@@ -39,6 +39,15 @@ inline auto operation(NativeFunction function) -> AtomicOperation {
 template <class Context>
 auto invoke(Context &context, NativeFunction function, slice<Value> args, Span span)
     -> Result<Completion, Diagnostic> {
+    if (function == NativeFunction::AtomicsPause) {
+        auto count = argument(args, 0);
+        if (!count.is_Undefined() &&
+            (!count.is_Number() || !f64(count.as_Number().value).is_finite() ||
+             f64(count.as_Number().value).trunc().to_primitive() != count.as_Number().value))
+            return Ok(context.type_error("Atomics.pause expects an integer"_str));
+        rstd::hint::spin_loop();
+        return normal(Value{});
+    }
     if (function == NativeFunction::AtomicsIsLockFree) {
         auto size = rstd_try(coercion::to_integer(context, argument(args, 0), span));
         if (size.abrupt())
@@ -59,6 +68,8 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
                         bounds->type != binary_numeric::ElementType::BigInt64
                   : !binary_numeric::unclamped_integer(bounds->type)))
         return Ok(context.type_error("Atomics requires an in-bounds integer TypedArray"_str));
+    if (!waitable && function != NativeFunction::AtomicsLoad && heap.is_immutable(bounds->buffer))
+        return Ok(context.type_error("immutable Atomics buffer"_str));
     if (waiting && heap.shared_array_buffer_snapshot(bounds->buffer).unwrap().is_none())
         return Ok(context.type_error("Atomics.wait requires a SharedArrayBuffer"_str));
     auto index = rstd_try(coercion::to_index(context, argument(args, 1), span));
@@ -161,6 +172,7 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     method(context, id, NativeFunction::AtomicsAnd, "and"_str, 3);
     method(context, id, NativeFunction::AtomicsOr, "or"_str, 3);
     method(context, id, NativeFunction::AtomicsXor, "xor"_str, 3);
+    method(context, id, NativeFunction::AtomicsPause, "pause"_str, 0);
     method(context, id, NativeFunction::AtomicsIsLockFree, "isLockFree"_str, 1);
     method(context, id, NativeFunction::AtomicsWait, "wait"_str, 4);
     method(context, id, NativeFunction::AtomicsWaitAsync, "waitAsync"_str, 4);

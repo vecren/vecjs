@@ -106,8 +106,7 @@ class GlobalEnvironment {
     }
     void create_lexical(EnvironmentId environment, const ScopeInfo &scope) {
         for (const auto &decl : scope.lexical_names) {
-            bool mutable_ =
-                decl.kind != DeclarationKind::Const && decl.kind != DeclarationKind::Import;
+            bool mutable_ = !is_const_binding(decl.kind) && decl.kind != DeclarationKind::Import;
             heap_.create_binding(environment, JsString(decl.name), mutable_, !mutable_).unwrap();
         }
     }
@@ -884,7 +883,7 @@ class GlobalEnvironment {
         for (const auto &decl : scope.lexical_names) {
             if (decl.kind == DeclarationKind::Import)
                 continue;
-            bool mutable_ = decl.kind != DeclarationKind::Const;
+            bool mutable_ = !is_const_binding(decl.kind);
             heap_.create_binding(environment, JsString(decl.name), mutable_, !mutable_).unwrap();
         }
     }

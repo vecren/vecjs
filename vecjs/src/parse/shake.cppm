@@ -46,7 +46,8 @@ class ModuleShaker {
         if (!statement.is_Variable())
             return nullptr;
         const auto &decl = statement.as_Variable();
-        if (decl.kind == DeclarationKind::Var || decl.declarations.len() != usize(1))
+        if (decl.kind == DeclarationKind::Var || is_resource_binding(decl.kind) ||
+            decl.declarations.len() != usize(1))
             return nullptr;
         const auto &entry = decl.declarations[usize()];
         if (entry.initializer && !pure(script, *entry.initializer))

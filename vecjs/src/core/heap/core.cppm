@@ -368,22 +368,46 @@ class LiteralValues {
     }
 };
 
+enum class DisposeCall { Method, Adopt, Defer };
+struct DisposableResource {
+    Value input;
+    Value method;
+    DisposeCall call;
+    bool async;
+    bool sync_fallback{};
+};
+struct DisposableState {
+    Vec<DisposableResource> entries;
+    Option<Value> failure;
+    bool async{};
+    bool disposed{};
+    bool needs_await{};
+    bool awaited{};
+    template <class Visit> void trace(Visit &visit) const {
+        for (const auto &entry : entries) {
+            visit(entry.input);
+            visit(entry.method);
+        }
+        if (failure)
+            visit(*failure);
+    }
+};
+
 class ObjectData {
-    RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)),
-              (RegExp, (Rc<regexp::Program> value; bool legacy;)),
+    RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RawJson),
+              (RegExp, (Rc<regexp::Program> value; bool legacy;)), (ModuleSource, (JsString name;)),
+              (ShadowRealm, (RealmId realm;)),
               (Host, (HostBrand brand; rstd::uint64_t identity; Vec<Value> references;)),
               (Ordinary, (mutable LiteralValues values;)), (Arguments),
-              (Array, (ArrayElements elements;)), (Error), (Boolean, (bool value;)),
-              (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
-              (PlainTime, (temporal::PlainTime value;)),
+              (Array, (ArrayElements elements;)), (Error, (JsString stack;)),
+              (Boolean, (bool value;)), (Number, (double value;)), (BigInt, (JsBigInt value;)),
+              (Date, (double value;)), (PlainTime, (temporal::PlainTime value;)),
               (ZonedDateTime, (temporal::ZonedDateTime value;)),
               (PlainYearMonth, (temporal::ReferenceDate value;)),
               (PlainMonthDay, (temporal::ReferenceDate value;)),
               (PlainDateTime, (temporal::PlainDateTime value;)),
-              (PlainDate, (temporal::PlainDate value;)),
-              (Instant, (temporal::Instant value;)),
-              (Duration, (Rc<temporal::Duration> value;)),
-              (ArrayBuffer, (ArrayBufferData value;)),
+              (PlainDate, (temporal::PlainDate value;)), (Instant, (temporal::Instant value;)),
+              (Duration, (Rc<temporal::Duration> value;)), (ArrayBuffer, (ArrayBufferData value;)),
               (SharedArrayBuffer, (SharedArrayBufferData value;)),
               (DataView, (DataViewSnapshot value;)), (TypedArray, (TypedArraySnapshot value;)),
               (String, (JsString value;)), (Symbol, (JsSymbol value;)),
@@ -393,6 +417,7 @@ class ObjectData {
               (WeakRef, (Option<collection::WeakTarget> target;)),
               (WeakMap, (collection::WeakTable value;)), (WeakSet, (collection::WeakTable value;)),
               (FinalizationRegistry, (FinalizationData value;)),
+              (Disposable, (Box<DisposableState> state;)),
               (AsyncFromSyncIterator, (IteratorRecordData record;)),
               (IteratorWrapper, (IteratorRecordData record;)), (Generator, (GeneratorData value;)),
               (AsyncGenerator, (Box<AsyncGeneratorData> value;)),
@@ -1035,6 +1060,8 @@ struct Object {
             value(data.as_Iterator().value.snapshot.source);
         if (data.is_IteratorWrapper())
             data.as_IteratorWrapper().record.trace(value);
+        if (data.is_Disposable())
+            (*data.as_Disposable().state).trace(value);
         if (data.is_AsyncFromSyncIterator())
             data.as_AsyncFromSyncIterator().record.trace(value);
         if (data.is_IteratorHelper() && (*data.as_IteratorHelper().value).snapshot.is_some()) {
@@ -1111,6 +1138,8 @@ struct Object {
         if (data.is_Iterator())
             mark_value(data.as_Iterator().value.snapshot.source);
         auto mark_iterator = [&](const IteratorRecordData &record) { record.trace(mark_value); };
+        if (data.is_Disposable())
+            (*data.as_Disposable().state).trace(mark_value);
         if (data.is_AsyncFromSyncIterator())
             mark_iterator(data.as_AsyncFromSyncIterator().record);
         if (data.is_IteratorWrapper())
@@ -3016,7 +3045,8 @@ class Heap {
             auto value = rstd_try(read_typed_array_element(id, *index));
             if (value.is_none())
                 return Ok(None<Property>());
-            return Ok(Some(Property(DataProperty{key, *value, true, true, true})));
+            bool writable = !is_immutable(object->data.as_TypedArray().value.buffer);
+            return Ok(Some(Property(DataProperty{key, *value, writable, true, writable})));
         }
         if (const auto *value = object->packed_element(key))
             return Ok(Some(Property(DataProperty{key, *value})));
@@ -3401,6 +3431,15 @@ class Heap {
         if (object->data.is_ModuleNamespace() && key.is_string())
             return Err(HeapError::RequiresCall);
         if (auto numeric = rstd_try(typed_array_numeric_index(id, key)); numeric.is_some()) {
+            if (is_immutable(object->data.as_TypedArray().value.buffer)) {
+                auto value = rstd_try(read_typed_array_index(id, *numeric));
+                return Ok(PropertyDefinition::Defined(
+                    value.is_some() && !descriptor.is_accessor() &&
+                    (!descriptor.configurable || !*descriptor.configurable) &&
+                    (!descriptor.writable || !*descriptor.writable) &&
+                    (!descriptor.enumerable || *descriptor.enumerable) &&
+                    (!descriptor.value || same_value(*descriptor.value, *value))));
+            }
             if (rstd_try(typed_array_integer_index(id, *numeric)).is_none() ||
                 (descriptor.configurable.is_some() && !*descriptor.configurable) ||
                 (descriptor.enumerable.is_some() && !*descriptor.enumerable) ||
@@ -3452,15 +3491,29 @@ class Heap {
             return Err(HeapError::RequiresConversion);
         return Ok(bool(result.as_Defined().success));
     }
-    auto make_module_namespace() -> Result<Root, HeapError> {
+    auto make_module_source(ObjectId prototype, JsString name) -> Result<Root, HeapError> {
+        auto object = rstd_try(make_object(Some(prototype)));
+        auto *entry = rstd_try(storage_.get()->resolve(object.value().as_Object().id));
+        entry->data = ObjectData::ModuleSource(rstd::move(name));
+        return Ok(rstd::move(object));
+    }
+    auto module_source_tag(const Value &value) const -> Value {
+        if (value.is_Object()) {
+            auto object = storage_.get()->resolve(value.as_Object().id);
+            if (object && (*object)->data.is_ModuleSource())
+                return Value::String((*object)->data.as_ModuleSource().name);
+        }
+        return Value{};
+    }
+    auto make_module_namespace(bool deferred = false) -> Result<Root, HeapError> {
         auto root = rstd_try(make_object());
         auto id = root.value().as_Object().id;
-        (void)rstd_try(
-            ordinary_define(id, JsSymbol::well_known(WellKnownSymbol::ToStringTag),
-                            {.value = Some(Value::String(JsString::from_utf8("Module"_str))),
-                             .writable = Some(false),
-                             .enumerable = Some(false),
-                             .configurable = Some(false)}));
+        (void)rstd_try(ordinary_define(id, JsSymbol::well_known(WellKnownSymbol::ToStringTag),
+                                       {.value = Some(Value::String(JsString::from_utf8(
+                                            deferred ? "Deferred Module"_str : "Module"_str))),
+                                        .writable = Some(false),
+                                        .enumerable = Some(false),
+                                        .configurable = Some(false)}));
         auto *object = rstd_try(storage_.get()->resolve(id));
         object->data = ObjectData::ModuleNamespace(Vec<ModuleNamespaceExport>{}, false);
         object->extensible = false;
@@ -3485,6 +3538,16 @@ class Heap {
                 rstd::swap(exports[j], exports[j - usize(1)]);
         object->data = ObjectData::ModuleNamespace(rstd::move(exports), true);
         return Ok(rstd::empty{});
+    }
+    auto copy_deferred_exports(ObjectId source, ObjectId target) -> Result<rstd::empty, HeapError> {
+        const auto &data = rstd_try(storage_.get()->resolve(source))->data;
+        if (!data.is_ModuleNamespace() || !data.as_ModuleNamespace().configured)
+            return Err(HeapError::RequiresCall);
+        Vec<ModuleNamespaceExport> exports;
+        for (const auto &entry : data.as_ModuleNamespace().exports)
+            if (!entry.name.equals_ascii("then"_str))
+                exports.push(ModuleNamespaceExport(entry));
+        return set_module_namespace_exports(target, rstd::move(exports));
     }
     auto is_module_namespace(ObjectId id) const -> Result<bool, HeapError> {
         return Ok(bool(rstd_try(storage_.get()->resolve(id))->data.is_ModuleNamespace()));
@@ -4666,20 +4729,76 @@ class Heap {
             return Ok(Some(Value::String(data.as_String().value)));
         return Ok(None<Value>());
     }
-    auto make_error(ObjectId prototype) -> Result<Root, HeapError> {
+    auto make_shadow_realm(ObjectId prototype, RealmId realm) -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(Some(prototype)));
-        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data = ObjectData::Error();
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::ShadowRealm(realm);
+        return Ok(rstd::move(root));
+    }
+    auto shadow_realm(const Value &value) const -> Option<RealmId> {
+        if (!value.is_Object())
+            return None();
+        const auto &data = storage_->resolve(value.as_Object().id).unwrap()->data;
+        if (!data.is_ShadowRealm())
+            return None();
+        return Some(RealmId(data.as_ShadowRealm().realm));
+    }
+    auto make_disposable(ObjectId prototype, bool async) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        DisposableState state;
+        state.async = async;
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::Disposable(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto disposable_state(const Value &value) -> DisposableState * {
+        if (!value.is_Object())
+            return nullptr;
+        auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_Disposable() ? &*data.as_Disposable().state : nullptr;
+    }
+    auto error_stack(ObjectId id) const -> Value {
+        const auto &data = storage_.get()->resolve(id).unwrap()->data;
+        return data.is_Error() ? Value::String(data.as_Error().stack) : Value{};
+    }
+    auto is_error(const Value &value) const -> bool {
+        return value.is_Object() &&
+               storage_.get()->resolve(value.as_Object().id).unwrap()->data.is_Error();
+    }
+    auto make_raw_json(JsString text) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(None()));
+        auto id = root.value().as_Object().id;
+        rstd_try(storage_.get()->resolve(id))->data = ObjectData::RawJson();
+        (void)rstd_try(
+            define_data_property(id, {JsString::from_utf8("rawJSON"_str),
+                                      Value::String(rstd::move(text)), false, true, false}));
+        (void)rstd_try(prevent_extensions(id));
+        return Ok(rstd::move(root));
+    }
+    auto is_raw_json(Value value) const -> bool {
+        return value.is_Object() &&
+               storage_.get()->resolve(value.as_Object().id).unwrap()->data.is_RawJson();
+    }
+    auto make_error(ObjectId prototype, JsString stack = {}) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::Error(rstd::move(stack));
+        return Ok(rstd::move(root));
+    }
+    auto make_array_buffer(ArrayBufferData buffer, Option<ObjectId> prototype)
+        -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(prototype));
+        auto length = buffer.byte_length();
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::ArrayBuffer(rstd::move(buffer));
+        storage_.get()->account_allocation(length);
         return Ok(rstd::move(root));
     }
     auto make_array_buffer(usize length, Option<usize> maximum, Option<ObjectId> prototype)
         -> Result<Root, HeapError> {
         if (maximum.is_some() && length > *maximum)
             return Err(HeapError::InvalidArrayBufferLength);
-        auto root = rstd_try(make_object(prototype));
-        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
-            ObjectData::ArrayBuffer(ArrayBufferData(length, maximum));
-        storage_.get()->account_allocation(length);
-        return Ok(rstd::move(root));
+        return make_array_buffer(ArrayBufferData(length, maximum), prototype);
     }
     auto make_shared_array_buffer(SharedArrayBufferData buffer, Option<ObjectId> prototype)
         -> Result<Root, HeapError> {
@@ -4735,6 +4854,18 @@ class Heap {
         return Ok(Some(ArrayBufferSnapshot{buffer.byte_length(), buffer.max_byte_length(),
                                            buffer.resizable(), buffer.detached()}));
     }
+    auto is_immutable(ObjectId id) const -> bool {
+        const auto &data = storage_.get()->resolve(id).unwrap()->data;
+        return data.is_ArrayBuffer() && data.as_ArrayBuffer().value.immutable();
+    }
+    auto make_immutable(ObjectId id) -> Result<rstd::empty, HeapError> {
+        auto &data = rstd_try(storage_.get()->resolve(id))->data;
+        if (!data.is_ArrayBuffer() || data.as_ArrayBuffer().value.detached() ||
+            data.as_ArrayBuffer().value.resizable())
+            return Err(HeapError::InvalidArrayBufferLength);
+        data.as_ArrayBuffer().value.make_immutable();
+        return Ok(rstd::empty{});
+    }
     auto resize_array_buffer(ObjectId id, usize length) -> Result<bool, HeapError> {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_ArrayBuffer())
@@ -4750,6 +4881,8 @@ class Heap {
     auto detach_array_buffer(ObjectId id) -> Result<bool, HeapError> {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
         if (!data.is_ArrayBuffer())
+            return Ok(false);
+        if (data.as_ArrayBuffer().value.immutable())
             return Ok(false);
         data.as_ArrayBuffer().value.detach();
         return Ok(true);
@@ -5181,6 +5314,9 @@ class Heap {
         case ObjectData::Tag::Symbol:
         case ObjectData::Tag::BigInt:
         case ObjectData::Tag::Iterator:
+        case ObjectData::Tag::RawJson:
+        case ObjectData::Tag::ShadowRealm:
+        case ObjectData::Tag::Disposable:
         case ObjectData::Tag::AsyncFromSyncIterator:
         case ObjectData::Tag::IteratorWrapper:
         case ObjectData::Tag::Promise:
@@ -5188,6 +5324,7 @@ class Heap {
         case ObjectData::Tag::AsyncExecution:
         case ObjectData::Tag::Generator:
         case ObjectData::Tag::IteratorHelper:
+        case ObjectData::Tag::ModuleSource:
         case ObjectData::Tag::ModuleNamespace:
         case ObjectData::Tag::Duration:
         case ObjectData::Tag::PlainTime:

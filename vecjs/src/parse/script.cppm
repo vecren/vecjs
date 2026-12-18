@@ -42,6 +42,7 @@ class Parser {
     bool type_angles_{};
     Option<Span> legacy_;
     Option<Token> lookahead_;
+    Option<Token> second_lookahead_;
     ScopeId scope_{usize()};
     struct BlockFunction {
         ScopeId scope;
@@ -114,9 +115,11 @@ class Parser {
         if (transform_ && current_.span.begin != current_.span.end)
             transform_->token(current_.span);
         previous_end_ = current_.span.end;
-        if (lookahead_.is_some())
+        if (lookahead_.is_some()) {
             current_ = lookahead_.take().unwrap();
-        else
+            if (second_lookahead_)
+                lookahead_ = second_lookahead_.take();
+        } else
             current_ = rstd_try(lexer_.next(goal));
         if (transform_ && current_.data.is_Identifier())
             transform_->identifier(current_.data.as_Identifier().value);
@@ -133,6 +136,13 @@ class Parser {
         if (lookahead_.is_none())
             lookahead_ = Some(rstd_try(lexer_.next(goal)));
         return Ok(&*lookahead_);
+    }
+    auto peek_second_token(LexicalGoal goal = LexicalGoal::Div)
+        -> Result<const Token *, Diagnostic> {
+        rstd_assert(lookahead_.is_some());
+        if (!second_lookahead_)
+            second_lookahead_ = Some(rstd_try(lexer_.next(goal)));
+        return Ok(&*second_lookahead_);
     }
     auto keyword(ref<str> name) const -> bool {
         return word(name) && !current_.data.as_Identifier().escaped;
@@ -162,6 +172,9 @@ class Parser {
                 return true;
         return false;
     }
+    auto await_identifier_reserved() const -> bool {
+        return script_.is_module() || await_reserved_;
+    }
     auto binding_name(bool lexical = false, bool binding = true) -> Result<JsString, Diagnostic> {
         if (!current_.data.is_Identifier())
             return Err(error("expected binding identifier"_str));
@@ -171,7 +184,7 @@ class Parser {
             return Err(error("let is not a lexical binding name"_str));
         if (yield_reserved_ && word("yield"_str))
             return Err(error("yield is reserved in a generator"_str));
-        if (await_reserved_ && word("await"_str))
+        if (await_identifier_reserved() && word("await"_str))
             return Err(error("await is reserved in this context"_str));
         if (strict_) {
             if (binding && (word("eval"_str) || word("arguments"_str)))
@@ -327,7 +340,7 @@ class Parser {
         for (const auto &name : pattern.bound_names)
             if (reserved_word(name.name) ||
                 (yield_reserved_ && name.name == JsString::from_utf8("yield"_str)) ||
-                (await_reserved_ && name.name == JsString::from_utf8("await"_str)) ||
+                (await_identifier_reserved() && name.name == JsString::from_utf8("await"_str)) ||
                 (lexical && name.name == JsString::from_utf8("let"_str)) ||
                 (strict_ && (strict_reserved_word(name.name) || name.name == eval_name_ ||
                              name.name == arguments_name_)))
@@ -1227,7 +1240,8 @@ class Parser {
             if (name.identifier.is_none() || reserved_word(*name.identifier) ||
                 (strict_ && strict_reserved_word(*name.identifier)) ||
                 (!arguments_allowed_ && *name.identifier == arguments_name_) ||
-                (await_reserved_ && *name.identifier == JsString::from_utf8("await"_str)) ||
+                (await_identifier_reserved() &&
+                 *name.identifier == JsString::from_utf8("await"_str)) ||
                 (yield_reserved_ && *name.identifier == JsString::from_utf8("yield"_str)))
                 return Err(error("invalid shorthand property"_str));
             if (*name.identifier == JsString::from_utf8("await"_str))
@@ -1718,6 +1732,20 @@ class Parser {
         if (keyword("import"_str)) {
             auto keyword_span = current_.span;
             rstd_try(advance(LexicalGoal::Div));
+            auto phase = ImportPhase::Evaluation;
+            if (is(Punctuator::Dot)) {
+                rstd_try(advance(LexicalGoal::Div));
+                if (keyword("meta"_str)) {
+                    if (!script_.is_module())
+                        return Err(error("import.meta requires module source"_str));
+                    rstd_try(advance(LexicalGoal::Div));
+                    return Ok(add(begin, ExpressionData::ImportMeta()));
+                }
+                if (!keyword("source"_str) && !keyword("defer"_str))
+                    return Err(error("expected import.meta, import.source or import.defer"_str));
+                phase = keyword("source"_str) ? ImportPhase::Source : ImportPhase::Defer;
+                rstd_try(advance(LexicalGoal::Div));
+            }
             if (is(Punctuator::LeftParen)) {
                 if (!script_.has_dynamic_import())
                     script_.data_.get()->first_dynamic_import = Some(keyword_span);
@@ -1726,7 +1754,7 @@ class Parser {
                     return Err(error("expected import specifier"_str));
                 auto specifier = rstd_try(expression_with_in(2));
                 Option<ExpressionId> options;
-                if (is(Punctuator::Comma)) {
+                if (phase != ImportPhase::Source && is(Punctuator::Comma)) {
                     rstd_try(advance(LexicalGoal::RegExp));
                     if (!is(Punctuator::RightParen)) {
                         if (is(Punctuator::Spread))
@@ -1737,17 +1765,10 @@ class Parser {
                     }
                 }
                 rstd_try(expect(Punctuator::RightParen, LexicalGoal::Div));
-                return Ok(add(begin, ExpressionData::ImportCall(specifier, rstd::move(options))));
+                return Ok(
+                    add(begin, ExpressionData::ImportCall(specifier, rstd::move(options), phase)));
             }
-            if (!is(Punctuator::Dot))
-                return Err(error("expected import.meta"_str));
-            rstd_try(advance(LexicalGoal::Div));
-            if (!keyword("meta"_str))
-                return Err(error("expected import.meta"_str));
-            if (!script_.is_module())
-                return Err(error("import.meta requires module source"_str));
-            rstd_try(advance(LexicalGoal::Div));
-            return Ok(add(begin, ExpressionData::ImportMeta()));
+            return Err(error("expected import call"_str));
         }
         if (keyword("new"_str)) {
             if (depth_ >= options_.max_depth)
@@ -1761,6 +1782,14 @@ class Parser {
                     return Err(error("invalid new.target"_str));
                 rstd_try(advance(LexicalGoal::Div));
                 return Ok(add(begin, ExpressionData::NewTarget()));
+            }
+            if (keyword("import"_str)) {
+                const auto &next = rstd_try(peek_token())->data;
+                if (!next.is_Punctuator() || next.as_Punctuator().value != Punctuator::Dot)
+                    return Err(error("import call cannot be a new expression"_str));
+                const auto &name = rstd_try(peek_second_token())->data;
+                if (!name.is_Identifier() || !name.as_Identifier().value.equals_ascii("meta"_str))
+                    return Err(error("import call cannot be a new expression"_str));
             }
             auto callee = rstd_try(postfix(false));
             Vec<ExpressionElement> values;
@@ -1804,7 +1833,7 @@ class Parser {
             if (yield_reserved_ && word("yield"_str))
                 return Err(error("invalid yield expression or identifier"_str));
             if ((!arguments_allowed_ && word("arguments"_str)) ||
-                (await_reserved_ && word("await"_str)))
+                (await_identifier_reserved() && word("await"_str)))
                 return Err(error("identifier is not allowed in class initialization"_str));
             if (word("true"_str) || word("false"_str) || word("null"_str)) {
                 if (current_.data.as_Identifier().escaped)
@@ -1896,7 +1925,7 @@ class Parser {
             operand = rstd_try(assignment_target(operand, true));
             return Ok(add(begin, ExpressionData::Update(operand, increment, true)));
         }
-        if (await_reserved_ && keyword("await"_str)) {
+        if (await_identifier_reserved() && keyword("await"_str)) {
             if (!await_allowed_)
                 return Err(error("await is not allowed here"_str));
             auto begin = current_.span.begin;
@@ -2193,6 +2222,28 @@ class Parser {
         }
         return Err(error("expected semicolon or line terminator"_str));
     }
+    auto resource_start(bool for_head) -> Result<bool, Diagnostic> {
+        const bool async = await_allowed_ && keyword("await"_str);
+        if (!async && !keyword("using"_str))
+            return Ok(false);
+        auto *next = rstd_try(peek_token(async ? LexicalGoal::RegExp : LexicalGoal::Div));
+        if (next->line_before || !next->data.is_Identifier())
+            return Ok(false);
+        const auto &word = next->data.as_Identifier();
+        if (async) {
+            if (word.escaped || !word.value.equals_ascii("using"_str))
+                return Ok(false);
+        } else if (!for_head || word.escaped || !word.value.equals_ascii("of"_str)) {
+            return Ok(!reserved_word(word.value));
+        }
+        const auto &after =
+            *rstd_try(peek_second_token(async ? LexicalGoal::Div : LexicalGoal::RegExp));
+        if (!async)
+            return Ok(after.data.is_Punctuator() &&
+                      after.data.as_Punctuator().value == Punctuator::Assign);
+        return Ok(!after.line_before && after.data.is_Identifier() &&
+                  !reserved_word(after.data.as_Identifier().value));
+    }
     auto lexical_start() -> Result<bool, Diagnostic> {
         if (keyword("const"_str))
             return Ok(true);
@@ -2207,12 +2258,20 @@ class Parser {
     }
     auto variable(bool finish, bool for_head = false) -> Result<StatementId, Diagnostic> {
         auto begin = current_.span.begin;
-        auto kind = keyword("var"_str)   ? DeclarationKind::Var
-                    : keyword("let"_str) ? DeclarationKind::Let
-                                         : DeclarationKind::Const;
+        auto kind = keyword("var"_str)     ? DeclarationKind::Var
+                    : keyword("let"_str)   ? DeclarationKind::Let
+                    : keyword("using"_str) ? DeclarationKind::Using
+                    : keyword("await"_str) ? DeclarationKind::AwaitUsing
+                                           : DeclarationKind::Const;
+        if (kind == DeclarationKind::AwaitUsing) {
+            ++awaits_;
+            rstd_try(advance(LexicalGoal::Div));
+        }
         rstd_try(advance(LexicalGoal::RegExp));
         Vec<VariableDeclarator> declarations;
         for (;;) {
+            if (is_resource_binding(kind) && !current_.data.is_Identifier())
+                return Err(error("using requires a binding identifier"_str));
             auto pattern = rstd_try(binding_pattern(kind != DeclarationKind::Var));
             auto span = script_.pattern(pattern).span;
             if (options_.typescript() && is(Punctuator::Colon))
@@ -2223,8 +2282,8 @@ class Parser {
             if (is(Punctuator::Assign)) {
                 rstd_try(advance(LexicalGoal::RegExp));
                 initializer = Some(rstd_try(expression(2)));
-            } else if (!for_head && (kind == DeclarationKind::Const ||
-                                     !script_.pattern(pattern).data.is_Target()))
+            } else if (!for_head &&
+                       (is_const_binding(kind) || !script_.pattern(pattern).data.is_Target()))
                 return Err(error("declaration requires an initializer"_str));
             declarations.push(VariableDeclarator{pattern, span, initializer});
             if (!is(Punctuator::Comma))
@@ -2270,17 +2329,18 @@ class Parser {
         return Ok(rstd::move(attributes));
     }
     auto record_module_request(JsString specifier, Vec<ModuleAttribute> attributes, Span span,
-                               bool namespace_only = false) -> usize {
+                               bool namespace_only = false, ImportPhase phase = {}) -> usize {
         auto &requests = script_.data_.get()->module_requests;
         for (usize index{}; index < requests.len(); ++index)
-            if (requests[index].matches(specifier, attributes.as_slice())) {
+            if (requests[index].phase == phase &&
+                requests[index].matches(specifier, attributes.as_slice())) {
                 // Bare imports and empty re-exports have no binding entries.
                 requests[index].namespace_only &= namespace_only;
                 return index;
             }
         auto index = requests.len();
-        requests.push(
-            ModuleRequest{rstd::move(specifier), rstd::move(attributes), span, namespace_only});
+        requests.push(ModuleRequest{rstd::move(specifier), rstd::move(attributes), span,
+                                    namespace_only, phase});
         return index;
     }
     auto type_modifier(bool whole_clause) -> Result<bool, Diagnostic> {
@@ -2302,6 +2362,24 @@ class Parser {
         auto begin = current_.span.begin;
         rstd_try(advance(LexicalGoal::RegExp));
         Vec<ImportEntry> entries;
+        auto phase = ImportPhase::Evaluation;
+        if (keyword("defer"_str)) {
+            const auto &next = rstd_try(peek_token())->data;
+            if (next.is_Punctuator() && next.as_Punctuator().value == Punctuator::Star) {
+                phase = ImportPhase::Defer;
+                rstd_try(advance(LexicalGoal::Div));
+            }
+        } else if (keyword("source"_str)) {
+            const auto &next = rstd_try(peek_token())->data;
+            if (next.is_Identifier()) {
+                bool default_import = next.as_Identifier().value.equals_ascii("from"_str) &&
+                                      rstd_try(peek_second_token())->data.is_String();
+                if (!default_import) {
+                    phase = ImportPhase::Source;
+                    rstd_try(advance(LexicalGoal::Div));
+                }
+            }
+        }
         bool type_only = rstd_try(type_modifier(true));
         bool erased = type_only;
         if (!current_.data.is_String()) {
@@ -2315,7 +2393,7 @@ class Parser {
                                              JsString::from_utf8("default"_str),
                                              rstd::move(local)});
                 }
-                if (is(Punctuator::Comma)) {
+                if (phase != ImportPhase::Source && is(Punctuator::Comma)) {
                     needs_tail = true;
                     rstd_try(advance(LexicalGoal::RegExp));
                 } else if (!keyword("from"_str))
@@ -2386,7 +2464,8 @@ class Parser {
         }
         auto specifier_span = current_.span;
         auto specifier = rstd_try(module_string());
-        auto attributes = rstd_try(module_attributes());
+        auto attributes =
+            phase == ImportPhase::Source ? Vec<ModuleAttribute>{} : rstd_try(module_attributes());
         rstd_try(semicolon());
         if (erased && entries.is_empty()) {
             if (transform_)
@@ -2396,7 +2475,7 @@ class Parser {
         bool namespace_only =
             entries.len() == usize(1) && entries[usize()].kind == ImportNameKind::Namespace;
         auto request = record_module_request(rstd::move(specifier), rstd::move(attributes),
-                                             specifier_span, namespace_only);
+                                             specifier_span, namespace_only, phase);
         for (auto &entry : entries) {
             entry.request = request;
             script_.data_.get()->import_entries.push(rstd::move(entry));
@@ -2640,8 +2719,8 @@ class Parser {
         scope_ = outer;
         return Ok(add_statement(begin, StatementData::Block(block, rstd::move(body))));
     }
-    auto statement(bool allow_lexical = true, bool labelled_function = false)
-        -> Result<StatementId, Diagnostic> {
+    auto statement(bool allow_lexical = true, bool labelled_function = false,
+                   bool switch_clause = false) -> Result<StatementId, Diagnostic> {
         if (depth_ >= options_.max_depth)
             return Err(error("parser nesting limit exceeded"_str, DiagnosticKind::ResourceLimit));
         DepthGuard guard(depth_);
@@ -2682,6 +2761,11 @@ class Parser {
         }
         if (keyword("var"_str))
             return variable(true);
+        if (allow_lexical && rstd_try(resource_start(false))) {
+            if (switch_clause || (scope_.index == usize() && !script_.is_module()))
+                return Err(error("using requires a block, function or module"_str));
+            return variable(true);
+        }
         if (allow_lexical && rstd_try(lexical_start())) {
             return variable(true);
         }
@@ -2743,7 +2827,8 @@ class Parser {
             bool starts_async = keyword("async"_str);
             {
                 InGuard in_guard(allow_in_, false);
-                if (keyword("var"_str) || rstd_try(lexical_start())) {
+                if (keyword("var"_str) || rstd_try(lexical_start()) ||
+                    rstd_try(resource_start(true))) {
                     per_iteration = keyword("let"_str);
                     initializer = Some(rstd_try(variable(false, true)));
                 } else if (!is(Punctuator::Semicolon)) {
@@ -2763,6 +2848,8 @@ class Parser {
                 Option<ExpressionId> prefix;
                 if (head.is_Variable()) {
                     const auto &declaration = head.as_Variable();
+                    if (!of && is_resource_binding(declaration.kind))
+                        return Err(error("using is not permitted in for-in"_str));
                     if (declaration.declarations.len() != usize(1))
                         return Err(error("iteration requires one binding"_str));
                     const auto &item = declaration.declarations[usize()];
@@ -2804,7 +2891,7 @@ class Parser {
                 const auto &declaration = script_.statement(*initializer).data.as_Variable();
                 for (const auto &variable : declaration.declarations)
                     if (variable.initializer.is_none() &&
-                        (declaration.kind == DeclarationKind::Const ||
+                        (is_const_binding(declaration.kind) ||
                          !script_.pattern(variable.pattern).data.is_Target()))
                         return Err(error("declaration requires an initializer"_str));
             }
@@ -2848,7 +2935,7 @@ class Parser {
                 Vec<StatementId> body;
                 while (!is(Punctuator::RightBrace) && !keyword("case"_str) &&
                        !keyword("default"_str))
-                    body.push(rstd_try(statement()));
+                    body.push(rstd_try(statement(true, false, true)));
                 clauses.push(SwitchClause{test, rstd::move(body)});
             }
             rstd_try(advance(LexicalGoal::RegExp));
@@ -2962,7 +3049,8 @@ class Parser {
         }
         if (current_.data.is_Identifier()) {
             auto goal = word("typeof"_str) || word("void"_str) || word("delete"_str) ||
-                                word("new"_str) || (await_reserved_ && word("await"_str)) ||
+                                word("new"_str) ||
+                                (await_identifier_reserved() && word("await"_str)) ||
                                 (yield_reserved_ && word("yield"_str))
                             ? LexicalGoal::RegExp
                             : LexicalGoal::Div;
@@ -3149,7 +3237,7 @@ class Parser {
 
     void mark_tail_calls() {
         for (auto &function : script_.data_.get()->functions) {
-            if (!function.strict)
+            if (!function.strict || script_.scope(function.scope).resource_kind())
                 continue;
             switch (function.kind) {
             case FunctionKind::Ordinary:
@@ -3172,6 +3260,8 @@ class Parser {
                     if (data.as_Return().value.is_some())
                         expressions.push(ExpressionId(*data.as_Return().value));
                 } else if (data.is_Block()) {
+                    if (script_.scope(data.as_Block().scope).resource_kind())
+                        continue;
                     for (auto id : data.as_Block().body)
                         statements.push(StatementId(id));
                 } else if (data.is_If()) {
@@ -3180,7 +3270,7 @@ class Parser {
                         statements.push(StatementId(*data.as_If().alternate));
                 } else if (data.is_Loop())
                     statements.push(StatementId(data.as_Loop().body));
-                else if (data.is_For())
+                else if (data.is_For() && !script_.scope(data.as_For().scope).resource_kind())
                     statements.push(StatementId(data.as_For().body));
                 else if (data.is_ForIn())
                     statements.push(StatementId(data.as_ForIn().body));

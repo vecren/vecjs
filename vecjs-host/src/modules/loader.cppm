@@ -64,6 +64,33 @@ class FileModuleLoader : private detail::ModulePaths {
         ModuleId module;
     };
     Vec<Builtin> builtins_;
+    struct DataFile {
+        JsString path;
+        bool bytes;
+        ModuleId module;
+    };
+    Vec<DataFile> data_files_;
+    auto load_data_file(JsString path, bool bytes) -> Result<ModuleId, ModuleLoadFailure> {
+        for (const auto &file : data_files_)
+            if (file.path == path && file.bytes == bytes)
+                return Ok(file.module);
+        auto native = path.to_utf8_lossy();
+        auto read = detail::read_bytes(ref<Path>(native.as_str()), usize::MAX);
+        if (!read)
+            return Err(ModuleLoadFailure{host_error("could not read data module"_str),
+                                         read.unwrap_err().message});
+        ModuleId module{};
+        if (bytes)
+            module = graph_.add_data(ModuleData::Bytes(read.unwrap()));
+        else {
+            auto text = String::from_utf8(read.unwrap());
+            if (!text)
+                return Err(ModuleLoadFailure{host_error("text module must be valid UTF-8"_str)});
+            module = graph_.add_data(ModuleData::Text(JsString::from_utf8(text.unwrap().as_str())));
+        }
+        data_files_.push({rstd::move(path), bytes, module});
+        return Ok(module);
+    }
     struct CodeImage {
         String encoded;
         rstd::rc::Rc<Vec<u8>> bytes;
@@ -153,13 +180,15 @@ class FileModuleLoader : private detail::ModulePaths {
                 host_error("builtin modules may only import registered modules"_str)});
         if (root_.length() == usize())
             return Err(ModuleLoadFailure{host_error("file module loading is disabled"_str)});
-        auto json = request_is_json(attributes);
-        if (json.is_err())
-            return Err(ModuleLoadFailure{json.unwrap_err()});
+        auto type = request_type(attributes);
+        if (!type)
+            return Err(ModuleLoadFailure{type.unwrap_err()});
         auto path = requested_path(referrer_path, specifier, inputs_);
         if (path.is_err())
             return Err(ModuleLoadFailure{path.unwrap_err()});
-        return load_file(path.unwrap(), json.unwrap());
+        if (*type == ModuleType::Text || *type == ModuleType::Bytes)
+            return load_data_file(path.unwrap(), *type == ModuleType::Bytes);
+        return load_file(path.unwrap(), *type == ModuleType::Json);
     }
     auto builtin(const JsString &specifier) const -> Option<ModuleId> {
         for (const auto &entry : builtins_)
@@ -201,8 +230,19 @@ class FileModuleLoader : private detail::ModulePaths {
     auto load_edge(usize index, const Script &source, const ModuleRequest &request, bool &deferred)
         -> Result<ModuleId, ModuleLoadFailure> {
         const auto &file = files_[index];
-        if (!file.cjs)
-            return load_for(source, file.path, request.specifier, request.attributes.as_slice());
+        if (!file.cjs) {
+            auto result =
+                load_for(source, file.path, request.specifier, request.attributes.as_slice());
+            if (!result) {
+                auto failure = result.unwrap_err();
+                if (!failure.diagnostic.source) {
+                    failure.diagnostic.span = request.span;
+                    failure.diagnostic.set_source(source.source());
+                }
+                return Err(rstd::move(failure));
+            }
+            return Ok(result.unwrap());
+        }
         auto edge = file.cjs.edge(request.specifier);
         deferred = edge.deferred;
         if (edge.external) {
@@ -254,6 +294,14 @@ class FileModuleLoader : private detail::ModulePaths {
     FileModuleLoader(const FileModuleLoader &) = delete;
     FileModuleLoader(FileModuleLoader &&) = delete;
     auto graph() const -> const ModuleGraph & { return graph_; }
+    auto register_module_source(JsString specifier, Root source) -> Result<ModuleId, Diagnostic> {
+        rstd_try(validate_builtin(specifier));
+        if (!source.value().is_Object())
+            return Err(host_error("module source must be an object"_str));
+        auto module = graph_.add_data(ModuleData::SourceObject(rstd::move(source)));
+        builtins_.push(Builtin{rstd::move(specifier), module});
+        return Ok(module);
+    }
     auto register_builtin(JsString specifier, Script script) -> Result<ModuleId, Diagnostic> {
         rstd_try(validate_builtin(specifier));
         auto module = rstd_try(graph_.add(rstd::move(script)));

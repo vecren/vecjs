@@ -22,6 +22,9 @@ class StatementExecution {
         ExportDefaultAfter,
         VariableNext,
         VariableAfter,
+        ResourceValue,
+        Dispose,
+        AwaitDispose,
         ForInBound,
         ForOfBound,
         CatchBound,
@@ -56,6 +59,7 @@ class StatementExecution {
         ForOfAwaitClose,
         ForOfBind,
         ForOfAfter,
+        ForOfDisposed,
         WithEnter,
         SwitchEnter,
         SwitchTest,
@@ -79,6 +83,8 @@ class StatementExecution {
         Completion pending{Completion::normal()};
         PropertyEnumerationState enumeration;
         Option<IteratorRecordData> iterator;
+        Value resources;
+        bool async_resources{};
     };
     Script script_;
     Option<FunctionId> function_;
@@ -99,11 +105,18 @@ class StatementExecution {
     StatementExecution(Script script, ExecutionContext context, slice<StatementId> body,
                        Option<FunctionId> function = None())
         : script_(rstd::move(script)), function_(function), context_(rstd::move(context)) {
-        push_list(body, context_.lexical);
+        push_list(body, context_.lexical,
+                  function ? &script_.scope(script_.function(*function).scope)
+                           : &script_.global_scope());
     }
-    void push_list(slice<StatementId> body, EnvironmentId environment) {
+    void push_list(slice<StatementId> body, EnvironmentId environment,
+                   const ScopeInfo *scope = nullptr) {
         Frame frame{
             .statement = None(), .position = Position::ListNext, .environment = environment};
+        if (scope) {
+            auto kind = scope->resource_kind();
+            frame.async_resources = kind && *kind == DeclarationKind::AwaitUsing;
+        }
         for (auto statement : body)
             frame.body.push(StatementId(statement));
         frames_.push(rstd::move(frame));
@@ -118,6 +131,11 @@ class StatementExecution {
     }
     template <class Context> void finish(Context &context, Completion result) {
         result_ = rstd::move(result);
+        auto &current = frames_[frames_.len() - usize(1)];
+        if (!current.resources.is_Undefined()) {
+            current.position = Position::Dispose;
+            return;
+        }
         auto roots = context.retain(*this);
         auto frame = frames_.pop().unwrap();
         context.set_lexical(frame.environment);
@@ -199,6 +217,28 @@ class StatementExecution {
         auto &frame = frames_[frames_.len() - usize(1)];
         auto location = span();
         switch (frame.position) {
+        case Position::Dispose:
+        case Position::AwaitDispose: {
+            auto closed = rstd_try(context.dispose_resources(frame.resources, result_, location));
+            if (!closed.abrupt() && closed.value()) {
+                if (frame.position == Position::Dispose)
+                    frame.pending = rstd::move(result_);
+                frame.position = Position::AwaitDispose;
+                suspension_ = Some(ExecutionSuspension{rstd::move(closed).take_value(), false,
+                                                       SuspensionKind::Await});
+                break;
+            }
+            frame.resources = Value{};
+            if (closed.abrupt())
+                result_ = rstd::move(closed);
+            else if (frame.position == Position::AwaitDispose)
+                result_ = rstd::move(frame.pending);
+            if (frame.statement && script_.statement(*frame.statement).data.is_ForOf())
+                frame.position = Position::ForOfDisposed;
+            else
+                finish(context, rstd::move(result_));
+            break;
+        }
         case Position::ListNext:
             if (frame.index == frame.body.len())
                 finish(context, rstd::move(frame.pending));
@@ -479,7 +519,23 @@ class StatementExecution {
         }
         case Position::ForOfBind: {
             const auto &loop = script_.statement(*frame.statement).data.as_ForOf();
-            bind_for(context, loop.scope, loop.binding, frame.input, Position::ForOfBound);
+            if (loop.binding.is_Declaration() &&
+                is_resource_binding(loop.binding.as_Declaration().kind)) {
+                const auto &binding = loop.binding.as_Declaration();
+                context.enter_scope(script_, loop.scope, false);
+                frame.async_resources = binding.kind == DeclarationKind::AwaitUsing;
+                auto registered = rstd_try(context.add_resource(frame.resources, frame.input,
+                                                                frame.async_resources,
+                                                                frame.async_resources, location));
+                if (registered.abrupt()) {
+                    result_ = rstd::move(registered);
+                    frame.position = Position::ForOfAfter;
+                } else {
+                    bind(context, binding.pattern, frame.input, true, Position::ForOfBound);
+                }
+            } else {
+                bind_for(context, loop.scope, loop.binding, frame.input, Position::ForOfBound);
+            }
             frame.input = Value{};
             break;
         }
@@ -490,6 +546,12 @@ class StatementExecution {
                                context.lexical());
             break;
         case Position::ForOfAfter:
+            if (!frame.resources.is_Undefined()) {
+                frame.position = Position::Dispose;
+                break;
+            }
+            [[fallthrough]];
+        case Position::ForOfDisposed:
             context.set_lexical(frame.environment);
             if (!continues(result_, frame.labels.as_slice())) {
                 auto status = rstd::move(result_).update_empty(frame.value);
@@ -631,11 +693,29 @@ class StatementExecution {
                 const auto &declaration = variable.declarations[frame.index];
                 if (variable.kind == DeclarationKind::Var && declaration.initializer.is_none())
                     ++frame.index;
+                else if (is_resource_binding(variable.kind))
+                    evaluate(context, *declaration.initializer, Position::ResourceValue,
+                             ExpressionMode::Value,
+                             Some(JsString(*script_.binding_identifier(declaration.pattern))));
                 else
                     bind(context, declaration.pattern, Value{},
                          variable.kind != DeclarationKind::Var, Position::VariableAfter,
                          declaration.initializer);
             }
+            break;
+        }
+        case Position::ResourceValue: {
+            const auto &variable = script_.statement(*frame.statement).data.as_Variable();
+            const auto &declaration = variable.declarations[frame.index];
+            auto &owner = frames_[frames_.len() - usize(2)];
+            if (!result_.abrupt())
+                result_ = rstd_try(context.add_resource(
+                    owner.resources, *result_.value(), owner.async_resources,
+                    variable.kind == DeclarationKind::AwaitUsing, declaration.span));
+            if (result_.abrupt())
+                finish(context, rstd::move(result_));
+            else
+                bind(context, declaration.pattern, *result_.value(), true, Position::VariableAfter);
             break;
         }
         case Position::VariableAfter:
@@ -682,7 +762,7 @@ class StatementExecution {
                 const auto &block = data.as_Block();
                 context.enter_scope(script_, block.scope, true);
                 frame.position = Position::PassThrough;
-                push_list(block.body.as_slice(), context.lexical());
+                push_list(block.body.as_slice(), context.lexical(), &script_.scope(block.scope));
                 break;
             }
             case StatementData::Tag::With:
@@ -719,6 +799,8 @@ class StatementExecution {
             case StatementData::Tag::For: {
                 const auto &loop = data.as_For();
                 context.enter_scope(script_, loop.scope, false);
+                auto kind = script_.scope(loop.scope).resource_kind();
+                frame.async_resources = kind && *kind == DeclarationKind::AwaitUsing;
                 frame.position = Position::ForInitAfter;
                 if (loop.initializer.is_some())
                     push_statement(*loop.initializer, context.lexical());
@@ -922,6 +1004,7 @@ class StatementExecution {
             environment(frame.environment);
             value(frame.value);
             value(frame.input);
+            value(frame.resources);
             frame.pending.trace(value);
             frame.enumeration.trace(value);
             if (frame.iterator.is_some())

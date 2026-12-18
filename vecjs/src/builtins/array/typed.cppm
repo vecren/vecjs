@@ -5,6 +5,7 @@ export module vecjs:builtins.array.typed;
 import :builtins.common;
 import :builtins.array.buffer;
 import :builtins.array.core;
+import :builtins.array.encoding;
 import :core.array.core;
 import :core.array.iterator.core;
 import :core.value.number;
@@ -425,15 +426,10 @@ auto copy_within(Context &context, Value receiver, TypedArrayBounds bounds, slic
     auto bytes = usize(count) * width;
     if (from >= byte_limit || to >= byte_limit)
         return normal(receiver);
-    bool backward = from < to && to - from < bytes;
-    if (backward && (bytes > byte_limit - from || bytes > byte_limit - to))
-        return normal(receiver);
-    if (!backward) {
-        if (bytes > byte_limit - from)
-            bytes = byte_limit - from;
-        if (bytes > byte_limit - to)
-            bytes = byte_limit - to;
-    }
+    if (bytes > byte_limit - from)
+        bytes = byte_limit - from;
+    if (bytes > byte_limit - to)
+        bytes = byte_limit - to;
     (void)heap.copy_array_buffer(current.buffer, current.buffer, from, to, bytes).unwrap();
     return normal(receiver);
 }
@@ -536,6 +532,8 @@ auto create_from_constructor(Context &context, Value constructor, slice<Value> a
         heap.typed_array_snapshot(result.value().as_Object().id).unwrap().is_none())
         return Ok(context.type_error("constructor did not create a TypedArray"_str));
     auto bounds = heap.typed_array_bounds(result.value().as_Object().id).unwrap().unwrap();
+    if (args.len() == usize(1) && heap.is_immutable(bounds.buffer))
+        return Ok(context.type_error("constructed TypedArray is immutable"_str));
     if (bounds.out_of_bounds ||
         (args.len() == usize(1) && args[usize()].is_Number() &&
          double(bounds.length.to_primitive()) < args[usize()].as_Number().value))
@@ -884,6 +882,9 @@ template <class Context>
 auto invoke(Context &context, NativeFunction function, Value receiver, slice<Value> args,
             Value new_target, Span span) -> Result<Completion, Diagnostic> {
     auto &heap = context.heap();
+    if (function >= NativeFunction::Uint8ArrayFromBase64 &&
+        function <= NativeFunction::Uint8ArrayToHex)
+        return uint8_encoding::invoke(context, function, receiver, args, span);
     if (function == NativeFunction::TypedArray)
         return Ok(context.type_error("TypedArray is abstract"_str));
     if (function == NativeFunction::TypedArrayFrom || function == NativeFunction::TypedArrayOf)
@@ -922,6 +923,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         if (!receiver.is_Object() ||
             heap.typed_array_snapshot(receiver.as_Object().id).unwrap().is_none())
             return Ok(context.type_error("incompatible TypedArray receiver"_str));
+        if (heap.is_immutable(heap.typed_array_snapshot(receiver.as_Object().id).unwrap()->buffer))
+            return Ok(context.type_error("immutable TypedArray"_str));
         auto converted = rstd_try(coercion::to_integer(context, offset_value.value(), span));
         if (converted.abrupt())
             return Ok(rstd::move(converted));
@@ -952,6 +955,12 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         auto bounds = heap.typed_array_bounds(receiver.as_Object().id).unwrap().unwrap();
         if (bounds.out_of_bounds)
             return Ok(context.type_error("TypedArray is out of bounds"_str));
+        if ((function == NativeFunction::TypedArrayFill ||
+             function == NativeFunction::TypedArrayReverse ||
+             function == NativeFunction::TypedArraySort ||
+             function == NativeFunction::TypedArrayCopyWithin) &&
+            heap.is_immutable(bounds.buffer))
+            return Ok(context.type_error("immutable TypedArray"_str));
         if (function == NativeFunction::TypedArrayKeys ||
             function == NativeFunction::TypedArrayValues ||
             function == NativeFunction::TypedArrayEntries) {
@@ -1174,8 +1183,9 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     auto values = context.make_function(NativeFunction::TypedArrayValues, "values"_str, 0);
     data(heap, intrinsics.typed_array_prototype, "values"_str, values.value());
     (void)heap
-        .define_data_property(intrinsics.typed_array_prototype,
-                              {JsSymbol::well_known(WellKnownSymbol::Iterator), values.value()})
+        .define_data_property(
+            intrinsics.typed_array_prototype,
+            {JsSymbol::well_known(WellKnownSymbol::Iterator), values.value(), true, false, true})
         .unwrap();
     for (unsigned i = 0; i < 12; ++i) {
         auto type = types[i];
@@ -1199,6 +1209,8 @@ template <class Context> void initialize(Context &context, ObjectId global) {
                                   {text("BYTES_PER_ELEMENT"_str),
                                    Value::Number(binary_numeric::size(type)), false, false, false})
             .unwrap();
+        if (type == Type::Uint8)
+            uint8_encoding::initialize(context, id, prototype);
         data(heap, prototype, "constructor"_str, constructor.value());
         data(heap, global, name, constructor.value());
     }

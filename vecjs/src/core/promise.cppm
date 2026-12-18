@@ -24,8 +24,12 @@ struct PromiseGroup {
     PromiseCapability capability;
     Vec<Value> values;
     usize remaining{1};
+    Option<Vec<Value>> keys{};
     template <class Visit> void trace(Visit &visit) const {
         capability.trace(visit);
+        if (keys)
+            for (const auto &key : *keys)
+                visit(key);
         for (const auto &value : values)
             visit(value);
     }

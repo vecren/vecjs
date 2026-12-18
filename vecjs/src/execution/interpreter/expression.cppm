@@ -200,12 +200,13 @@ class ExpressionExecution {
                 push(*data.as_ImportCall().options);
             } else {
                 return finish(context,
-                              rstd_try(context.dynamic_import(frame.value, Value{}, location)));
+                              rstd_try(context.dynamic_import(frame.value, Value{}, location,
+                                                              data.as_ImportCall().phase)));
             }
             break;
         case Position::ImportOptions:
-            return finish(context,
-                          rstd_try(context.dynamic_import(frame.value, value(), location)));
+            return finish(context, rstd_try(context.dynamic_import(frame.value, value(), location,
+                                                                   data.as_ImportCall().phase)));
         case Position::YieldOperand:
             if (data.as_Yield().delegate) {
                 if (context_.generator_kind == GeneratorKind::Async) {

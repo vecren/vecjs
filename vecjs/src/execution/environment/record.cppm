@@ -145,7 +145,7 @@ class CaptureLayout {
             if (layout->find(decl.name).is_none())
                 slots.push(Slot{decl.name, true, true});
         for (const auto &decl : scope.lexical_names) {
-            if (decl.kind != DeclarationKind::Let && decl.kind != DeclarationKind::Const)
+            if (decl.kind != DeclarationKind::Let && !is_const_binding(decl.kind))
                 return {};
             slots.push(Slot{decl.name, decl.kind == DeclarationKind::Let, false});
         }

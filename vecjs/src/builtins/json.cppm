@@ -183,6 +183,12 @@ auto property(Context &context, State &state, const JsString &key, Value holder,
     }
     if (value.value().is_BigInt())
         return Ok(Serialized::failure(context.type_error("cannot serialize BigInt"_str)));
+    if (heap.is_raw_json(value.value())) {
+        auto raw = rstd_try(context.get(value.value(), text("rawJSON"_str), span));
+        if (raw.abrupt())
+            return Ok(Serialized::failure(rstd::move(raw)));
+        return Ok(Serialized::output(raw.value()->as_String().value));
+    }
     if (value.value().is_Object() && !context.is_callable(value.value())) {
         auto is_array = rstd_try(context.is_array(value.value(), span));
         if (is_array.abrupt())
@@ -289,12 +295,21 @@ auto invoke(Context &context, slice<Value> args, Span span) -> Result<Completion
 } // namespace vecjs::builtins::json_stringify
 export namespace vecjs::builtins::json {
 inline auto handles(NativeFunction function) -> bool {
-    return function == NativeFunction::JsonParse || function == NativeFunction::JsonStringify;
+    return function >= NativeFunction::JsonParse && function <= NativeFunction::JsonIsRaw;
 }
 
+struct Snapshot {
+    const vecjs::json::Document &document;
+    Vec<Value> values;
+    template <class Visit, class Env> void trace(Visit &visit, Env &) const {
+        for (const auto &value : values)
+            visit(value);
+    }
+};
+
 template <class Context>
-auto realize(Context &context, const vecjs::json::Document &document, usize index, Span span)
-    -> Result<Root, Diagnostic> {
+auto realize(Context &context, const vecjs::json::Document &document, usize index, Span span,
+             Snapshot *snapshot = nullptr) -> Result<Root, Diagnostic> {
     rstd_try(context.tick(span));
     auto &heap = context.heap();
     const auto &node = document.node(index);
@@ -314,7 +329,9 @@ auto realize(Context &context, const vecjs::json::Document &document, usize inde
                 .unwrap();
         auto id = result.value().as_Object().id;
         for (usize i; i < node.elements.len(); ++i) {
-            auto value = rstd_try(realize(context, document, node.elements[i], span));
+            auto value = rstd_try(realize(context, document, node.elements[i], span, snapshot));
+            if (snapshot)
+                snapshot->values[node.elements[i]] = value.value();
             (void)heap
                 .define_data_property(id, {number::to_string(static_cast<double>(i.to_primitive())),
                                            value.value(), true, true, true})
@@ -326,7 +343,9 @@ auto realize(Context &context, const vecjs::json::Document &document, usize inde
         auto result = heap.make_object(Some(context.intrinsics().object_prototype)).unwrap();
         auto id = result.value().as_Object().id;
         for (const auto &member : node.members) {
-            auto value = rstd_try(realize(context, document, member.value, span));
+            auto value = rstd_try(realize(context, document, member.value, span, snapshot));
+            if (snapshot)
+                snapshot->values[member.value] = value.value();
             (void)heap.define_data_property(id, {member.name, value.value(), true, true, true})
                 .unwrap();
         }
@@ -338,7 +357,8 @@ auto realize(Context &context, const vecjs::json::Document &document, usize inde
 
 template <class Context>
 auto internalize(Context &context, Value holder, const JsString &name, Value reviver, Span span,
-                 unsigned depth) -> Result<Completion, Diagnostic> {
+                 unsigned depth, const Snapshot &snapshot, Option<usize> index)
+    -> Result<Completion, Diagnostic> {
     rstd_try(context.tick(span));
     if (depth > 1024)
         return Err(
@@ -349,13 +369,17 @@ auto internalize(Context &context, Value holder, const JsString &name, Value rev
     if (current.abrupt())
         return Ok(rstd::move(current));
     auto val = heap.root(*current.value()).unwrap();
+    if (index && !same_value(val.value(), snapshot.values[*index]))
+        index = None();
     if (val.value().is_Object()) {
+        auto *original = index ? &snapshot.document.node(*index) : nullptr;
         auto array = rstd_try(context.is_array(val.value(), span));
         if (array.abrupt())
             return Ok(rstd::move(array));
-        auto replace = [&](const JsString &key) -> Result<Completion, Diagnostic> {
-            auto new_element =
-                rstd_try(internalize(context, val.value(), key, reviver, span, depth + 1));
+        auto replace = [&](const JsString &key,
+                           Option<usize> child) -> Result<Completion, Diagnostic> {
+            auto new_element = rstd_try(
+                internalize(context, val.value(), key, reviver, span, depth + 1, snapshot, child));
             if (new_element.abrupt())
                 return Ok(rstd::move(new_element));
             if (new_element.value()->is_Undefined()) {
@@ -382,7 +406,10 @@ auto internalize(Context &context, Value holder, const JsString &name, Value rev
                 return Ok(rstd::move(length));
             for (double i = 0; i < length.value()->as_Number().value; ++i) {
                 rstd_try(context.tick(span));
-                auto replaced = rstd_try(replace(number::to_string(i)));
+                Option<usize> child;
+                if (original && i < double(original->elements.len().to_primitive()))
+                    child = Some(usize(original->elements[usize(i)]));
+                auto replaced = rstd_try(replace(number::to_string(i), child));
                 if (replaced.abrupt())
                     return Ok(rstd::move(replaced));
             }
@@ -401,16 +428,29 @@ auto internalize(Context &context, Value holder, const JsString &name, Value rev
                     property.as_Property().value->enumerable)
                     keys.push(JsString(key.string()));
             }
+            rstd::collections::HashMap<PropertyKey, usize> members;
+            if (original)
+                for (const auto &member : original->members)
+                    (void)members.insert(PropertyKey(member.name), member.value);
             for (const auto &key : keys) {
-                auto replaced = rstd_try(replace(key));
+                auto original_key = members.get(PropertyKey(key));
+                auto child = original_key ? Some(usize(**original_key)) : None<usize>();
+                auto replaced = rstd_try(replace(key, child));
                 if (replaced.abrupt())
                     return Ok(rstd::move(replaced));
             }
         }
     }
+    auto info = heap.make_object(Some(context.intrinsics().object_prototype)).unwrap();
+    if (index) {
+        auto source = snapshot.document.source(*index);
+        if (source)
+            data(heap, info.value().as_Object().id, "source"_str, Value::String(*source), true);
+    }
     Vec<Value> arguments;
     arguments.push(Value::String(name));
     arguments.push(Value(val.value()));
+    arguments.push(info.value());
     return context.call(reviver, owner.value(), arguments.as_slice(), span);
 }
 
@@ -420,31 +460,48 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
     if (function == NativeFunction::JsonStringify)
         return json_stringify::invoke(context, args, span);
     auto input = context.heap().root(argument(args, 0)).unwrap();
+    if (function == NativeFunction::JsonIsRaw)
+        return normal(Value::Boolean(context.heap().is_raw_json(input.value())));
     auto retained_reviver = context.heap().root(argument(args, 1)).unwrap();
     auto text_value = rstd_try(coercion::to_string(context, input.value(), span));
     if (text_value.abrupt())
         return Ok(rstd::move(text_value));
-    auto parsed = vecjs::json::parse_text(text_value.value()->as_String().value,
-                                          context.run_options().max_json_nodes);
+    using Mode = vecjs::json::ParseMode;
+    auto mode = function == NativeFunction::JsonRaw             ? Mode::Raw
+                : context.is_callable(retained_reviver.value()) ? Mode::WithSource
+                                                                : Mode::Value;
+    const auto &source = text_value.value()->as_String().value;
+    auto parsed = vecjs::json::parse_text(source, context.run_options().max_json_nodes, mode);
     if (parsed.is_err()) {
         if (parsed.unwrap_err().kind == vecjs::json::ErrorKind::Limit)
             return Err(
                 Diagnostic{DiagnosticKind::ResourceLimit, span, "JSON text limit exceeded"_str});
         return Ok(context.syntax_error("invalid JSON text"_str));
     }
+    if (mode == Mode::Raw)
+        return normal(context.heap().make_raw_json(source).unwrap().value());
     auto document = parsed.unwrap();
-    auto unfiltered = rstd_try(realize(context, document, document.root(), span));
-    if (!context.is_callable(retained_reviver.value()))
+    if (mode == Mode::Value) {
+        auto unfiltered = rstd_try(realize(context, document, document.root(), span));
         return normal(unfiltered.value());
+    }
+    Snapshot snapshot{document, {}};
+    snapshot.values.resize(document.count(), Value{});
+    auto active = context.heap().retain_active(snapshot);
+    auto unfiltered = rstd_try(realize(context, document, document.root(), span, &snapshot));
+    snapshot.values[document.root()] = unfiltered.value();
     auto root = context.heap().make_object(Some(context.intrinsics().object_prototype)).unwrap();
     data(context.heap(), root.value().as_Object().id, ""_str, unfiltered.value(), true);
-    return internalize(context, root.value(), text(""_str), retained_reviver.value(), span, 0);
+    return internalize(context, root.value(), text(""_str), retained_reviver.value(), span, 0,
+                       snapshot, Some(document.root()));
 }
 
 template <class Context> void initialize(Context &context, ObjectId global) {
     auto &heap = context.heap();
     auto object = heap.make_object(Some(context.intrinsics().object_prototype)).unwrap();
     method(context, object.value().as_Object().id, NativeFunction::JsonParse, "parse"_str, 2);
+    method(context, object.value().as_Object().id, NativeFunction::JsonRaw, "rawJSON"_str, 1);
+    method(context, object.value().as_Object().id, NativeFunction::JsonIsRaw, "isRawJSON"_str, 1);
     method(context, object.value().as_Object().id, NativeFunction::JsonStringify, "stringify"_str,
            3);
     (void)heap

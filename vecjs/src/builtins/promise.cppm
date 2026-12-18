@@ -130,7 +130,95 @@ auto group_result(Context &context, const PromiseGroup &group, Span span)
     -> Result<Root, Diagnostic> {
     if (group.kind == PromiseGroupKind::Any)
         return error::aggregate(context, group.values.as_slice(), span);
+    if (group.keys) {
+        auto object = context.heap().make_object(None()).unwrap();
+        for (usize i{}; i < group.values.len(); ++i) {
+            auto key = PropertyKey::from_value((*group.keys)[i]);
+            (void)context.heap()
+                .define_data_property(object.value().as_Object().id, {key, group.values[i]})
+                .unwrap();
+        }
+        return Ok(rstd::move(object));
+    }
     return array_from_list(context, group.values.as_slice(), span);
+}
+template <class Context>
+auto add_element(Context &context, rstd::rc::Rc<PromiseGroup> &group, Value constructor,
+                 Value resolve, Value value, Span span) -> Result<Completion, Diagnostic> {
+    auto kind = group->kind;
+    const auto &cap = group->capability;
+    if (group->values.len() >= usize(~rstd::size_t(0) - 1))
+        return Err(
+            Diagnostic{DiagnosticKind::ResourceLimit, span, "promise input list is too large"_str});
+    auto index = group->values.len();
+    group.get()->values.push(Value{});
+    Vec<Value> arguments;
+    arguments.push(rstd::move(value));
+    auto promise = rstd_try(call(context, resolve, constructor, arguments.as_slice(), span));
+    if (promise.abrupt())
+        return Ok(rstd::move(promise));
+    auto promise_root = context.heap().root(*promise.value()).unwrap();
+    auto called = make_rc<PromiseResolution>();
+    auto element = context.make_closure(
+        NativeClosure::PromiseElement(group, index, called, kind == PromiseGroupKind::Any), 1);
+    Option<Root> rejected;
+    if (kind == PromiseGroupKind::AllSettled)
+        rejected = Some(
+            context.make_closure(NativeClosure::PromiseElement(group, index, called, true), 1));
+    Vec<Value> handlers;
+    handlers.push(kind == PromiseGroupKind::Any ? Value(cap.resolve) : element.value());
+    handlers.push(kind == PromiseGroupKind::Any ? element.value()
+                  : rejected.is_some()          ? rejected->value()
+                                                : Value(cap.reject));
+    ++group.get()->remaining;
+    return invoke_then(context, promise_root.value(), handlers.as_slice(), span);
+}
+template <class Context>
+auto finish_group(Context &context, PromiseGroup &group, Span span)
+    -> Result<Completion, Diagnostic> {
+    --group.remaining;
+    if (group.remaining == usize(0)) {
+        auto result = rstd_try(group_result(context, group, span));
+        if (group.kind == PromiseGroupKind::Any)
+            return Ok(Completion::throw_(result.value()));
+        auto applied = rstd_try(call_one(context, group.capability.resolve, result.value(), span));
+        if (applied.abrupt())
+            return Ok(rstd::move(applied));
+    }
+    return normal(group.capability.promise);
+}
+template <class Context>
+auto perform_keyed(Context &context, NativeFunction function, Value constructor,
+                   const PromiseCapability &cap, Value resolve, Value source, Span span)
+    -> Result<Completion, Diagnostic> {
+    if (!source.is_Object())
+        return Ok(context.type_error("expected a promise dictionary"_str));
+    auto keys = rstd_try(context.own_keys(source, span));
+    if (keys.is_Abrupt())
+        return Ok(rstd::move(keys.as_Abrupt().value));
+    auto kind = function == NativeFunction::PromiseAllKeyed ? PromiseGroupKind::All
+                                                            : PromiseGroupKind::AllSettled;
+    auto group = make_rc<PromiseGroup>(PromiseGroup{kind, cap, {}});
+    group.get()->keys = Some(Vec<Value>{});
+    auto active = context.heap().root(group).unwrap();
+    for (const auto &key : keys.as_Keys().values) {
+        rstd_try(context.tick(span));
+        auto property = rstd_try(context.own_property(source, key, span));
+        if (property.is_Abrupt())
+            return Ok(rstd::move(property.as_Abrupt().value));
+        const auto &desc = property.as_Property().value;
+        if (!desc || !desc->enumerable)
+            continue;
+        auto item = rstd_try(context.get(source, key, span));
+        if (item.abrupt())
+            return Ok(rstd::move(item));
+        group.get()->keys->push(key.value());
+        auto invoked =
+            rstd_try(add_element(context, group, constructor, resolve, *item.value(), span));
+        if (invoked.abrupt())
+            return Ok(rstd::move(invoked));
+    }
+    return finish_group(context, *group.get(), span);
 }
 template <class Context>
 auto perform_group(Context &context, NativeFunction function, Value constructor,
@@ -146,44 +234,10 @@ auto perform_group(Context &context, NativeFunction function, Value constructor,
         auto next = rstd_try(iteration::step_value(context, record, span));
         if (next.abrupt())
             return Ok(rstd::move(next));
-        if (next.value().is_none()) {
-            --group.get()->remaining;
-            if (group->remaining == usize(0)) {
-                auto result = rstd_try(group_result(context, *group, span));
-                if (kind == PromiseGroupKind::Any)
-                    return Ok(Completion::throw_(result.value()));
-                auto applied = rstd_try(call_one(context, cap.resolve, result.value(), span));
-                if (applied.abrupt())
-                    return Ok(rstd::move(applied));
-            }
-            return normal(cap.promise);
-        }
-        if (group->values.len() >= usize(~rstd::size_t(0) - 1))
-            return Err(Diagnostic{DiagnosticKind::ResourceLimit, span,
-                                  "promise input list is too large"_str});
-        auto index = group->values.len();
-        group.get()->values.push(Value{});
-        Vec<Value> arguments;
-        arguments.push(Value(*next.value()));
-        auto promise = rstd_try(call(context, resolve, constructor, arguments.as_slice(), span));
-        if (promise.abrupt())
-            return Ok(rstd::move(promise));
-        auto promise_root = context.heap().root(*promise.value()).unwrap();
-        auto called = make_rc<PromiseResolution>();
-        auto element = context.make_closure(
-            NativeClosure::PromiseElement(group, index, called, kind == PromiseGroupKind::Any), 1);
-        Option<Root> rejected;
-        if (kind == PromiseGroupKind::AllSettled)
-            rejected = Some(
-                context.make_closure(NativeClosure::PromiseElement(group, index, called, true), 1));
-        Vec<Value> handlers;
-        handlers.push(kind == PromiseGroupKind::Any ? Value(cap.resolve) : element.value());
-        handlers.push(kind == PromiseGroupKind::Any ? element.value()
-                      : rejected.is_some()          ? rejected->value()
-                                                    : Value(cap.reject));
-        ++group.get()->remaining;
+        if (next.value().is_none())
+            return finish_group(context, *group.get(), span);
         auto invoked =
-            rstd_try(invoke_then(context, promise_root.value(), handlers.as_slice(), span));
+            rstd_try(add_element(context, group, constructor, resolve, *next.value(), span));
         if (invoked.abrupt())
             return Ok(rstd::move(invoked));
     }
@@ -238,6 +292,12 @@ auto combinator(Context &context, NativeFunction function, Value constructor, Va
         return reject_abrupt(context, cap,
                              context.type_error("promise resolve is not callable"_str), span);
     auto resolve_root = context.heap().root(*resolve.value()).unwrap();
+    if (function == NativeFunction::PromiseAllKeyed ||
+        function == NativeFunction::PromiseAllSettledKeyed) {
+        auto result = rstd_try(
+            perform_keyed(context, function, constructor, cap, resolve_root.value(), source, span));
+        return reject_abrupt(context, cap, rstd::move(result), span);
+    }
     auto acquired = rstd_try(iteration::get(context, source, span));
     if (acquired.is_Abrupt())
         return reject_abrupt(context, cap, rstd::move(acquired.as_Abrupt().completion), span);
@@ -452,6 +512,18 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         return Ok(context.type_error("promise constructor is not an object"_str));
     if (function == NativeFunction::PromiseResolve)
         return resolve(context, receiver, argument(args, 0), span);
+    auto reason = argument(args, 0);
+    if (function == NativeFunction::PromiseTry) {
+        auto constructor = heap.root(receiver).unwrap();
+        Vec<Value> arguments;
+        for (usize i(1); i < args.len(); ++i)
+            arguments.push(Value(args[i]));
+        auto result = rstd_try(call(context, reason, Value{}, arguments.as_slice(), span));
+        if (!result.abrupt())
+            return resolve(context, receiver, *result.value(), span);
+        reason = *result.value();
+    }
+    auto retained = heap.root(reason).unwrap();
     auto created = rstd_try(capability(context, receiver, span));
     if (created.is_Abrupt())
         return Ok(rstd::move(created.as_Abrupt().completion));
@@ -464,15 +536,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         data(heap, result.value().as_Object().id, "reject"_str, cap.reject, true);
         return normal(result.value());
     }
-    auto result = Completion::throw_(argument(args, 0));
-    if (function == NativeFunction::PromiseTry) {
-        Vec<Value> arguments;
-        for (usize i(1); i < args.len(); ++i)
-            arguments.push(Value(args[i]));
-        result = rstd_try(call(context, argument(args, 0), Value{}, arguments.as_slice(), span));
-    }
-    auto applied = rstd_try(
-        call_one(context, result.abrupt() ? cap.reject : cap.resolve, *result.value(), span));
+    auto applied = rstd_try(call_one(context, cap.reject, reason, span));
     if (applied.abrupt())
         return Ok(rstd::move(applied));
     return normal(cap.promise);
@@ -490,6 +554,8 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     data(heap, prototype, "constructor"_str, Value::Object(constructor));
     method(context, constructor, NativeFunction::PromiseAll, "all"_str, 1);
     method(context, constructor, NativeFunction::PromiseAllSettled, "allSettled"_str, 1);
+    method(context, constructor, NativeFunction::PromiseAllKeyed, "allKeyed"_str, 1);
+    method(context, constructor, NativeFunction::PromiseAllSettledKeyed, "allSettledKeyed"_str, 1);
     method(context, constructor, NativeFunction::PromiseAny, "any"_str, 1);
     method(context, constructor, NativeFunction::PromiseRace, "race"_str, 1);
     method(context, constructor, NativeFunction::PromiseResolve, "resolve"_str, 1);

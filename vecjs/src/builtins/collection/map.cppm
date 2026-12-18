@@ -3,6 +3,7 @@ module;
 
 export module vecjs:builtins.collection.map;
 import :builtins.common;
+import :builtins.collection.upsert;
 import :execution.object.list;
 import :core.array.iterator.core;
 import :core.collection.grouping;
@@ -100,6 +101,9 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         auto value = heap.map_get(id, first).unwrap();
         return normal(value.is_some() ? *value : Value{});
     }
+    case NativeFunction::MapGetOrInsert:
+    case NativeFunction::MapGetOrInsertComputed:
+        return get_or_insert(context, function, receiver, first, argument(args, 1), span);
     case NativeFunction::MapHas:
         return normal(Value::Boolean(heap.map_get(id, first).unwrap().is_some()));
     case NativeFunction::MapSet:
@@ -153,6 +157,9 @@ template <class Context> void initialize(Context &context, ObjectId constructor)
     method(context, prototype, NativeFunction::MapClear, "clear"_str, 0);
     method(context, prototype, NativeFunction::MapDelete, "delete"_str, 1);
     method(context, prototype, NativeFunction::MapGet, "get"_str, 1);
+    method(context, prototype, NativeFunction::MapGetOrInsert, "getOrInsert"_str, 2);
+    method(context, prototype, NativeFunction::MapGetOrInsertComputed, "getOrInsertComputed"_str,
+           2);
     method(context, prototype, NativeFunction::MapHas, "has"_str, 1);
     method(context, prototype, NativeFunction::MapSet, "set"_str, 2);
     method(context, prototype, NativeFunction::MapKeys, "keys"_str, 0);

@@ -81,18 +81,29 @@ struct ModulePaths {
             inputs->track(joined.as_path());
         return Ok(rstd::move(*resolved));
     }
+    enum class ModuleType { JavaScript, Json, Text, Bytes };
+    static auto request_type(slice<ModuleAttribute> attributes) -> Result<ModuleType, Diagnostic> {
+        if (attributes.is_empty())
+            return Ok(ModuleType::JavaScript);
+        if (attributes.len() != usize(1) || !attributes[usize()].key.equals_ascii("type"_str))
+            return Err(Diagnostic{
+                DiagnosticKind::SyntaxError, {}, "unsupported module import attribute"_str});
+        const auto &type = attributes[usize()].value;
+        if (type.equals_ascii("json"_str))
+            return Ok(ModuleType::Json);
+        if (type.equals_ascii("text"_str))
+            return Ok(ModuleType::Text);
+        if (type.equals_ascii("bytes"_str))
+            return Ok(ModuleType::Bytes);
+        return Err(host_error("unsupported module type"_str));
+    }
     static auto request_is_json(slice<ModuleAttribute> attributes) -> Result<bool, Diagnostic> {
-        bool json = false;
-        for (const auto &attribute : attributes) {
-            if (attribute.key != JsString::from_utf8("type"_str))
-                return Err(Diagnostic{DiagnosticKind::UnsupportedFeature,
-                                      {},
-                                      "unsupported module import attribute"_str});
-            if (attribute.value != JsString::from_utf8("json"_str))
-                return Err(host_error("unsupported module type"_str));
-            json = true;
-        }
-        return Ok(json);
+        auto type = request_type(attributes);
+        if (!type)
+            return Err(type.unwrap_err());
+        if (*type != ModuleType::JavaScript && *type != ModuleType::Json)
+            return Err(host_error("text and bytes imports cannot be packaged"_str));
+        return Ok(*type == ModuleType::Json);
     }
     static auto validate_builtin_name(const JsString &specifier)
         -> Result<rstd::empty, Diagnostic> {

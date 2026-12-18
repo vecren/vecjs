@@ -56,6 +56,12 @@ class BodyCompiler {
     Vec<usize> visible_;
     Vec<Control> controls_;
     Vec<ExceptionHandler> handlers_;
+    struct ResourceScope {
+        usize start;
+        usize slot;
+        bool asynchronous;
+    };
+    Vec<ResourceScope> resources_;
     unsigned iterator_slots_{};
     Option<usize> completion_;
     SuspensionMode suspension_mode_{SuspensionMode::None};
@@ -160,7 +166,7 @@ class BodyCompiler {
         if (!uses_local_slots() && !local_bindings && !scope.lexical_names.is_empty())
             return require_binding_context();
         for (const auto &binding : scope.lexical_names) {
-            if (binding.kind != DeclarationKind::Let && binding.kind != DeclarationKind::Const)
+            if (binding.kind != DeclarationKind::Let && !is_const_binding(binding.kind))
                 return false;
             const auto slot = slots_.len();
             add_slot(binding.name,
@@ -688,7 +694,7 @@ class BodyCompiler {
             } else {
                 constant(Value{}, span);
             }
-            emit(Op::DynamicImport, span);
+            emit(Op::DynamicImport, span, {}, static_cast<unsigned>(call.phase));
             return true;
         }
         case ExpressionData::Tag::Await:
@@ -811,6 +817,41 @@ class BodyCompiler {
         }
     }
 
+    auto begin_resources(const ScopeInfo &scope) -> bool {
+        const auto kind = scope.resource_kind();
+        if (!kind)
+            return false;
+        const auto slot = slots_.len();
+        slots_.push(Slot{JsString{}, SlotKind::Var});
+        resources_.push(
+            ResourceScope{instructions_.len(), slot, *kind == DeclarationKind::AwaitUsing});
+        ++finally_depth_;
+        return true;
+    }
+    void register_resource(DeclarationKind kind, Span span) {
+        if (!is_resource_binding(kind))
+            return;
+        const auto &scope = resources_[resources_.len() - usize(1)];
+        const auto flags =
+            unsigned(scope.asynchronous) | (unsigned(kind == DeclarationKind::AwaitUsing) << 1);
+        emit(Op::AddResource, span, scope.slot, flags);
+    }
+    auto end_resources(bool active, Span span) -> bool {
+        if (!active)
+            return true;
+        const auto scope = resources_.pop().unwrap();
+        auto leave = leave_with_completion(completion_, span);
+        if (!leave)
+            return false;
+        const auto cleanup = instructions_.len();
+        emit(Op::DisposeResources, span, scope.slot, unsigned(scope.asynchronous));
+        emit(Op::EndFinally, span);
+        const auto end = instructions_.len();
+        handlers_.push(ExceptionHandler{scope.start, cleanup, cleanup, end});
+        patch(*leave, end);
+        --finally_depth_;
+        return true;
+    }
     auto declaration(const StatementData &data, Span span) -> bool {
         const auto &variable = data.as_Variable();
         if (variable.kind == DeclarationKind::Import)
@@ -830,6 +871,7 @@ class BodyCompiler {
                 } else {
                     constant(Value{}, span);
                 }
+                register_resource(variable.kind, declaration.span);
                 bind_pattern(declaration.pattern, !is_var, span);
                 continue;
             }
@@ -847,6 +889,7 @@ class BodyCompiler {
             } else {
                 constant(Value{}, span);
             }
+            register_resource(variable.kind, declaration.span);
             if (slot.is_some())
                 emit(is_var ? Op::StoreSlot : Op::InitSlot, span, *slot);
             else
@@ -943,6 +986,7 @@ class BodyCompiler {
         const auto outer = scope_mark();
         if (!enter_scope(loop.scope, span))
             return false;
+        const bool dispose = begin_resources(script_.scope(loop.scope));
         const bool per_iteration = loop.per_iteration && scope_depth_ > outer.depth;
         const auto outer_completion = completion_;
         completion_ = None();
@@ -974,6 +1018,8 @@ class BodyCompiler {
         if (end.is_some())
             patch(*end, instructions_.len());
         finish_control(Some(usize(update_at)));
+        if (!end_resources(dispose, span))
+            return false;
         leave_scope(outer, span);
         end_loop_completion(outer_completion, span);
         return true;
@@ -989,6 +1035,8 @@ class BodyCompiler {
             if (!require_binding_context())
                 return false;
             emit(Op::IteratorValue, span, iterator);
+            if (initialize)
+                register_resource(binding.as_Declaration().kind, span);
             bind_pattern(id, initialize, span);
             return true;
         }
@@ -997,6 +1045,8 @@ class BodyCompiler {
         if (slot.is_none() && (initialize || !resolve_target(target)))
             return false;
         emit(Op::IteratorValue, span, iterator);
+        if (initialize)
+            register_resource(binding.as_Declaration().kind, span);
         if (slot.is_some())
             emit(initialize ? Op::InitSlot : Op::StoreSlot, span, *slot);
         else
@@ -1038,7 +1088,9 @@ class BodyCompiler {
         const auto done = emit(Op::IteratorStep, span, {}, iterator);
         if (environment)
             enter_environment(Op::EnterScope, scope.index, span);
-        if (!bind_iteration(binding, usize(iterator), span) || !statement(body))
+        const bool dispose = begin_resources(script_.scope(scope));
+        if (!bind_iteration(binding, usize(iterator), span) || !statement(body) ||
+            !end_resources(dispose, span))
             return false;
         if (environment)
             leave_environment(span);
@@ -1267,7 +1319,10 @@ class BodyCompiler {
         case StatementData::Tag::Block: {
             const auto &block = data.as_Block();
             const auto outer = scope_mark();
-            if (!enter_scope(block.scope, span) || !statements(block.body.as_slice()))
+            if (!enter_scope(block.scope, span))
+                return false;
+            const bool dispose = begin_resources(script_.scope(block.scope));
+            if (!statements(block.body.as_slice()) || !end_resources(dispose, span))
                 return false;
             leave_scope(outer, span);
             return true;
@@ -1499,7 +1554,8 @@ class BodyCompiler {
             return None();
         if (uses_local_slots() && !layout_slots(function, scope))
             return None();
-        if (!statements(function.body.as_slice()))
+        const bool dispose = begin_resources(scope);
+        if (!statements(function.body.as_slice()) || !end_resources(dispose, function.span))
             return None();
         constant(Value{}, function.span);
         emit(Op::Return, function.span);
@@ -1512,10 +1568,11 @@ class BodyCompiler {
         if (!can_compile_script_scope())
             return None();
         completion_ = Some(new_completion_slot());
-        if (!statements(script_.statements()))
-            return None();
         const auto end = script_.source().text().length();
         const Span end_span{end, end};
+        const bool dispose = begin_resources(root_scope());
+        if (!statements(script_.statements()) || !end_resources(dispose, end_span))
+            return None();
         emit(Op::LoadSlot, end_span, *completion_);
         emit(Op::Return, end_span);
         return finish();

@@ -9,7 +9,7 @@ using namespace rstd::literals;
 
 export namespace vecjs::builtins::uri {
 inline auto handles(NativeFunction function) -> bool {
-    return function >= NativeFunction::EncodeURI && function <= NativeFunction::Escape;
+    return function >= NativeFunction::EncodeURI && function <= NativeFunction::Unescape;
 }
 inline auto convert(NativeFunction function, const JsString &input) {
     bool component = function == NativeFunction::EncodeURIComponent ||
@@ -20,6 +20,10 @@ inline auto convert(NativeFunction function, const JsString &input) {
 }
 inline auto convert_into(Value &destination, NativeFunction function, const JsString &input)
     -> bool {
+    if (function == NativeFunction::Unescape) {
+        destination.replace_String(vecjs::uri::unescape(input));
+        return true;
+    }
     if (function == NativeFunction::Escape) {
         destination.replace_String(vecjs::uri::escape(input));
         return true;
@@ -47,6 +51,7 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
 }
 template <class Context> void initialize(Context &context, ObjectId global) {
     method(context, global, NativeFunction::Escape, "escape"_str, 1);
+    method(context, global, NativeFunction::Unescape, "unescape"_str, 1);
     method(context, global, NativeFunction::EncodeURI, "encodeURI"_str, 1);
     method(context, global, NativeFunction::EncodeURIComponent, "encodeURIComponent"_str, 1);
     method(context, global, NativeFunction::DecodeURI, "decodeURI"_str, 1);

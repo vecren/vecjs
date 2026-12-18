@@ -86,6 +86,7 @@ class Frame {
         Option<ClassRequest> class_request;
         Option<Completion> class_result;
         bool awaiting_yield_return{};
+        bool awaiting_disposal{};
         // The last block is a weak handle. Only active scopes belong to the root set.
         usize block_entry{};
         EnvironmentId block{};
@@ -889,6 +890,39 @@ class Frame {
             push(iterator->current.take().unwrap());
             break;
         }
+        case Op::AddResource: {
+            auto result = rstd_try(context.add_resource(value_slot(argument), operand(usize(1)),
+                                                        (instruction.flags & 1) != 0,
+                                                        (instruction.flags & 2) != 0, span));
+            if (result.abrupt())
+                return Ok(Some(rstd::move(result)));
+            break;
+        }
+        case Op::DisposeResources: {
+            auto &stack = value_slot(argument);
+            if (stack.is_Undefined())
+                break;
+            if (pending_exits_.is_empty())
+                return Err(Diagnostic{DiagnosticKind::HostError, span,
+                                      "resource scope has no pending completion"_str});
+            auto *state = continuation_ ? &**continuation_ : nullptr;
+            const auto &feedback =
+                state && state->received ? *state->received : pending_exit().completion;
+            auto closed = rstd_try(context.dispose_resources(stack, feedback, span));
+            if (state)
+                state->received = None();
+            if (!closed.abrupt() && closed.value()) {
+                auto &saved = continuation();
+                saved.awaiting_disposal = true;
+                saved.suspension = Some(ExecutionSuspension{rstd::move(closed).take_value(), false,
+                                                            SuspensionKind::Await});
+                return Ok(Some(Completion::normal()));
+            }
+            stack = Value{};
+            if (closed.abrupt())
+                return Ok(Some(rstd::move(closed)));
+            break;
+        }
         case Op::IteratorClose: {
             auto &iterator = iterators_[argument];
             if (iterator.is_none())
@@ -1027,7 +1061,8 @@ class Frame {
         }
         case Op::DynamicImport: {
             auto result =
-                rstd_try(context.dynamic_import(operand(usize(2)), operand(usize(1)), span));
+                rstd_try(context.dynamic_import(operand(usize(2)), operand(usize(1)), span,
+                                                static_cast<ImportPhase>(instruction.flags)));
             if (result.abrupt())
                 return Ok(Some(rstd::move(result)));
             replace_operands(usize(2), rstd::move(result).take_value());
@@ -2319,7 +2354,10 @@ class Frame {
             else if (!transfer(context, completion))
                 return Ok(rstd::move(completion));
         }
-        if (state && state->received.is_some()) {
+        if (state && state->awaiting_disposal) {
+            state->awaiting_disposal = false;
+            --pc_;
+        } else if (state && state->received.is_some()) {
             auto received = state->received.take().unwrap();
             if (state->iterator_await.is_some()) {
                 rstd_try(context.tick(span()));

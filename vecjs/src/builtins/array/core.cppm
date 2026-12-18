@@ -182,6 +182,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
 }
 template <class Context> void initialize(Context &context, ObjectId constructor) {
     method(context, constructor, NativeFunction::ArrayFrom, "from"_str, 1);
+    method(context, constructor, NativeFunction::ArrayFromAsync, "fromAsync"_str, 1);
     method(context, constructor, NativeFunction::ArrayOf, "of"_str, 0);
     auto getter =
         context.make_function(NativeFunction::ArraySpeciesGet, "get [Symbol.species]"_str, 0);
