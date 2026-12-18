@@ -4,6 +4,7 @@ module;
 export module vecjs:builtins.array.iterator.core;
 export import :builtins.common;
 import :core.array.iterator.core;
+import :builtins.array.iterator.joint;
 import :core.value.number;
 import rstd;
 using namespace rstd::prelude;
@@ -54,7 +55,11 @@ auto resume(Context &context, Value receiver, bool returning, Span span)
     if (state.is_none())
         return result(context, Value{}, true);
     ResumeGuard guard(heap, receiver.as_Object().id, state->started);
-    auto outer = iteration::retain(heap, state->outer).unwrap();
+    if (state->kind == IteratorHelperKind::Concat)
+        return joint::resume_concat(context, *state, guard, returning, span);
+    if (state->kind == IteratorHelperKind::Zip || state->kind == IteratorHelperKind::ZipKeyed)
+        return joint::resume_zip(context, *state, guard, returning, span);
+    auto outer = iteration::retain(heap, *state->outer).unwrap();
     auto callback = heap.root(state->callback).unwrap();
     Option<iteration::Record> inner;
     if (state->inner.is_some())
@@ -69,7 +74,7 @@ auto resume(Context &context, Value receiver, bool returning, Span span)
         return result(context, Value{}, true);
     }
     auto yield = [&](Value value) -> Result<Completion, Diagnostic> {
-        state->outer = iteration::store(outer);
+        state->outer = Some(iteration::store(outer));
         state->inner = inner.is_some() ? Some(iteration::store(*inner)) : None();
         guard.yield(state.take().unwrap());
         return result(context, rstd::move(value), false);
@@ -279,6 +284,23 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     -> Result<Completion, Diagnostic> {
     auto &heap = context.heap();
     auto intrinsics = context.intrinsics();
+    if (function == NativeFunction::IteratorConcat)
+        return joint::concat(context, args, span);
+    if (function == NativeFunction::IteratorZip || function == NativeFunction::IteratorZipKeyed)
+        return joint::zip(context, args, function == NativeFunction::IteratorZipKeyed, span);
+    if (function == NativeFunction::IteratorDispose) {
+        auto owner = heap.root(receiver).unwrap();
+        auto method = rstd_try(iteration::method(context, receiver, text("return"_str), span));
+        if (method.abrupt())
+            return Ok(rstd::move(method));
+        if (!method.value()->is_Undefined()) {
+            auto callable = heap.root(*method.value()).unwrap();
+            auto called = rstd_try(context.call(callable.value(), owner.value(), {}, span));
+            if (called.abrupt())
+                return Ok(rstd::move(called));
+        }
+        return normal(Value{});
+    }
     if (function == NativeFunction::IteratorFrom) {
         auto acquired = rstd_try(iteration::flattenable(context, argument(args, 0), true, span));
         if (acquired.is_Abrupt())
@@ -370,7 +392,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
             return iteration::close(context, temporary, rstd::move(number), span);
         auto value = number.value()->as_Number().value;
         limit = number::to_integer(value);
-        if (f64(value).is_nan() || limit < 0)
+        if (f64(value).is_nan() || limit < 0 ||
+            (f64(limit).is_finite() && limit > 9007199254740991.0))
             return iteration::close(context, temporary,
                                     context.range_error("invalid iterator limit"_str), span);
     } else if (function != NativeFunction::IteratorToArray && !context.is_callable(callback))
@@ -393,7 +416,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
                                                               : IteratorHelperKind::FlatMap;
     IteratorHelperSnapshot state{
         kind,
-        iteration::store(record),
+        Some(iteration::store(record)),
         kind == IteratorHelperKind::Take || kind == IteratorHelperKind::Drop ? Value{} : callback,
         0,
         0,
@@ -410,6 +433,15 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
 template <class Context> void initialize(Context &context) {
     auto i = context.intrinsics();
     method(context, i.iterator_constructor, NativeFunction::IteratorFrom, "from"_str, 1);
+    method(context, i.iterator_constructor, NativeFunction::IteratorConcat, "concat"_str, 0);
+    method(context, i.iterator_constructor, NativeFunction::IteratorZip, "zip"_str, 1);
+    method(context, i.iterator_constructor, NativeFunction::IteratorZipKeyed, "zipKeyed"_str, 1);
+    auto dispose =
+        context.make_function(NativeFunction::IteratorDispose, "[Symbol.dispose]"_str, 0);
+    (void)context.heap()
+        .define_data_property(i.iterator_prototype, {JsSymbol::well_known(WellKnownSymbol::Dispose),
+                                                     dispose.value(), true, false, true})
+        .unwrap();
     method(context, i.iterator_wrapper_prototype, NativeFunction::IteratorWrapperNext, "next"_str,
            0);
     method(context, i.iterator_wrapper_prototype, NativeFunction::IteratorWrapperReturn,

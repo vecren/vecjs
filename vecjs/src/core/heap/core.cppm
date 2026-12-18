@@ -90,10 +90,31 @@ struct NativeIteratorSnapshot {
 };
 
 enum class AsyncGeneratorStatus { SuspendedStart, SuspendedYield, Executing, Draining, Completed };
-enum class IteratorHelperKind { Map, Filter, Take, Drop, FlatMap, Chunks, Windows };
+enum class IteratorHelperKind {
+    Map,
+    Filter,
+    Take,
+    Drop,
+    FlatMap,
+    Chunks,
+    Windows,
+    Concat,
+    Zip,
+    ZipKeyed
+};
+enum class ZipMode { Shortest, Strict, Longest };
+struct IteratorSource {
+    Value iterable;
+    Value method;
+};
+struct ZipColumn {
+    IteratorRecordData record;
+    Value key;
+    Value padding;
+};
 struct IteratorHelperSnapshot {
     IteratorHelperKind kind;
-    IteratorRecordData outer;
+    Option<IteratorRecordData> outer{};
     Value callback;
     rstd::uint64_t counter{};
     rstd::uint64_t remaining{};
@@ -102,11 +123,36 @@ struct IteratorHelperSnapshot {
     bool started{};
     bool allow_partial{};
     Vec<Value> window{};
+    Option<Rc<Vec<IteratorSource>>> sources{};
+    ZipMode mode{ZipMode::Shortest};
+    Vec<ZipColumn> columns{};
+    template <class Visit> void trace(Visit &visit) const {
+        if (outer)
+            outer->trace(visit);
+        visit(callback);
+        for (const auto &entry : window)
+            visit(entry);
+        if (inner)
+            inner->trace(visit);
+        if (sources) {
+            for (const auto &item : **sources) {
+                visit(item.iterable);
+                visit(item.method);
+            }
+        }
+        for (const auto &column : columns) {
+            column.record.trace(visit);
+            visit(column.key);
+            visit(column.padding);
+        }
+    }
     auto clone() const -> IteratorHelperSnapshot {
         Vec<Value> retained;
         retained.extend_from_slice(window.as_slice());
+        Vec<ZipColumn> inputs;
+        inputs.extend_from_slice(columns.as_slice());
         return {kind,
-                outer,
+                outer ? Some(IteratorRecordData(*outer)) : None(),
                 callback,
                 counter,
                 remaining,
@@ -114,7 +160,10 @@ struct IteratorHelperSnapshot {
                 inner.is_some() ? Some(IteratorRecordData(*inner)) : None(),
                 started,
                 allow_partial,
-                rstd::move(retained)};
+                rstd::move(retained),
+                sources ? Some(Rc<Vec<IteratorSource>>(*sources)) : None(),
+                mode,
+                rstd::move(inputs)};
     }
 };
 
@@ -990,12 +1039,7 @@ struct Object {
             data.as_AsyncFromSyncIterator().record.trace(value);
         if (data.is_IteratorHelper() && (*data.as_IteratorHelper().value).snapshot.is_some()) {
             const auto &state = *(*data.as_IteratorHelper().value).snapshot;
-            state.outer.trace(value);
-            value(state.callback);
-            for (const auto &entry : state.window)
-                value(entry);
-            if (state.inner.is_some())
-                state.inner->trace(value);
+            state.trace(value);
         }
         for (const auto &element : private_elements)
             element.trace(value);
@@ -1074,12 +1118,7 @@ struct Object {
         if (data.is_IteratorHelper()) {
             const auto &state = (*data.as_IteratorHelper().value).snapshot;
             if (state.is_some()) {
-                mark_iterator(state->outer);
-                mark_value(state->callback);
-                for (const auto &entry : state->window)
-                    mark_value(entry);
-                if (state->inner.is_some())
-                    mark_iterator(*state->inner);
+                state->trace(mark_value);
             }
         }
     }
@@ -3516,7 +3555,19 @@ class Heap {
     }
     auto validate_iterator_helper(const IteratorHelperSnapshot &state) const
         -> Result<rstd::empty, HeapError> {
-        rstd_try(validate_iterator_record(state.outer));
+        if (state.outer)
+            rstd_try(validate_iterator_record(*state.outer));
+        if (state.sources) {
+            for (const auto &item : **state.sources) {
+                rstd_try(storage_.get()->validate(item.iterable));
+                rstd_try(storage_.get()->validate(item.method));
+            }
+        }
+        for (const auto &column : state.columns) {
+            rstd_try(validate_iterator_record(column.record));
+            rstd_try(storage_.get()->validate(column.key));
+            rstd_try(storage_.get()->validate(column.padding));
+        }
         rstd_try(storage_.get()->validate(state.callback));
         for (const auto &entry : state.window)
             rstd_try(storage_.get()->validate(entry));
