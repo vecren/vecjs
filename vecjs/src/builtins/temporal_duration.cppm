@@ -3,17 +3,13 @@ module;
 export module vecjs:builtins.temporal_duration;
 export import :builtins.temporal_options;
 import :builtins.common;
-import :core.temporal_duration;
+import :core.temporal_calendar;
 import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace vecjs::builtins::temporal::duration {
 using namespace vecjs::temporal;
-constexpr ref<str> names[] = {
-    "years"_str,   "months"_str,  "weeks"_str,        "days"_str,         "hours"_str,
-    "minutes"_str, "seconds"_str, "milliseconds"_str, "microseconds"_str, "nanoseconds"_str};
-
 template <class Context>
 auto create(Context &context, Duration value, Value target, Span span)
     -> Result<Completion, Diagnostic> {
@@ -64,7 +60,7 @@ auto convert(Context &context, Value input, Duration &out, bool partial, Span sp
     constexpr unsigned order[] = {3, 4, 8, 7, 5, 1, 9, 6, 2, 0};
     bool any = false;
     for (auto index : order) {
-        auto value = rstd_try(context.get(input, text(names[index]), span));
+        auto value = rstd_try(context.get(input, text(duration_fields[index]), span));
         if (value.abrupt())
             return Ok(rstd::move(value));
         if (value.value()->is_Undefined())
@@ -110,7 +106,8 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto options = argument(args, 2);
         if (!options.is_Undefined() && !options.is_Object())
             return Ok(context.type_error("expected comparison options"_str));
-        auto relative = rstd_try(relative_to(context, options, span));
+        Option<RelativeDate> origin;
+        auto relative = rstd_try(relative_to(context, options, origin, span));
         if (relative.abrupt())
             return Ok(rstd::move(relative));
         bool equal = true;
@@ -118,8 +115,16 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
             equal &= left.fields[i] == right.fields[i];
         if (equal)
             return normal(Value::Number(0));
-        if (left.largest() < 3 || right.largest() < 3)
-            return Ok(context.range_error("calendar units require a relative date"_str));
+        if (left.largest() < 3 || right.largest() < 3 ||
+            (origin && origin->utc_time && (left.largest() == 3 || right.largest() == 3))) {
+            if (!origin)
+                return Ok(context.range_error("calendar units require a relative date"_str));
+            auto x = DateSpan::from_duration(*origin, left);
+            auto y = DateSpan::from_duration(*origin, right);
+            if (!x || !y)
+                return Ok(context.range_error("relative date outside supported range"_str));
+            return normal(Value::Number(x->total().compare(y->total())));
+        }
         return normal(Value::Number(left.total().compare(right.total())));
     }
     if (fn == Fn::DurationFrom) {
@@ -138,7 +143,8 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
     case Fn::DurationTotal: {
         if (!first.is_String() && !first.is_Object())
             return Ok(context.type_error("expected a unit or total options"_str));
-        auto relative = rstd_try(relative_to(context, first, span));
+        Option<RelativeDate> origin;
+        auto relative = rstd_try(relative_to(context, first, origin, span));
         if (relative.abrupt())
             return Ok(rstd::move(relative));
         auto field = rstd_try(first.is_String() ? normal(first)
@@ -148,10 +154,21 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         auto name = rstd_try(coercion::to_string(context, *field.value(), span));
         if (name.abrupt())
             return Ok(rstd::move(name));
-        auto unit = time_unit(name.value()->as_String().value, true);
-        if (!unit || value->largest() < 3)
+        auto unit = parse_unit(name.value()->as_String().value, true);
+        if (unit && origin) {
+            if (!origin->utc_time && value->sign() == 0)
+                return normal(Value::Number(0));
+            auto range = DateSpan::from_duration(*origin, *value);
+            if (!range)
+                return Ok(context.range_error("relative date outside supported range"_str));
+            auto total = range->total_in(unit->index);
+            if (!total)
+                return Ok(context.range_error("calendar total outside supported range"_str));
+            return normal(Value::Number(*total));
+        }
+        if (!unit || unit->index < 3 || value->largest() < 3)
             return Ok(context.range_error("expected fixed-length units"_str));
-        return normal(Value::Number(total_in_units(value->total(), unit->length)));
+        return normal(Value::Number(total_in_units(value->total(), unit->length())));
     }
     case Fn::DurationRound: {
         Precision precision;
@@ -160,10 +177,24 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
                                           value->sign() < 0, precision, span));
         if (read.abrupt())
             return Ok(rstd::move(read));
+        if (precision.relative) {
+            if (!precision.relative->utc_time && value->sign() == 0)
+                return create(context, Duration{}, Value{}, span);
+            auto range = DateSpan::from_duration(*precision.relative, *value);
+            if (!range)
+                return Ok(context.range_error("relative date outside supported range"_str));
+            auto result = range->rounded(precision.largest, precision.smallest,
+                                         precision.smallest <= 3 ? precision.calendar_increment
+                                                                 : precision.increment,
+                                         precision.mode);
+            if (!result)
+                return Ok(context.range_error("calendar rounding outside supported range"_str));
+            return create(context, *result, Value{}, span);
+        }
         Duration result;
         auto total = value->total();
         result.balance(
-            rounded_total(total, precision.increment, precision.mode, precision.day_increment),
+            rounded_total(total, precision.increment, precision.mode, precision.calendar_increment),
             precision.largest);
         return create(context, result, Value{}, span);
     }
@@ -248,7 +279,7 @@ template <class Context> void initialize(Context &context, ObjectId ns) {
             .unwrap();
     };
     for (unsigned i = 0; i < 10; ++i)
-        getter(names[i], static_cast<Fn>(unsigned(Fn::DurationYears) + i));
+        getter(duration_fields[i], static_cast<Fn>(unsigned(Fn::DurationYears) + i));
     getter("sign"_str, Fn::DurationSign);
     getter("blank"_str, Fn::DurationBlank);
     method(context, proto, Fn::DurationWith, "with"_str, 1);

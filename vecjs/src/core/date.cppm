@@ -252,12 +252,15 @@ inline auto format_utc(double time) -> JsString {
     return output.finish();
 }
 
-inline void append_iso(DateText &output, const UtcParts &parts, bool seconds = true) {
+inline void append_iso_date(DateText &output, const UtcParts &parts) {
     output.iso_year(parts.year);
     output.append("-");
     output.digits(parts.month + 1, 2);
     output.append("-");
     output.digits(parts.day, 2);
+}
+inline void append_iso(DateText &output, const UtcParts &parts, bool seconds = true) {
+    append_iso_date(output, parts);
     output.append("T");
     output.digits(parts.hour, 2);
     output.append(":");

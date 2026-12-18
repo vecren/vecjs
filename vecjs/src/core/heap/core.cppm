@@ -320,6 +320,7 @@ class ObjectData {
               (Ordinary, (mutable LiteralValues values;)), (Arguments),
               (Array, (ArrayElements elements;)), (Error), (Boolean, (bool value;)),
               (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
+              (PlainDate, (temporal::PlainDate value;)),
               (Instant, (temporal::Instant value;)),
               (Duration, (Rc<temporal::Duration> value;)),
               (ArrayBuffer, (ArrayBufferData value;)),
@@ -4424,6 +4425,23 @@ class Heap {
             return None();
         return Some(temporal::Duration(*data.as_Duration().value));
     }
+    auto make_plain_date(temporal::PlainDate value, ObjectId prototype) -> Result<Root, HeapError> {
+        auto result = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
+            ObjectData::PlainDate(value);
+        return Ok(rstd::move(result));
+    }
+    auto plain_date_value(const Value &value) const -> Option<temporal::PlainDate> {
+        if (!value.is_Object())
+            return None();
+        auto object = storage_.get()->resolve(value.as_Object().id);
+        if (object.is_err())
+            return None();
+        const auto &data = object.unwrap()->data;
+        if (!data.is_PlainDate())
+            return None();
+        return Some(temporal::PlainDate(data.as_PlainDate().value));
+    }
     auto make_instant(temporal::Instant value, ObjectId prototype) -> Result<Root, HeapError> {
         auto result = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
@@ -5016,6 +5034,7 @@ class Heap {
         case ObjectData::Tag::IteratorHelper:
         case ObjectData::Tag::ModuleNamespace:
         case ObjectData::Tag::Duration:
+        case ObjectData::Tag::PlainDate:
         case ObjectData::Tag::Instant:
         case ObjectData::Tag::Host:
         case ObjectData::Tag::Ordinary:

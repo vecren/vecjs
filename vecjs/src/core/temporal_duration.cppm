@@ -86,6 +86,14 @@ struct Duration {
     }
 };
 
+inline auto add_date(PlainDate start, const Duration &duration, int direction = 1,
+                     bool constrain = true) -> Option<PlainDate> {
+    auto months = Integer(duration.fields[0]) * 12 + Integer(duration.fields[1]);
+    auto days = Integer(duration.fields[2]) * 7 +
+                Integer(duration.total().divide(JsBigInt::from_i64(day)).unwrap().to_double());
+    return start.add(months * direction, days * direction, constrain);
+}
+
 inline auto parse_duration(const JsString &text) -> Option<Duration> {
     auto units = text.units();
     usize pos{};

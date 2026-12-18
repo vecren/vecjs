@@ -11,6 +11,47 @@ constexpr Integer minute = 60 * second;
 constexpr Integer hour = 60 * minute;
 constexpr Integer day = 24 * hour;
 
+struct PlainDate {
+    Integer days{};
+    static auto from_day(Integer n) -> Option<PlainDate> {
+        if (n < -100000001 || n > 100000000)
+            return None();
+        return Some(PlainDate{n});
+    }
+    static auto month_length(Integer year, unsigned month) -> unsigned {
+        return unsigned(date::make_day(year, month, 1) - date::make_day(year, month - 1, 1));
+    }
+    static auto from_fields(double y, double m, double d, bool constrain) -> Option<PlainDate> {
+        if (y < -271821 || y > 275760 || m < 1 || d < 1 || (!constrain && m > 12))
+            return None();
+        if (m > 12)
+            m = 12;
+        auto last = month_length(Integer(y), unsigned(m));
+        if (!constrain && d > last)
+            return None();
+        return from_day(Integer(date::make_day(y, m - 1, d > last ? last : d)));
+    }
+    auto parts() const -> date::UtcParts { return date::parts_from_day(days, 0); }
+    auto weekday() const -> Integer { return date::modulo(days + 3, 7) + 1; }
+    auto week_year() const -> Integer { return date::parts_from_day(days + 4 - weekday(), 0).year; }
+    auto week_number() const -> Integer {
+        return (days + 4 - weekday() - date::day_from_year(week_year())) / 7 + 1;
+    }
+    auto add(Integer months, Integer extra_days, bool constrain = true) const -> Option<PlainDate> {
+        auto p = parts();
+        auto month = p.month + months;
+        auto year = p.year + date::floor_div(month, 12);
+        if (year < -271821 || year > 275760)
+            return None();
+        auto m = unsigned(date::modulo(month, 12)) + 1;
+        auto last = month_length(year, m);
+        if (!constrain && p.day > last)
+            return None();
+        return from_day(Integer(date::make_day(year, m - 1, p.day > last ? last : p.day)) +
+                        extra_days);
+    }
+};
+
 enum class Rounding { Down, Up, HalfDown, HalfUp, HalfEven };
 
 inline auto round_up(bool nonzero, int half_order, Rounding mode, bool odd) -> bool {
@@ -97,5 +138,28 @@ class Instant {
                                     date::modulo(time, day) / 1000000);
     }
     auto fraction() const -> unsigned { return unsigned(time_ % second); }
+};
+
+struct RelativeDate {
+    PlainDate date;
+    // UTC nanoseconds measured from local midnight's calendar day, before normalization.
+    Option<Integer> utc_time;
+
+    static auto fixed(PlainDate local, Integer time, Integer zone, Option<Integer> offset,
+                      bool utc = false) -> Option<RelativeDate> {
+        if (local.days < -100000000 || (offset && !utc && *offset != zone))
+            return None();
+        if (utc) {
+            auto shift = date::floor_div(time + zone, day);
+            auto shifted = PlainDate::from_day(local.days + shift);
+            if (!shifted)
+                return None();
+            local = *shifted;
+            time = date::modulo(time + zone, day);
+        }
+        if (!Instant::from_parts(local.days, time - zone))
+            return None();
+        return Some(RelativeDate{local, Some(time - zone)});
+    }
 };
 } // namespace vecjs::temporal

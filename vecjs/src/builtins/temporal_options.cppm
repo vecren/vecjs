@@ -3,6 +3,7 @@ module;
 
 export module vecjs:builtins.temporal_options;
 import :builtins.common;
+import :builtins.temporal_fields;
 import :core.temporal_iso;
 import :core.temporal_duration;
 import rstd;
@@ -37,43 +38,53 @@ inline auto rounding_mode(const JsString &name, bool negative) -> Option<Roundin
     return None();
 }
 struct Unit {
-    Integer length;
+    unsigned index;
     int digits;
+    auto length() const -> Integer { return scales[index]; }
 };
-inline auto time_unit(const JsString &name, bool days = false) -> Option<Unit> {
-    if (days && (name == text("day"_str) || name == text("days"_str)))
-        return Some(Unit{day, -4});
-    if (name == text("hour"_str) || name == text("hours"_str))
-        return Some(Unit{hour, -3});
-    if (name == text("minute"_str) || name == text("minutes"_str))
-        return Some(Unit{minute, -2});
-    if (name == text("second"_str) || name == text("seconds"_str))
-        return Some(Unit{second, 0});
-    if (name == text("millisecond"_str) || name == text("milliseconds"_str))
-        return Some(Unit{1000000, 3});
-    if (name == text("microsecond"_str) || name == text("microseconds"_str))
-        return Some(Unit{1000, 6});
-    if (name == text("nanosecond"_str) || name == text("nanoseconds"_str))
-        return Some(Unit{1, 9});
+constexpr ref<str> duration_fields[] = {
+    "years"_str,   "months"_str,  "weeks"_str,        "days"_str,         "hours"_str,
+    "minutes"_str, "seconds"_str, "milliseconds"_str, "microseconds"_str, "nanoseconds"_str};
+
+inline auto parse_unit(const JsString &name, bool calendar = false) -> Option<Unit> {
+    constexpr ref<str> singular[] = {
+        "year"_str,   "month"_str,  "week"_str,        "day"_str,         "hour"_str,
+        "minute"_str, "second"_str, "millisecond"_str, "microsecond"_str, "nanosecond"_str};
+    constexpr int digits[] = {-7, -6, -5, -4, -3, -2, 0, 3, 6, 9};
+    for (unsigned i = calendar ? 0 : 4; i < 10; ++i)
+        if (name == text(singular[i]) || name == text(duration_fields[i]))
+            return Some(Unit{i, digits[i]});
     return None();
 }
 
-enum class Operation { RoundInstant, FormatInstant, FormatDuration, Difference, RoundDuration };
+enum class Operation {
+    RoundInstant,
+    FormatInstant,
+    FormatDuration,
+    Difference,
+    DateDifference,
+    RoundDuration
+};
 template <class Context>
-auto relative_to(Context &context, Value options, Span span) -> Result<Completion, Diagnostic> {
+auto relative_to(Context &context, Value options, Option<RelativeDate> &out, Span span)
+    -> Result<Completion, Diagnostic> {
     if (!options.is_Object())
         return normal(Value{});
     auto relative = rstd_try(context.get(options, text("relativeTo"_str), span));
     if (relative.abrupt() || relative.value()->is_Undefined())
         return Ok(rstd::move(relative));
-    if (!relative.value()->is_String() && !relative.value()->is_Object())
-        return Ok(context.type_error("expected a relative date"_str));
-    return Err(Diagnostic{DiagnosticKind::UnsupportedFeature, span,
-                          "Temporal relative dates are not supported"_str});
+    RelativeDate date;
+    auto read = rstd_try(fields::prepare_date(context, *relative.value(), Value{}, date, span,
+                                              fields::Use::Relative));
+    if (!read.abrupt())
+        out = Some(date);
+    return Ok(rstd::move(read));
 }
 struct Precision {
     Integer increment{1};
-    Integer day_increment{1};
+    Integer calendar_increment{1};
+    unsigned smallest{9};
+    Option<RelativeDate> relative;
     Rounding mode{Rounding::Down};
     int digits{-1};
     unsigned largest{6};
@@ -84,7 +95,8 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
                   Span span) -> Result<Completion, Diagnostic> {
     bool duration = op == Operation::RoundDuration;
     bool round = op == Operation::RoundInstant || duration;
-    bool difference = op == Operation::Difference;
+    bool date_diff = op == Operation::DateDifference;
+    bool difference = date_diff || op == Operation::Difference;
     bool format = !round && !difference;
     bool shorthand = round && options.is_String();
     if (!options.is_Object() && !shorthand && (round || !options.is_Undefined()))
@@ -105,7 +117,7 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     if (largest.abrupt())
         return Ok(rstd::move(largest));
     if (duration) {
-        auto relative = rstd_try(relative_to(context, options, span));
+        auto relative = rstd_try(relative_to(context, options, out.relative, span));
         if (relative.abrupt())
             return Ok(rstd::move(relative));
     }
@@ -169,46 +181,46 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
                 return Ok(context.range_error("invalid or unsupported time zone"_str));
         }
     }
-    Unit unit{1, 9};
+    Unit unit = date_diff ? Unit{3, -4} : Unit{9, 9};
     if (!smallest.value()->is_Undefined()) {
-        auto selected = time_unit(smallest.value()->as_String().value, duration);
-        if (!selected || (format && selected->length == hour) ||
-            (op == Operation::FormatDuration && selected->length == minute))
+        auto selected = parse_unit(smallest.value()->as_String().value, duration || date_diff);
+        if (!selected || (date_diff && selected->index > 3) || (format && selected->index == 4) ||
+            (op == Operation::FormatDuration && selected->index == 5))
             return Ok(context.range_error("invalid smallest unit"_str));
         unit = *selected;
         digits = unit.digits;
         if (format)
-            increment = unit.length;
+            increment = unit.length();
     } else if (round && (!duration || largest.value()->is_Undefined())) {
         return Ok(context.range_error("missing smallest unit"_str));
     }
-    if (op == Operation::RoundInstant && (day / unit.length) % increment != 0)
+    if (op == Operation::RoundInstant && (day / unit.length()) % increment != 0)
         return Ok(context.range_error("rounding increment must divide a day"_str));
     if (difference || duration) {
-        if (duration && out.largest < 3)
-            return Ok(context.range_error("calendar units require a relative date"_str));
-        auto big = duration ? scales[out.largest] : second;
-        if (unit.length > big)
-            big = unit.length;
+        auto big = date_diff ? 3u : duration ? out.largest : 6u;
+        if (unit.index < big)
+            big = unit.index;
         if (!largest.value()->is_Undefined() &&
             largest.value()->as_String().value != text("auto"_str)) {
-            auto selected = time_unit(largest.value()->as_String().value, duration);
-            if (!selected || selected->length < unit.length)
+            auto selected = parse_unit(largest.value()->as_String().value, duration || date_diff);
+            if (!selected || selected->index > unit.index)
                 return Ok(context.range_error("invalid largest unit"_str));
-            big = selected->length;
+            big = selected->index;
         }
-        unsigned i = 3;
-        while (i < 9 && scales[i] != big)
-            ++i;
-        out.largest = i;
-        Integer base = unit.length == hour ? 24 : unit.length >= second ? 60 : 1000;
-        if (unit.length == day) {
-            out.day_increment = increment;
+        if (duration && !out.relative && (big < 3 || out.largest < 3))
+            return Ok(context.range_error("calendar units require a relative date"_str));
+        out.largest = big;
+        out.smallest = unit.index;
+        Integer base = unit.index == 4 ? 24 : unit.index <= 6 ? 60 : 1000;
+        if (unit.index <= 3) {
+            if (duration && big != unit.index && increment != 1)
+                return Ok(context.range_error("calendar rounding requires a single unit"_str));
+            out.calendar_increment = increment;
             increment = 1;
         } else if (increment >= base || base % increment)
             return Ok(context.range_error("invalid difference increment"_str));
     }
-    out.increment = format ? increment : increment * unit.length;
+    out.increment = format ? increment : increment * unit.length();
     out.mode = mode;
     out.digits = digits;
     out.offset = offset;

@@ -13,6 +13,16 @@ class IsoReader {
     Integer days_{}, time_{}, offset_{};
     bool has_offset_{}, subminute_{}, zone_{};
     Option<Integer> zone_offset_;
+    bool utc_{}, iso_{true};
+    auto iso_name(usize start) const -> bool {
+        constexpr char name[] = "iso8601";
+        if (pos_ - start != usize(7))
+            return false;
+        for (unsigned i = 0; i < 7; ++i)
+            if ((at(start + usize(i)) | 32) != unsigned(name[i]))
+                return false;
+        return true;
+    }
     auto at(usize i) const -> unsigned {
         return i < text_.len() ? text_[i].to_primitive() : 0x10000;
     }
@@ -126,6 +136,8 @@ class IsoReader {
                 bool is_calendar = pos_ - begin == usize(5) && at(begin) == 'u' &&
                                    at(begin + usize(1)) == '-' && at(begin + usize(2)) == 'c' &&
                                    at(begin + usize(3)) == 'a';
+                bool first_calendar = is_calendar && !calendar;
+                auto value = pos_;
                 if (is_calendar) {
                     if (calendar && (critical || critical_calendar))
                         return false;
@@ -140,6 +152,8 @@ class IsoReader {
                     while (alpha(peek()) || digit(peek()))
                         ++pos_;
                 } while (take('-'));
+                if (first_calendar)
+                    iso_ = iso_name(value);
             } else {
                 pos_ = begin;
                 if (keys || zone_ || !zone_name())
@@ -158,7 +172,7 @@ class IsoReader {
             return !require_time && annotations();
         if (!clock(time_, false))
             return false;
-        has_offset_ = take('Z') || take('z');
+        has_offset_ = utc_ = take('Z') || take('z');
         if (!has_offset_ && (peek() == '-' || peek() == '+')) {
             if (!numeric_offset(offset_, false))
                 return false;
@@ -169,6 +183,67 @@ class IsoReader {
 
   public:
     explicit IsoReader(const JsString &text) : text_(text.units()) {}
+    auto calendar(bool id_only) -> bool {
+        pos_ = text_.len();
+        if (iso_name(usize()))
+            return true;
+        if (id_only)
+            return false;
+        pos_ = usize();
+        if (date_time(false))
+            return iso_;
+        pos_ = usize();
+        if (peek() == 'T' || peek() == 't')
+            ++pos_;
+        if (clock(time_, false)) {
+            if (peek() == '-' || peek() == '+') {
+                if (numeric_offset(offset_, false) && annotations())
+                    return iso_;
+            } else if (annotations())
+                return iso_;
+        }
+        pos_ = usize();
+        bool prefix = peek() == '-' && at(pos_ + usize(1)) == '-';
+        if (prefix)
+            pos_ += usize(2);
+        int month = number(2);
+        take('-');
+        int d = number(2);
+        if (month >= 1 && month <= 12 && d >= 1 &&
+            unsigned(d) <= PlainDate::month_length(1972, month) &&
+            (peek() == '[' || pos_ == text_.len()))
+            return annotations() && iso_;
+        if (prefix)
+            return false;
+        pos_ = usize();
+        bool negative = take('-');
+        int y = number(negative || take('+') ? 6 : 4);
+        if (y < 0 || (negative && y == 0))
+            return false;
+        take('-');
+        month = number(2);
+        return month >= 1 && month <= 12 && annotations() && iso_;
+    }
+    auto plain_date(bool relative) -> Option<RelativeDate> {
+        if (!date_time(false) || !iso_ || (utc_ && !(relative && zone_)))
+            return None();
+        auto date = PlainDate::from_day(days_);
+        if (!date)
+            return None();
+        if (!relative || !zone_)
+            return Some(RelativeDate{*date, None()});
+        if (!zone_offset_)
+            return None();
+        Option<Integer> offset;
+        if (has_offset_)
+            offset = Some(offset_);
+        return RelativeDate::fixed(*date, time_, *zone_offset_, offset, utc_);
+    }
+    auto offset() -> Option<Integer> {
+        if (!numeric_offset(offset_, false) || pos_ != text_.len())
+            return None();
+        return Some(offset_);
+    }
     auto instant() -> Option<Instant> {
         if (!date_time(true) || !has_offset_)
             return None();
@@ -191,6 +266,15 @@ class IsoReader {
 } // namespace vecjs::temporal
 
 export namespace vecjs::temporal {
+inline auto parse_offset(const JsString &text) -> Option<Integer> {
+    return IsoReader(text).offset();
+}
+inline auto parse_date(const JsString &text, bool relative) -> Option<RelativeDate> {
+    return IsoReader(text).plain_date(relative);
+}
+inline auto iso_calendar(const JsString &text, bool id_only) -> bool {
+    return IsoReader(text).calendar(id_only);
+}
 inline auto parse_instant(const JsString &text) -> Option<Instant> {
     return IsoReader(text).instant();
 }

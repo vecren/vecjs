@@ -653,6 +653,36 @@ enum class NativeFunction {
     DurationMilliseconds,
     DurationMicroseconds,
     DurationNanoseconds,
+    TemporalPlainDate,
+    PlainDateFrom,
+    PlainDateCompare,
+    PlainDateAdd,
+    PlainDateSubtract,
+    PlainDateWith,
+    PlainDateWithCalendar,
+    PlainDateEquals,
+    PlainDateUntil,
+    PlainDateSince,
+    PlainDateToString,
+    PlainDateToJSON,
+    PlainDateToLocaleString,
+    PlainDateValueOf,
+    PlainDateCalendarId,
+    PlainDateEra,
+    PlainDateEraYear,
+    PlainDateYear,
+    PlainDateMonth,
+    PlainDateMonthCode,
+    PlainDateDay,
+    PlainDateDayOfWeek,
+    PlainDateDayOfYear,
+    PlainDateWeekOfYear,
+    PlainDateYearOfWeek,
+    PlainDateDaysInWeek,
+    PlainDateDaysInMonth,
+    PlainDateDaysInYear,
+    PlainDateMonthsInYear,
+    PlainDateInLeapYear,
     DateToTemporalInstant,
     Date,
     DateNow,
@@ -776,6 +806,7 @@ inline auto native_constructor(NativeFunction function) -> bool {
     case NativeFunction::Number:
     case NativeFunction::BigInt:
     case NativeFunction::TemporalDuration:
+    case NativeFunction::TemporalPlainDate:
     case NativeFunction::TemporalInstant:
     case NativeFunction::Date:
     case NativeFunction::String:

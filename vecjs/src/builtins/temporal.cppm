@@ -5,6 +5,7 @@ export module vecjs:builtins.temporal;
 import :builtins.common;
 import :core.temporal_iso;
 import :builtins.temporal_duration;
+import :builtins.temporal_date;
 import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -48,6 +49,8 @@ auto convert(Context &context, Value input, Instant &out, Span span)
 template <class Context>
 auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value target, Span span)
     -> Result<Completion, Diagnostic> {
+    if (fn >= Fn::TemporalPlainDate && fn <= Fn::PlainDateInLeapYear)
+        return plain_date::invoke(context, fn, receiver, args, target, span);
     if (fn >= Fn::TemporalDuration && fn <= Fn::DurationNanoseconds)
         return duration::invoke(context, fn, receiver, args, target, span);
     auto first = argument(args, 0);
@@ -193,6 +196,7 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     auto ns_id = ns.value().as_Object().id;
     auto now_id = now.value().as_Object().id;
     duration::initialize(context, ns_id);
+    plain_date::initialize(context, ns_id);
     tag(ns_id, "Temporal"_str);
     tag(now_id, "Temporal.Now"_str);
     tag(proto, "Temporal.Instant"_str);
