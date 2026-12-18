@@ -12,7 +12,7 @@ namespace vecjs::script_image {
 constexpr unsigned magic = 0x43534a56; // VJSC
 constexpr unsigned version = 1;
 // Bump when table layouts, tags, scope numbering or execution semantics change.
-constexpr unsigned semantics = 4;
+constexpr unsigned semantics = 5;
 
 template <class T> struct Fields;
 template <auto... Pointer> struct Members {

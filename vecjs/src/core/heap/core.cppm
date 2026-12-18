@@ -954,6 +954,12 @@ struct Object {
     Object(CallableInitializer<Init> init)
         : prototype(rstd::move(init.prototype)), property_storage(init.properties()),
           callable(init.storage.insert(rstd::move(init.payload))) {}
+    struct DateInitializer {
+        Option<ObjectId> prototype;
+        double value;
+    };
+    Object(DateInitializer init)
+        : prototype(rstd::move(init.prototype)), data(ObjectData::Date(init.value)) {}
     struct IteratorResultInitializer {
         Option<ObjectId> prototype;
         const JsString &value_key;
@@ -1035,9 +1041,9 @@ struct Object {
                 properties().has_indexed_keys() ? IndexState::Present : IndexState::Absent;
         return index_state == IndexState::Absent;
     }
-    inline auto generator_prototype() const -> const ObjectId * {
-        if ((data.is_Generator() || data.is_AsyncGenerator()) && prototype.is_some() &&
-            properties().pristine())
+    inline auto shared_lookup_prototype() const -> const ObjectId * {
+        if ((data.is_Generator() || data.is_AsyncGenerator() || data.is_Date()) &&
+            prototype.is_some() && properties().pristine())
             return &*prototype;
         return nullptr;
     }
@@ -4789,11 +4795,15 @@ class Heap {
             return None();
         return Some(temporal::Instant(data.as_Instant().value));
     }
+  private:
+    auto allocate_date(double value, Option<ObjectId> prototype) -> Result<ObjectId, HeapError> {
+        return allocate_initialized(Object::DateInitializer{rstd::move(prototype), value});
+    }
+
+  public:
     auto make_date(double value, Option<ObjectId> prototype = None()) -> Result<Root, HeapError> {
-        auto root = rstd_try(make_object(prototype));
-        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
-            ObjectData::Date(value);
-        return Ok(rstd::move(root));
+        auto id = rstd_try(allocate_date(value, rstd::move(prototype)));
+        return Ok(Root(storage_, Value::Object(id)));
     }
     auto date_value(ObjectId id) const -> Result<Option<double>, HeapError> {
         const auto &data = rstd_try(storage_.get()->resolve(id))->data;
@@ -5820,7 +5830,7 @@ class Heap {
             return write(*value, 1);
         if (const auto *value = object.property_storage.iterator_value(link.key_))
             return write(*value, 1);
-        if (const auto *prototype = object.generator_prototype()) {
+        if (const auto *prototype = object.shared_lookup_prototype()) {
             const auto inherited = borrow_named_property(*prototype, link);
             return inherited.value && write(*inherited.value, inherited.steps + 1);
         }
@@ -5918,9 +5928,9 @@ class Heap {
             }
         }
         if (path && object.prototype.is_some()) {
-            // A fresh generator checks its own table and current prototype on every read.
+            // A fresh receiver checks its own table and current prototype on every read.
             // The shared link starts at the prototype, including its step count.
-            if (path->link_ && path->steps_ == 1 && object.generator_prototype()) {
+            if (path->link_ && path->steps_ == 1 && object.shared_lookup_prototype()) {
                 path->base_ = path->object_ = *object.prototype;
                 return Ok(other(PropertyLookup::Prototype(object.prototype)));
             }

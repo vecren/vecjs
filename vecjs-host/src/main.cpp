@@ -367,6 +367,10 @@ int main(int argc, char **argv) {
         Arg<bool>::flag("bytecode"_str)
             .long_name("bytecode"_str)
             .help("Use bytecode for supported scripts and functions (default)"_str));
+    auto no_fallback_key = command.add_arg(
+        Arg<bool>::flag("no-bytecode-fallback"_str)
+            .long_name("no-bytecode-fallback"_str)
+            .help("Fail when a script or function would fall back to the interpreter"_str));
     auto interpreter_key =
         command.add_arg(Arg<bool>::flag("no-bytecode"_str)
                             .long_name("no-bytecode"_str)
@@ -376,6 +380,7 @@ int main(int argc, char **argv) {
                             .long_name("no-bytecode-optimize"_str)
                             .help("Execute bytecode without compilation optimizations"_str));
     command.conflicts(interpreter_key, bytecode_key);
+    command.conflicts(interpreter_key, no_fallback_key);
     command.conflicts(interpreter_key, unoptimized_key);
     auto root_key = command.add_arg(Arg<OsString>::value("module-root"_str, os_string_parser())
                                         .long_name("module-root"_str)
@@ -460,6 +465,7 @@ int main(int argc, char **argv) {
         options.bytecode = false;
     else if (matches.contains("bytecode"_str))
         options.bytecode = true;
+    options.allow_bytecode_fallback = !matches.contains("no-bytecode-fallback"_str);
     if (matches.contains("no-bytecode-optimize"_str))
         options.optimize_bytecode = false;
     ImportHostState imports(loader, options);

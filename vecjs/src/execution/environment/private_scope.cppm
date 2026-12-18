@@ -3,6 +3,7 @@ module;
 
 export module vecjs:execution.environment.private_scope;
 export import :core.value.string;
+import :core.object;
 import rstd;
 
 using rstd::rc::make_rc;
@@ -32,42 +33,47 @@ class PrivateName {
     auto operator==(const PrivateName &other) const -> bool { return identity_ == other.identity_; }
 };
 class PrivateEnvironment {
-    Rc<Vec<PrivateName>> names_;
-    explicit PrivateEnvironment(Vec<PrivateName> names)
-        : names_(make_rc<Vec<PrivateName>>(rstd::move(names))) {}
+    struct Names {
+        Vec<PrivateName> ordered;
+        rstd::collections::HashMap<PropertyKey, usize> indices;
+        void add(PrivateName name) {
+            (void)indices.insert(PropertyKey(name.identifier()), ordered.len());
+            ordered.push(rstd::move(name));
+        }
+    };
+    Rc<Names> names_;
+    explicit PrivateEnvironment(Names names) : names_(make_rc<Names>(rstd::move(names))) {}
 
   public:
-    PrivateEnvironment() : names_(make_rc<Vec<PrivateName>>()) {}
+    PrivateEnvironment() = default;
     auto same_identity(const PrivateEnvironment &other) const -> bool {
         return names_.get() == other.names_.get();
     }
     auto extend(slice<JsString> identifiers) const -> PrivateEnvironment {
-        Vec<PrivateName> names;
-        for (const auto &identifier : identifiers) {
-            bool duplicate = false;
-            for (const auto &name : names)
-                duplicate |= name.identifier() == identifier;
-            if (!duplicate)
-                names.push(PrivateName::create(JsString(identifier)));
-        }
-        for (const auto &outer : *names_) {
-            bool shadowed = false;
-            for (const auto &name : names)
-                shadowed |= name.identifier() == outer.identifier();
-            if (!shadowed)
-                names.push(PrivateName(outer));
-        }
+        if (identifiers.is_empty())
+            return *this;
+        Names names;
+        for (const auto &identifier : identifiers)
+            if (names.indices.get(PropertyKey(identifier)).is_none())
+                names.add(PrivateName::create(JsString(identifier)));
+        if (names_)
+            for (const auto &outer : names_->ordered)
+                if (names.indices.get(PropertyKey(outer.identifier())).is_none())
+                    names.add(PrivateName(outer));
         return PrivateEnvironment(rstd::move(names));
     }
     auto resolve(const JsString &identifier) const -> Option<PrivateName> {
-        for (const auto &name : *names_)
-            if (name.identifier() == identifier)
-                return Some(PrivateName(name));
+        if (!names_)
+            return None();
+        if (auto index = names_->indices.get(PropertyKey(identifier)))
+            return Some(PrivateName(names_->ordered[**index]));
         return None();
     }
     auto visible_identifiers() const -> Vec<JsString> {
         Vec<JsString> result;
-        for (const auto &name : *names_)
+        if (!names_)
+            return result;
+        for (const auto &name : names_->ordered)
             result.push(JsString(name.identifier()));
         return result;
     }

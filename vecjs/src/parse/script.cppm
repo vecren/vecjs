@@ -3,6 +3,7 @@ module;
 
 module vecjs:parse.script;
 import :parse.ast;
+import :core.object;
 import :parse.lexer;
 import :parse.transform;
 import rstd;
@@ -58,6 +59,12 @@ class Parser {
     struct PrivateScope {
         Option<usize> outer;
         Vec<PrivateDeclaration> declarations;
+        rstd::collections::HashMap<PropertyKey, usize> indices{};
+
+        void add(PrivateDeclaration declaration) {
+            (void)indices.insert(PropertyKey(declaration.name), declarations.len());
+            declarations.push(rstd::move(declaration));
+        }
     };
     struct PrivateUse {
         JsString name;
@@ -76,16 +83,16 @@ class Parser {
     }
     auto declare_private(const JsString &name, unsigned kind, bool static_)
         -> Result<rstd::empty, Diagnostic> {
-        auto &declarations = private_scopes_[private_scope_].declarations;
-        for (auto &previous : declarations)
-            if (previous.name == name) {
-                if (previous.static_ != static_ || (previous.kinds | kind) != 3 ||
-                    (previous.kinds & kind) != 0)
-                    return Err(error("duplicate private name"_str));
-                previous.kinds |= kind;
-                return Ok(rstd::empty{});
-            }
-        declarations.push(PrivateDeclaration{name, kind, static_});
+        auto &scope = private_scopes_[private_scope_];
+        if (auto index = scope.indices.get(PropertyKey(name))) {
+            auto &previous = scope.declarations[**index];
+            if (previous.static_ != static_ || (previous.kinds | kind) != 3 ||
+                (previous.kinds & kind) != 0)
+                return Err(error("duplicate private name"_str));
+            previous.kinds |= kind;
+        } else {
+            scope.add(PrivateDeclaration{name, kind, static_});
+        }
         return Ok(rstd::empty{});
     }
 
@@ -581,6 +588,17 @@ class Parser {
         script_.data_.get()->expressions.push(Expression{{begin, previous_end_}, rstd::move(data)});
         return id;
     }
+    // An empty block ends the directive prologue even when omitted from a statement list.
+    auto skip_empty_block() -> Result<bool, Diagnostic> {
+        if (!is(Punctuator::LeftBrace))
+            return Ok(false);
+        const auto &next = rstd_try(peek_token(LexicalGoal::RegExp))->data;
+        if (!next.is_Punctuator() || next.as_Punctuator().value != Punctuator::RightBrace)
+            return Ok(false);
+        rstd_try(advance(LexicalGoal::RegExp));
+        rstd_try(advance(LexicalGoal::RegExp));
+        return Ok(true);
+    }
     auto directive(StatementId id, bool &active) -> Result<bool, Diagnostic> {
         if (!active)
             return Ok(false);
@@ -664,6 +682,10 @@ class Parser {
             while (!is(Punctuator::RightBrace)) {
                 if (current_.data.is_End())
                     return Err(error("unterminated function body"_str));
+                if (rstd_try(skip_empty_block())) {
+                    directives = false;
+                    continue;
+                }
                 auto id = rstd_try(statement());
                 own_strict |= rstd_try(directive(id, directives));
                 body.push(StatementId(id));
@@ -2787,7 +2809,8 @@ class Parser {
             while (!is(Punctuator::RightBrace)) {
                 if (current_.data.is_End())
                     return Err(error("unterminated block"_str));
-                body.push(rstd_try(statement()));
+                if (!rstd_try(skip_empty_block()))
+                    body.push(rstd_try(statement()));
             }
             rstd_try(advance(LexicalGoal::RegExp));
             scope_ = outer;
@@ -3215,8 +3238,7 @@ class Parser {
             bool found = false;
             while (scope.is_some() && !found) {
                 const auto &record = private_scopes_[*scope];
-                for (const auto &declaration : record.declarations)
-                    found |= declaration.name == use.name;
+                found = record.indices.get(PropertyKey(use.name)).is_some();
                 scope = record.outer;
             }
             if (!found)
@@ -3378,7 +3400,7 @@ class Parser {
         await_allowed_ = module_goal;
         private_scopes_.push(PrivateScope{});
         for (const auto &name : context.private_names)
-            private_scopes_[usize()].declarations.push(PrivateDeclaration{name, 4, false});
+            private_scopes_[usize()].add(PrivateDeclaration{name, 4, false});
     }
     auto source() const -> const Source & { return script_.source(); }
     auto dynamic_function(usize parameters_end, usize body_end)
@@ -3417,6 +3439,10 @@ class Parser {
                 auto declaration = rstd_try(module_export());
                 if (declaration.is_some())
                     script_.data_.get()->body.push(StatementId(*declaration));
+                directives = false;
+                continue;
+            }
+            if (rstd_try(skip_empty_block())) {
                 directives = false;
                 continue;
             }

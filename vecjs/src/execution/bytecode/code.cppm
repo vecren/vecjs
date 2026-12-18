@@ -91,6 +91,7 @@ enum class Op {
     SpreadObject,
     AppendTemplate,
     GetTemplateObject,
+    CreateRegExp,
     CreateClass,
     CreateClassWithKey,
     ResolvePrivate,
@@ -240,6 +241,7 @@ enum class Operand {
     Pattern,
     Closure,
     TemplateSite,
+    RegExpSite,
     Class,
 };
 
@@ -336,6 +338,7 @@ constexpr InstructionInfo instruction_info[] = {
     {"SpreadObject"_str, Operand::None, usize(2), usize(1)},
     {"AppendTemplate"_str, Operand::NameConstant, usize(2), usize(1)},
     {"GetTemplateObject"_str, Operand::TemplateSite, usize(0), usize(1)},
+    {"CreateRegExp"_str, Operand::RegExpSite, usize(0), usize(1)},
     {"CreateClass"_str, Operand::Class, usize(0), usize(1)},
     {"CreateClassWithKey"_str, Operand::Class, usize(1), usize(2)},
     {"ResolvePrivate"_str, Operand::NameConstant, usize(1), usize(0), InstructionInfo::Flow::Next,
@@ -597,6 +600,11 @@ auto is_valid_operand(Instruction instruction, slice<Slot> slots, slice<Value> c
                script->expression(expression).data.is_Function() &&
                (name == usize() ||
                 (name <= constants.len() && constants[name - usize(1)].is_String()));
+    }
+    case Operand::RegExpSite: {
+        const auto expression = ExpressionId{operand};
+        return script && script->has_expression(expression) &&
+               script->expression(expression).data.is_RegExp();
     }
     case Operand::TemplateSite: {
         const auto expression = ExpressionId{operand};
@@ -3096,6 +3104,7 @@ auto disassemble(const Code &code) -> String {
                 output.push_str(rstd::format(" slot={}", u32(instruction.flags)).as_str());
             break;
         case Operand::Closure:
+        case Operand::RegExpSite:
         case Operand::TemplateSite:
             output.push_str(rstd::format(" expression={}", instruction.operand).as_str());
             if (instruction.flags != 0) {

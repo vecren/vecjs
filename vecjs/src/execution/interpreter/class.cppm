@@ -544,7 +544,13 @@ class ClassExecution {
         running_ = true;
         auto source = frame_->request.script.source().clone();
         auto work = [&]() -> Result<rstd::empty, Diagnostic> {
-            auto roots = context.retain(*this);
+            // The frame stays in place through callbacks. Trace its growing member list only at GC.
+            auto roots = [&] {
+                if constexpr (requires { context.retain_frames(*this); })
+                    return context.retain_frames(*this);
+                else
+                    return context.retain(*this);
+            }();
             if (outer_depth == 0xffffffffu)
                 return Err(Diagnostic{DiagnosticKind::ResourceLimit, span(),
                                       "execution depth exceeded"_str});

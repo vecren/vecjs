@@ -17,6 +17,8 @@ import :execution.bytecode.code;
 import :execution.bytecode.compiler;
 import :execution.bytecode.vm;
 import :builtins.dispatch;
+import :builtins.date;
+import :core.date;
 import :builtins.object.core;
 import :builtins.global.uri;
 import :builtins.math;
@@ -54,6 +56,7 @@ struct RunOptions {
     rstd::uint64_t max_regexp_steps{100000};
     usize max_regexp_states{4096};
     usize max_json_nodes{1000000};
+    bool allow_bytecode_fallback{true};
 };
 struct BytecodeStats {
     rstd::uint64_t compiled{};
@@ -2876,6 +2879,23 @@ class Runtime {
                 PrimitiveNativeContext context{runtime, realm, callee};
                 return operation(context);
             };
+            if (receiver.is_Object() &&
+                (function == NativeFunction::DateGetTime || function == NativeFunction::DateValueOf ||
+                 function == NativeFunction::DateGetTimezoneOffset ||
+                 (function == NativeFunction::DateSetTime && !arguments.is_empty() &&
+                  arguments[usize()].is_Number()))) {
+                auto id = receiver.as_Object().id;
+                if (auto stored = runtime.heap_.date_value(id).unwrap()) {
+                    return enter([&](PrimitiveNativeContext &) {
+                        auto result = function == NativeFunction::DateSetTime
+                                          ? builtins::date::set_time(runtime.heap_, id,
+                                                                     arguments[usize()].as_Number().value)
+                                          : builtins::date::timestamp_result(function, *stored);
+                        callee.replace_Number(result);
+                        return Ok(false);
+                    });
+                }
+            }
             if ((function == NativeFunction::ArrayPush || function == NativeFunction::ArrayPop) &&
                 runtime.depth_ + 1 < runtime.options_.max_depth &&
                 runtime.owns_realm(created_in.is_some() ? *created_in : runtime.realm_id()) &&
@@ -3638,7 +3658,7 @@ class Runtime {
             }
         }
         if (options_.bytecode && prepared.is_none())
-            ++bytecode_stats_.fallbacks;
+            rstd_try(bytecode_fallback(code.script, Some(FunctionId(code.function))));
         context_
             ->set_lexical(make_call_environment(code, callee, receiver, rstd::move(new_target),
                                                 lexical_this, derived))
@@ -3733,6 +3753,20 @@ class Runtime {
         return index < arguments.len() ? arguments[index] : Value{};
     }
 
+    auto bytecode_fallback(const Script &script, Option<FunctionId> function)
+        -> Result<rstd::empty, Diagnostic> {
+        if (!options_.allow_bytecode_fallback) {
+            auto span = function ? script.function(*function).span : Span{};
+            Diagnostic error{DiagnosticKind::UnsupportedFeature, span,
+                             function ? "bytecode fallback disabled for function"_str
+                                      : script.is_module() ? "bytecode fallback disabled for module"_str
+                                                           : "bytecode fallback disabled for script"_str};
+            error.set_source(script.source());
+            return Err(rstd::move(error));
+        }
+        ++bytecode_stats_.fallbacks;
+        return Ok(rstd::empty{});
+    }
     auto script_bytecode(const Script &script) -> Rc<ScriptBytecode> {
         const auto key = usize(reinterpret_cast<rstd::size_t>(script.storage_identity()));
         if (auto entry = script_bytecode_.get(key); entry.is_some()) {
@@ -4801,6 +4835,9 @@ class Runtime {
             -> Result<Completion, Diagnostic> {
             return runtime.append_template(rstd::move(prefix), rstd::move(input), suffix, span);
         }
+        auto regexp_literal(const Script &script, ExpressionId site) -> Value {
+            return runtime.regexp_literal(script.expression(site).data);
+        }
         auto template_object(const Script &script, ExpressionId site) -> Result<Value, Diagnostic> {
             return Ok(rstd_try(runtime.template_object(script, site)).value());
         }
@@ -5008,7 +5045,7 @@ class Runtime {
                 ++bytecode_stats_.script_calls;
                 return evaluate_bytecode_body(**prepared, {}, nullptr, nullptr);
             }
-            ++bytecode_stats_.fallbacks;
+            rstd_try(bytecode_fallback(script, None()));
         }
         return drive_statements(StatementExecution::script(script, context_->snapshot()));
     }
@@ -5167,6 +5204,20 @@ class Runtime {
         };
         if (!options_.bytecode || !options_.optimize_bytecode || heap_.collection_due())
             return fallback();
+        if (arguments.len() == usize(1) && arguments[usize()].is_Number() &&
+            depth_ + 1 < options_.max_depth && !call_stack_full()) {
+            // The intrinsic Date constructor has a non-writable, non-configurable prototype.
+            if (heap_.try_linked_native(callee, [&](NativeFunction function, const auto &owner,
+                                                    const auto &) {
+                    return function == NativeFunction::Date &&
+                           (owner.is_none() || *owner == realm_id()) && try_charge_steps(3);
+                })) {
+                auto time = date::time_clip(arguments[usize()].as_Number().value);
+                auto prototype = id(realm().date_prototype());
+                callee.replace_Object(heap_.allocate_date(time, Some(prototype)).unwrap());
+                return Ok(false);
+            }
+        }
         const auto *code = heap_.borrow_ordinary_constructor(callee);
         if (!code || !code->bytecode)
             return fallback();
@@ -5399,6 +5450,11 @@ class Runtime {
         return intrinsic_error(realm().reference_error_prototype(),
                                "invalid assignment target"_str);
     }
+    auto regexp_literal(const ExpressionData &data) -> Value {
+        return heap_.make_regexp(data.as_RegExp().program, Some(id(realm().regexp_prototype())))
+            .unwrap()
+            .value();
+    }
     auto evaluate_leaf(const Script &script, ExpressionId expression, const Option<JsString> &name)
         -> Result<Completion, Diagnostic> {
         const auto &data = script.expression(expression).data;
@@ -5408,10 +5464,7 @@ class Runtime {
         case ExpressionData::Tag::Literal:
             return Ok(Completion::normal(data.as_Literal().value));
         case ExpressionData::Tag::RegExp:
-            return Ok(Completion::normal(
-                heap_.make_regexp(data.as_RegExp().program, Some(id(realm().regexp_prototype())))
-                    .unwrap()
-                    .value()));
+            return Ok(Completion::normal(regexp_literal(data)));
         case ExpressionData::Tag::ImportMeta:
             return import_meta(script.expression(expression).span);
         case ExpressionData::Tag::Function: {
@@ -7395,7 +7448,7 @@ class Runtime {
         if (options_.bytecode) {
             prepared = rstd_try(prepare_bytecode(module.script(), None()));
             if (prepared.is_none())
-                ++bytecode_stats_.fallbacks;
+                rstd_try(bytecode_fallback(module.script(), None()));
         }
         OperationContext operations{*this};
         auto created = rstd_try(

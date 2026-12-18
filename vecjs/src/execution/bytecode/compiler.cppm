@@ -651,6 +651,10 @@ class BodyCompiler {
         case ExpressionData::Tag::InvalidAssignment:
             emit(Op::ThrowInvalidAssignment, span);
             return true;
+        case ExpressionData::Tag::RegExp:
+            retains_script_ = true;
+            emit(Op::CreateRegExp, span, id.index);
+            return true;
         case ExpressionData::Tag::Literal:
             if (data.as_Literal().value.is_Object() || data.as_Literal().value.is_Symbol())
                 return false;

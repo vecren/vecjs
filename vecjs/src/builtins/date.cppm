@@ -101,6 +101,17 @@ inline auto setter_spec(NativeFunction function) -> Option<SetterSpec> {
         return None<SetterSpec>();
     }
 }
+inline auto timestamp_result(NativeFunction function, double stored) -> double {
+    if (function == NativeFunction::DateGetTimezoneOffset && !f64(stored).is_nan())
+        return 0;
+    return stored;
+}
+inline auto set_time(Heap &heap, ObjectId id, double time) -> double {
+    auto clipped = vecjs::date::time_clip(time);
+    (void)heap.set_date_value(id, clipped).unwrap();
+    return clipped;
+}
+
 inline auto now() -> double {
     auto value = SystemTime::now().as_unix_time();
     return vecjs::date::time_clip(static_cast<double>(value.seconds.to_primitive()) * 1000 +
@@ -223,8 +234,9 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     auto stored = context.heap().date_value(receiver.as_Object().id).unwrap();
     if (stored.is_none())
         return Ok(context.type_error("incompatible Date receiver"_str));
-    if (function == NativeFunction::DateValueOf || function == NativeFunction::DateGetTime)
-        return normal(Value::Number(*stored));
+    if (function == NativeFunction::DateValueOf || function == NativeFunction::DateGetTime ||
+        function == NativeFunction::DateGetTimezoneOffset)
+        return normal(Value::Number(timestamp_result(function, *stored)));
     if (function == NativeFunction::DateToLocaleDateString ||
         function == NativeFunction::DateToLocaleTimeString ||
         function == NativeFunction::DateToLocaleString) {
@@ -252,9 +264,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         auto converted = rstd_try(coercion::to_number(context, argument(args, 0), span));
         if (converted.abrupt())
             return Ok(rstd::move(converted));
-        auto value = vecjs::date::time_clip(converted.value()->as_Number().value);
-        (void)context.heap().set_date_value(receiver.as_Object().id, value).unwrap();
-        return normal(Value::Number(value));
+        return normal(Value::Number(set_time(context.heap(), receiver.as_Object().id,
+                                             converted.value()->as_Number().value)));
     }
     if (function == NativeFunction::DateSetYear) {
         auto converted = rstd_try(coercion::to_number(context, argument(args, 0), span));
@@ -289,8 +300,6 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     auto parts = vecjs::date::utc_parts(*stored);
     if (parts.is_none())
         return normal(Value::Number(f64::NAN_.to_primitive()));
-    if (function == NativeFunction::DateGetTimezoneOffset)
-        return normal(Value::Number(0));
     double result = 0;
     switch (function) {
     case NativeFunction::DateGetUTCFullYear:

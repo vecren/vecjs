@@ -761,6 +761,9 @@ class Frame {
             replace_operands(usize(2), rstd::move(result).take_value());
             break;
         }
+        case Op::CreateRegExp:
+            push(context.regexp_literal(code_->script(), ExpressionId{argument}));
+            break;
         case Op::GetTemplateObject:
             push(rstd_try(context.template_object(code_->script(), ExpressionId{argument})));
             break;
