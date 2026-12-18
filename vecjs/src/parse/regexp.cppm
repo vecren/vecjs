@@ -235,15 +235,15 @@ class PatternParser {
         return Some(BracedQuantifier{minimum_begin, minimum_end, maximum_begin, index,
                                      index + usize(1), false});
     }
-    auto decimal(usize begin, usize end) const -> Result<unsigned, PatternError> {
+    auto repetition_count(usize begin, usize end) const -> unsigned {
         unsigned value = 0;
         for (auto index = begin; index < end; ++index) {
             unsigned digit = at(index) - '0';
             if (value > (~0u - digit) / 10)
-                return Err(PatternError{PatternErrorKind::Limit, input_[begin].begin});
+                return ~0u;
             value = value * 10 + digit;
         }
-        return Ok(value);
+        return value;
     }
     auto decimal_greater(usize left_begin, usize left_end, usize right_begin, usize right_end) const
         -> bool {
@@ -993,10 +993,10 @@ class PatternParser {
             if (!braced->unbounded && decimal_greater(braced->minimum_begin, braced->minimum_end,
                                                       braced->maximum_begin, braced->maximum_end))
                 return Err(error(PatternErrorKind::Invalid));
-            node.minimum = rstd_try(decimal(braced->minimum_begin, braced->minimum_end));
+            node.minimum = repetition_count(braced->minimum_begin, braced->minimum_end);
             node.unbounded = braced->unbounded;
             if (!node.unbounded)
-                node.maximum = rstd_try(decimal(braced->maximum_begin, braced->maximum_end));
+                node.maximum = repetition_count(braced->maximum_begin, braced->maximum_end);
             position_ = braced->end;
         } else {
             take();

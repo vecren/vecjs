@@ -275,6 +275,17 @@ class Matcher {
                               : Some(Span{task.capture_begin, offset(current.position)});
             } else if (task.kind == TaskKind::Repeat) {
                 bool stop = task.count >= node.minimum;
+                // An immediate absolute anchor rules out stopping at any other position.
+                if (stop && !current.pending.is_empty()) {
+                    const auto &next = current.pending[current.pending.len() - usize(1)];
+                    if (next.kind == TaskKind::Node) {
+                        const auto &anchor = program_.node(next.node);
+                        if (!anchor.match_flags.multiline &&
+                            ((anchor.kind == NodeKind::End && current.position != input_.len()) ||
+                             (anchor.kind == NodeKind::Start && current.position != usize())))
+                            stop = false;
+                    }
+                }
                 bool again = node.unbounded || task.count < node.maximum;
                 if (task.count && current.position == task.previous_position &&
                     task.count > node.minimum) {
@@ -447,6 +458,62 @@ class Matcher {
         return Ok(Some(
             Match{Span{offset(start), offset(result->position)}, rstd::move(result->captures)}));
     }
+    auto single_atom(const Node &node) const -> const ClassAtom * {
+        if (node.kind != NodeKind::CharacterClass || node.match_flags.ignore_case)
+            return nullptr;
+        const auto &set = program_.character_class(node.left);
+        if (set.expression.is_some()) {
+            const auto &expr = program_.class_set(*set.expression);
+            if (expr.kind != ClassSetKind::Atom || expr.atom.kind == ClassAtomKind::StringProperty)
+                return nullptr;
+            return &expr.atom;
+        }
+        return set.atoms.len() == usize(1) ? &set.atoms[usize()] : nullptr;
+    }
+    auto full_class_repeat(const Node &root) const -> const Node * {
+        if (root.kind != NodeKind::Concatenate)
+            return nullptr;
+        const auto &prefix = program_.node(root.left);
+        const auto &end = program_.node(root.right);
+        if (prefix.kind != NodeKind::Concatenate || end.kind != NodeKind::End ||
+            end.match_flags.multiline)
+            return nullptr;
+        const auto &begin = program_.node(prefix.left);
+        const auto &repeat = program_.node(prefix.right);
+        if (begin.kind != NodeKind::Start || begin.match_flags.multiline ||
+            repeat.kind != NodeKind::Repeat)
+            return nullptr;
+        return &repeat;
+    }
+    auto scan_class(const Node &node, const ClassAtom &atom, usize start, const Node *repeat)
+        -> Result<Option<Match>, MatchError> {
+        rstd_try(tick());
+        if (repeat && (start != usize() || input_.len() < usize(repeat->minimum) ||
+                       (!repeat->unbounded && input_.len() > usize(repeat->maximum))))
+            return Ok(None<Match>());
+        const bool inverted = program_.character_class(node.left).inverted;
+        const bool sticky = program_.flags().contains('y');
+        auto position = position_for_offset(start);
+        // One bounded scan per dispatch. Neither form has a continuation to backtrack into.
+        constexpr usize batch(32);
+        while (position < input_.len()) {
+            rstd_try(tick());
+            auto remaining = input_.len() - position;
+            auto end = position + (remaining < batch ? remaining : batch);
+            for (; position < end; ++position) {
+                const auto &point = input_[position];
+                bool hit = class_atom_matches(atom, point.value.to_primitive(), node.match_flags) !=
+                           inverted;
+                if (!repeat && hit)
+                    return Ok(Some(Match{Span{point.begin, point.end}, {}}));
+                if (!hit && (repeat || sticky))
+                    return Ok(None<Match>());
+            }
+        }
+        if (repeat)
+            return Ok(Some(Match{Span{usize(), length_}, {}}));
+        return Ok(None<Match>());
+    }
     auto last_possible_start(usize start) const -> Option<usize> {
         const auto &required = program_.minimum_literal_counts();
         if (required.is_empty())
@@ -483,6 +550,14 @@ class Matcher {
                 }
         }
         bool sticky = program_.flags().contains('y');
+        const auto &root = program_.node(program_.root());
+        if (auto atom = single_atom(root))
+            return scan_class(root, *atom, start, nullptr);
+        if (auto repeat = full_class_repeat(root)) {
+            const auto &body = program_.node(repeat->left);
+            if (auto atom = single_atom(body))
+                return scan_class(body, *atom, start, repeat);
+        }
         auto last = sticky ? Some(input_.len()) : last_possible_start(start);
         if (last.is_none())
             return Ok(None<Match>());

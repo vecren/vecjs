@@ -123,11 +123,13 @@ auto builtin_exec(Context &context, Value receiver, const JsString &input, Span 
     auto matched = heap.regexp_search(id, input, usize(static_cast<rstd::uint64_t>(last_index)));
     if (matched.is_err()) {
         auto failure = matched.unwrap_err();
-        if (failure.is_Match())
-            return Err(Diagnostic{failure.as_Match().value == vecjs::regexp::MatchError::Limit
-                                      ? DiagnosticKind::ResourceLimit
-                                      : DiagnosticKind::UnsupportedFeature,
-                                  span, "regular expression matching is not supported"_str});
+        if (failure.is_Match()) {
+            if (failure.as_Match().value == vecjs::regexp::MatchError::Limit)
+                return Err(Diagnostic{DiagnosticKind::ResourceLimit, span,
+                                      "regular expression matching limit exceeded"_str});
+            return Err(Diagnostic{DiagnosticKind::UnsupportedFeature, span,
+                                  "regular expression matching is not supported"_str});
+        }
         return Ok(context.type_error("incompatible RegExp receiver"_str));
     }
     auto match = matched.unwrap();
