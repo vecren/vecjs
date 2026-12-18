@@ -1,0 +1,101 @@
+export module vecjs:core.temporal;
+import :core.date;
+import :core.value.bigint;
+import rstd;
+using namespace rstd::prelude;
+
+export namespace vecjs::temporal {
+using Integer = rstd::int64_t;
+constexpr Integer second = 1000000000;
+constexpr Integer minute = 60 * second;
+constexpr Integer hour = 60 * minute;
+constexpr Integer day = 24 * hour;
+
+enum class Rounding { Down, Up, HalfDown, HalfUp, HalfEven };
+
+inline auto round_up(bool nonzero, int half_order, Rounding mode, bool odd) -> bool {
+    bool up = mode == Rounding::Up && nonzero;
+    if (mode != Rounding::Down && mode != Rounding::Up)
+        up = half_order > 0 ||
+             (half_order == 0 && (mode == Rounding::HalfUp || (mode == Rounding::HalfEven && odd)));
+    return up;
+}
+inline void append_fraction(date::DateText &output, unsigned fraction, int digits) {
+    if (digits == -1) {
+        digits = 9;
+        while (digits && fraction % 10 == 0) {
+            --digits;
+            fraction /= 10;
+        }
+    } else {
+        for (int i = 9; i > digits && digits > 0; --i)
+            fraction /= 10;
+    }
+    if (digits > 0) {
+        output.character('.');
+        output.digits(fraction, unsigned(digits));
+    }
+}
+
+// A nonnegative time within the day keeps sub-millisecond precision before 1970.
+class Instant {
+    Integer days_;
+    Integer time_;
+    Instant(Integer days, Integer time) : days_(days), time_(time) {}
+
+  public:
+    static auto from_parts(Integer days, Integer time) -> Option<Instant> {
+        const auto carry = date::floor_div(time, day);
+        if (days < -100000000 - carry || days > 100000000 - carry)
+            return None();
+        days += carry;
+        time = date::modulo(time, day);
+        if (days == 100000000 && time != 0)
+            return None();
+        return Some(Instant(days, time));
+    }
+    static auto from_milliseconds(double value) -> Option<Instant> {
+        auto ms = f64(value);
+        if (!ms.is_finite() || ms.trunc() != ms || ms.abs() > f64(8640000000000000.0))
+            return None();
+        auto ticks = static_cast<Integer>(value);
+        return from_parts(ticks / 86400000, ticks % 86400000 * 1000000);
+    }
+    static auto from_nanoseconds(const JsBigInt &ns) -> Option<Instant> {
+        auto scale = JsBigInt::from_i64(day);
+        auto limit = scale.multiply(JsBigInt::from_i64(100000000));
+        if (ns.compare(limit) > 0 || ns.compare(limit.negate()) < 0)
+            return None();
+        auto days = ns.divide(scale).unwrap();
+        auto remainder = ns.remainder(scale).unwrap();
+        return from_parts(static_cast<Integer>(days.to_double()),
+                          static_cast<Integer>(remainder.to_double()));
+    }
+    auto milliseconds() const -> Integer { return days_ * 86400000 + time_ / 1000000; }
+    auto nanoseconds() const -> JsBigInt {
+        return JsBigInt::from_i64(days_)
+            .multiply(JsBigInt::from_i64(day))
+            .add(JsBigInt::from_i64(time_));
+    }
+    auto compare(Instant other) const -> int {
+        if (days_ != other.days_)
+            return days_ < other.days_ ? -1 : 1;
+        return time_ == other.time_ ? 0 : time_ < other.time_ ? -1 : 1;
+    }
+    auto rounded(Integer increment, Rounding mode) const -> Instant {
+        auto lower = time_ / increment;
+        auto remainder = time_ % increment;
+        // A day can contain an odd number of increments, so ties use epoch parity.
+        auto odd = (lower + (days_ % 2) * (day / increment)) % 2 != 0;
+        int half_order = remainder * 2 < increment ? -1 : remainder * 2 > increment ? 1 : 0;
+        bool up = round_up(remainder != 0, half_order, mode, odd);
+        return from_parts(days_, (lower + up) * increment).unwrap();
+    }
+    auto local_parts(Integer offset) const -> date::UtcParts {
+        auto time = time_ + offset;
+        return date::parts_from_day(days_ + date::floor_div(time, day),
+                                    date::modulo(time, day) / 1000000);
+    }
+    auto fraction() const -> unsigned { return unsigned(time_ % second); }
+};
+} // namespace vecjs::temporal

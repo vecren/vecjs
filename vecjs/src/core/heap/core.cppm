@@ -4,6 +4,7 @@ module;
 
 export module vecjs:core.heap.core;
 export import :core.value.core;
+export import :core.temporal_duration;
 export import :core.collection.storage;
 export import :core.collection.weak;
 export import :core.collection.finalization;
@@ -319,6 +320,8 @@ class ObjectData {
               (Ordinary, (mutable LiteralValues values;)), (Arguments),
               (Array, (ArrayElements elements;)), (Error), (Boolean, (bool value;)),
               (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
+              (Instant, (temporal::Instant value;)),
+              (Duration, (Rc<temporal::Duration> value;)),
               (ArrayBuffer, (ArrayBufferData value;)),
               (SharedArrayBuffer, (SharedArrayBufferData value;)),
               (DataView, (DataViewSnapshot value;)), (TypedArray, (TypedArraySnapshot value;)),
@@ -910,6 +913,8 @@ struct Object {
             bytes += usize(sizeof(AsyncGeneratorData));
         if (data.is_AsyncExecution())
             bytes += usize(sizeof(AsyncExecutionData));
+        if (data.is_Duration())
+            bytes += usize(sizeof(temporal::Duration));
         if (data.is_IteratorHelper())
             bytes += usize(sizeof(IteratorHelperData));
         if (callable.is_some())
@@ -4401,6 +4406,41 @@ class Heap {
             ObjectData::BigInt(rstd::move(value));
         return Ok(rstd::move(root));
     }
+    auto make_duration(temporal::Duration value, ObjectId prototype) -> Result<Root, HeapError> {
+        auto result = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
+            ObjectData::Duration(make_rc<temporal::Duration>(value));
+        storage_.get()->account_allocation(usize(sizeof(temporal::Duration)));
+        return Ok(rstd::move(result));
+    }
+    auto duration_value(const Value &value) const -> Option<temporal::Duration> {
+        if (!value.is_Object())
+            return None();
+        auto object = storage_.get()->resolve(value.as_Object().id);
+        if (object.is_err())
+            return None();
+        const auto &data = object.unwrap()->data;
+        if (!data.is_Duration())
+            return None();
+        return Some(temporal::Duration(*data.as_Duration().value));
+    }
+    auto make_instant(temporal::Instant value, ObjectId prototype) -> Result<Root, HeapError> {
+        auto result = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
+            ObjectData::Instant(value);
+        return Ok(rstd::move(result));
+    }
+    auto instant_value(const Value &value) const -> Option<temporal::Instant> {
+        if (!value.is_Object())
+            return None();
+        auto object = storage_.get()->resolve(value.as_Object().id);
+        if (object.is_err())
+            return None();
+        const auto &data = object.unwrap()->data;
+        if (!data.is_Instant())
+            return None();
+        return Some(temporal::Instant(data.as_Instant().value));
+    }
     auto make_date(double value, Option<ObjectId> prototype = None()) -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(prototype));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
@@ -4975,6 +5015,8 @@ class Heap {
         case ObjectData::Tag::Generator:
         case ObjectData::Tag::IteratorHelper:
         case ObjectData::Tag::ModuleNamespace:
+        case ObjectData::Tag::Duration:
+        case ObjectData::Tag::Instant:
         case ObjectData::Tag::Host:
         case ObjectData::Tag::Ordinary:
             return Ok("Object"_str);

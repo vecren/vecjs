@@ -22,6 +22,8 @@ enum class PrototypeIntrinsic {
     Boolean,
     Number,
     Date,
+    TemporalDuration,
+    TemporalInstant,
     String,
     Iterator,
     Promise,
@@ -69,6 +71,8 @@ struct Intrinsics {
     ObjectId number_prototype;
     ObjectId bigint_prototype;
     ObjectId date_prototype;
+    ObjectId duration_prototype;
+    ObjectId instant_prototype;
     ObjectId string_prototype;
     ObjectId symbol_prototype;
     ObjectId iterator_prototype;

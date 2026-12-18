@@ -118,13 +118,7 @@ inline auto make_date(double day, double time) -> double {
         return f64::NAN_.to_primitive();
     return day * milliseconds_per_day + time;
 }
-inline auto utc_parts(double time) -> Option<UtcParts> {
-    auto value = f64(time);
-    if (!value.is_finite() || value.abs() > f64(8640000000000000.0))
-        return None<UtcParts>();
-    auto milliseconds = static_cast<rstd::int64_t>(value.trunc().to_primitive());
-    auto days = floor_div(milliseconds, milliseconds_per_day);
-    auto within_day = modulo(milliseconds, milliseconds_per_day);
+inline auto parts_from_day(rstd::int64_t days, rstd::int64_t within_day) -> UtcParts {
     rstd::int64_t low = -400000, high = 400001;
     while (low + 1 < high) {
         auto middle = low + (high - low) / 2;
@@ -143,9 +137,22 @@ inline auto utc_parts(double time) -> Option<UtcParts> {
         day_within_year -= count;
         ++month;
     }
-    return Some(UtcParts{low, month, day_within_year + 1, unsigned(modulo(days + 4, 7)),
-                         unsigned(within_day / 3600000), unsigned((within_day / 60000) % 60),
-                         unsigned((within_day / 1000) % 60), unsigned(within_day % 1000)});
+    return UtcParts{low,
+                    month,
+                    day_within_year + 1,
+                    unsigned(modulo(days + 4, 7)),
+                    unsigned(within_day / 3600000),
+                    unsigned((within_day / 60000) % 60),
+                    unsigned((within_day / 1000) % 60),
+                    unsigned(within_day % 1000)};
+}
+inline auto utc_parts(double time) -> Option<UtcParts> {
+    auto value = f64(time);
+    if (!value.is_finite() || value.abs() > f64(8640000000000000.0))
+        return None<UtcParts>();
+    auto milliseconds = static_cast<rstd::int64_t>(value.trunc().to_primitive());
+    return Some(parts_from_day(floor_div(milliseconds, milliseconds_per_day),
+                               modulo(milliseconds, milliseconds_per_day)));
 }
 inline auto components(double time) -> Option<Components> {
     auto parts = utc_parts(time);
@@ -245,9 +252,7 @@ inline auto format_utc(double time) -> JsString {
     return output.finish();
 }
 
-inline auto format_iso(double time) -> JsString {
-    auto parts = utc_parts(time).unwrap();
-    DateText output;
+inline void append_iso(DateText &output, const UtcParts &parts, bool seconds = true) {
     output.iso_year(parts.year);
     output.append("-");
     output.digits(parts.month + 1, 2);
@@ -257,8 +262,15 @@ inline auto format_iso(double time) -> JsString {
     output.digits(parts.hour, 2);
     output.append(":");
     output.digits(parts.minute, 2);
-    output.append(":");
-    output.digits(parts.second, 2);
+    if (seconds) {
+        output.append(":");
+        output.digits(parts.second, 2);
+    }
+}
+inline auto format_iso(double time) -> JsString {
+    auto parts = utc_parts(time).unwrap();
+    DateText output;
+    append_iso(output, parts);
     output.append(".");
     output.digits(parts.millisecond, 3);
     output.append("Z");

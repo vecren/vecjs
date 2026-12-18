@@ -60,6 +60,8 @@ class RealmRecord {
     Root number_prototype_;
     Root bigint_prototype_;
     Root date_prototype_;
+    Root duration_prototype_;
+    Root instant_prototype_;
     Root string_prototype_;
     Root symbol_prototype_;
     // The corresponding roots keep these intrinsic objects alive for the realm's lifetime.
@@ -243,6 +245,10 @@ class RealmRecord {
             return id(boolean_prototype_);
         case builtins::PrototypeIntrinsic::Number:
             return id(number_prototype_);
+        case builtins::PrototypeIntrinsic::TemporalDuration:
+            return id(duration_prototype_);
+        case builtins::PrototypeIntrinsic::TemporalInstant:
+            return id(instant_prototype_);
         case builtins::PrototypeIntrinsic::Date:
             return id(date_prototype_);
         case builtins::PrototypeIntrinsic::String:
@@ -335,6 +341,8 @@ class RealmRecord {
             id(number_prototype_),
             id(bigint_prototype_),
             id(date_prototype_),
+            id(duration_prototype_),
+            id(instant_prototype_),
             id(string_prototype_),
             id(symbol_prototype_),
             id(iterator_prototype_),
@@ -600,6 +608,8 @@ class RealmRecord {
           number_prototype_(heap_.make_number(0, Some(id(object_prototype_))).unwrap()),
           bigint_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           date_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          duration_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          instant_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           string_prototype_(heap_.make_string(JsString{}, Some(id(object_prototype_))).unwrap()),
           symbol_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           iterator_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),

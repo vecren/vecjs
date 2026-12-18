@@ -16,6 +16,7 @@ import :builtins.array.data_view;
 import :builtins.array.typed;
 import :builtins.bigint;
 import :builtins.date;
+import :builtins.temporal;
 import :builtins.string;
 import :builtins.math;
 import :builtins.object.core;
@@ -388,6 +389,9 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
         return uri::invoke(context, function, args, span);
     if (bigint::handles(function))
         return bigint::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::TemporalInstant &&
+        function <= NativeFunction::DateToTemporalInstant)
+        return temporal::invoke(context, function, receiver, args, new_target, span);
     if (date::handles(function))
         return date::invoke(context, function, receiver, args, new_target, span);
     if (array::handles(function))
@@ -896,6 +900,7 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     auto number = constructor(NativeFunction::Number, "Number"_str, 1, intrinsics.number_prototype);
     bigint::initialize(context, global);
     date::initialize(context, global);
+    temporal::initialize(context, global);
     auto string = constructor(NativeFunction::String, "String"_str, 1, intrinsics.string_prototype);
     string_factory::initialize(context, string.value().as_Object().id);
     method(intrinsics.boolean_prototype, NativeFunction::BooleanValueOf, "valueOf"_str, 0);

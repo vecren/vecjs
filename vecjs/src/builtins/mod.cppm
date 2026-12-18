@@ -4,6 +4,7 @@ export import :builtins.bigint;
 export import :builtins.collection;
 export import :builtins.common;
 export import :builtins.date;
+export import :builtins.temporal;
 export import :builtins.dispatch;
 export import :builtins.error;
 export import :builtins.global;
