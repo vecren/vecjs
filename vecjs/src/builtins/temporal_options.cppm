@@ -63,12 +63,15 @@ enum class Operation {
     FormatDuration,
     Difference,
     DateDifference,
+    MonthDifference,
     RoundDuration,
     RoundTime,
     RoundDateTime,
     FormatTime,
     FormatDateTime,
     TimeDifference,
+    ZonedDifference,
+    FormatZoned,
     DateTimeDifference
 };
 template <class Context>
@@ -94,6 +97,7 @@ struct Precision {
     Rounding mode{Rounding::Down};
     int digits{-1};
     unsigned largest{6};
+    bool show_offset{true}, show_zone{true}, critical_zone{};
     Option<Integer> offset;
 };
 template <class Context>
@@ -102,11 +106,12 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     bool duration = op == Operation::RoundDuration;
     bool clock_round = op == Operation::RoundTime || op == Operation::RoundDateTime;
     bool round = op == Operation::RoundInstant || duration || clock_round;
+    bool month_diff = op == Operation::MonthDifference;
     bool date_diff = op == Operation::DateDifference;
-    bool datetime_diff = op == Operation::DateTimeDifference;
-    bool difference = date_diff || datetime_diff || op == Operation::TimeDifference ||
+    bool datetime_diff = op == Operation::DateTimeDifference || op == Operation::ZonedDifference;
+    bool difference = month_diff || date_diff || datetime_diff || op == Operation::TimeDifference ||
                       op == Operation::Difference;
-    bool calendar = duration || date_diff || datetime_diff;
+    bool calendar = month_diff || duration || date_diff || datetime_diff;
     bool format = !round && !difference;
     bool shorthand = round && options.is_String();
     if (!options.is_Object() && !shorthand && (round || !options.is_Undefined()))
@@ -165,6 +170,18 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
                 return Ok(context.range_error("invalid fractional precision"_str));
         }
     }
+    if (op == Operation::FormatZoned) {
+        auto opt = rstd_try(string_option("offset"_str));
+        if (opt.abrupt())
+            return Ok(rstd::move(opt));
+        if (!opt.value()->is_Undefined()) {
+            auto &v = opt.value()->as_String().value;
+            if (v == text("never"_str))
+                out.show_offset = false;
+            else if (v != text("auto"_str))
+                return Ok(context.range_error("invalid offset display"_str));
+        }
+    }
     auto mode = round ? Rounding::HalfUp : Rounding::Down;
     auto rounding = rstd_try(string_option("roundingMode"_str));
     if (rounding.abrupt())
@@ -179,24 +196,39 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     if (smallest.abrupt())
         return Ok(rstd::move(smallest));
     Option<Integer> offset;
+    if (op == Operation::FormatZoned) {
+        auto opt = rstd_try(string_option("timeZoneName"_str));
+        if (opt.abrupt())
+            return Ok(rstd::move(opt));
+        if (!opt.value()->is_Undefined()) {
+            auto &v = opt.value()->as_String().value;
+            if (v == text("never"_str))
+                out.show_zone = false;
+            else if (v == text("critical"_str))
+                out.critical_zone = true;
+            else if (v != text("auto"_str))
+                return Ok(context.range_error("invalid time zone display"_str));
+        }
+    }
     if (op == Operation::FormatInstant) {
         auto zone = rstd_try(get("timeZone"_str));
         if (zone.abrupt())
             return Ok(rstd::move(zone));
         if (!zone.value()->is_Undefined()) {
-            if (!zone.value()->is_String())
-                return Ok(context.type_error("expected a time zone string"_str));
-            offset = parse_fixed_zone(zone.value()->as_String().value);
-            if (!offset)
-                return Ok(context.range_error("invalid or unsupported time zone"_str));
+            FixedZone parsed;
+            auto check = rstd_try(fields::time_zone(context, *zone.value(), parsed));
+            if (check.abrupt())
+                return Ok(rstd::move(check));
+            offset = Some(parsed.offset);
         }
     }
-    Unit unit = date_diff ? Unit{3, -4} : Unit{9, 9};
+    Unit unit = month_diff ? Unit{1, -6} : date_diff ? Unit{3, -4} : Unit{9, 9};
     if (!smallest.value()->is_Undefined()) {
         auto selected = parse_unit(smallest.value()->as_String().value,
                                    calendar || op == Operation::RoundDateTime);
         if (!selected || (clock_round && selected->index < 3) ||
-            (date_diff && selected->index > 3) || (format && selected->index == 4) ||
+            (month_diff && selected->index > 1) || (date_diff && selected->index > 3) ||
+            (format && selected->index == 4) ||
             (op == Operation::FormatDuration && selected->index == 5))
             return Ok(context.range_error("invalid smallest unit"_str));
         unit = *selected;
@@ -211,10 +243,12 @@ auto read_options(Context &context, Value options, Operation op, bool negative, 
     if (clock_round && unit.index == 3 && increment != 1)
         return Ok(context.range_error("invalid day increment"_str));
     if (difference || duration || clock_round) {
-        auto big = date_diff || datetime_diff        ? 3u
-                   : duration                        ? out.largest
-                   : op == Operation::TimeDifference ? 4u
-                                                     : 6u;
+        auto big = month_diff                         ? 0u
+                   : op == Operation::ZonedDifference ? 4u
+                   : date_diff || datetime_diff       ? 3u
+                   : duration                         ? out.largest
+                   : op == Operation::TimeDifference  ? 4u
+                                                      : 6u;
         if (unit.index < big)
             big = unit.index;
         if (!largest.value()->is_Undefined() &&

@@ -52,6 +52,38 @@ struct PlainDate {
     }
 };
 
+struct ReferenceDate {
+    PlainDate value;
+    static auto year_month(double year, double month, double day, bool constrain = false)
+        -> Option<ReferenceDate> {
+        if (year < -271821 || year > 275760 || month < 1 || day < 1 || (!constrain && month > 12))
+            return None();
+        if (month > 12)
+            month = 12;
+        if ((year == -271821 && month < 4) || (year == 275760 && month > 9))
+            return None();
+        if (day > PlainDate::month_length(Integer(year), unsigned(month)))
+            return None();
+        // A reference day may extend past the date limits within either boundary month.
+        return Some(ReferenceDate{{Integer(date::make_day(year, month - 1, day))}});
+    }
+    static auto month_day(double year, double month, double day, bool constrain)
+        -> Option<ReferenceDate> {
+        // The input year only selects leap-year rules. The ISO reference year is always 1972.
+        auto cycle = (f64(year) % f64(400)).to_primitive();
+        auto d = PlainDate::from_fields(cycle, month, day, constrain);
+        if (!d)
+            return None();
+        auto p = d->parts();
+        return Some(
+            ReferenceDate{PlainDate::from_fields(1972, p.month + 1, p.day, false).unwrap()});
+    }
+    auto first() const -> Option<PlainDate> {
+        auto p = value.parts();
+        return PlainDate::from_fields(p.year, p.month + 1, 1, false);
+    }
+};
+
 enum class Rounding { Down, Up, HalfDown, HalfUp, HalfEven };
 
 inline auto round_up(bool nonzero, int half_order, Rounding mode, bool odd) -> bool {
@@ -181,34 +213,70 @@ class Instant {
     auto rounded(Integer increment, Rounding mode) const -> Instant {
         return from_parts(days_, round_clock(time_, increment, mode, days_)).unwrap();
     }
-    auto local_parts(Integer offset) const -> date::UtcParts {
+    auto local(Integer offset) const -> PlainDateTime {
         auto time = time_ + offset;
-        return date::parts_from_day(days_ + date::floor_div(time, day),
-                                    date::modulo(time, day) / 1000000);
+        return {{days_ + date::floor_div(time, day)}, {date::modulo(time, day)}};
+    }
+    auto local_parts(Integer offset) const -> date::UtcParts {
+        auto value = local(offset);
+        return date::parts_from_day(value.date.days, value.time.ns / 1000000);
     }
     auto fraction() const -> unsigned { return unsigned(time_ % second); }
 };
 
+struct FixedZone {
+    Integer offset{};
+    bool utc{true};
+    auto operator==(const FixedZone &) const -> bool = default;
+};
+
 struct RelativeDate {
     PlainDate date;
-    // UTC nanoseconds measured from local midnight's calendar day, before normalization.
     Option<Integer> utc_time;
+};
 
-    static auto fixed(PlainDate local, Integer time, Integer zone, Option<Integer> offset,
-                      bool utc = false) -> Option<RelativeDate> {
-        if (local.days < -100000000 || (offset && !utc && *offset != zone))
+struct ZonedDateTime {
+    Instant instant;
+    FixedZone zone;
+    auto local() const -> PlainDateTime { return instant.local(zone.offset); }
+    auto has_day_boundaries() const -> bool {
+        auto start = local().date.days;
+        return Instant::from_parts(start, -zone.offset) &&
+               Instant::from_parts(start + 1, -zone.offset);
+    }
+    auto relative() const -> RelativeDate {
+        auto value = local();
+        return {value.date, Some(value.time.ns - zone.offset)};
+    }
+    static auto from_local(PlainDateTime local, FixedZone zone) -> Option<ZonedDateTime> {
+        auto instant = Instant::from_parts(local.date.days, local.time.ns - zone.offset);
+        if (!instant)
             return None();
-        if (utc) {
-            auto shift = date::floor_div(time + zone, day);
-            auto shifted = PlainDate::from_day(local.days + shift);
-            if (!shifted)
+        return Some(ZonedDateTime{*instant, zone});
+    }
+};
+
+enum class OffsetMode { Reject, Use, Prefer, Ignore };
+struct ZonedFields {
+    PlainDateTime local;
+    FixedZone zone;
+    Option<Integer> offset;
+    bool exact{};
+    auto resolve(OffsetMode mode) const -> Option<ZonedDateTime> {
+        if (local.date.days < -100000000 && offset && !exact &&
+            (mode == OffsetMode::Prefer || mode == OffsetMode::Reject))
+            return None();
+        if (offset && (exact || mode != OffsetMode::Ignore)) {
+            if (exact || mode == OffsetMode::Use) {
+                auto instant = Instant::from_parts(local.date.days, local.time.ns - *offset);
+                if (!instant)
+                    return None();
+                return Some(ZonedDateTime{*instant, zone});
+            }
+            if (mode == OffsetMode::Reject && *offset != zone.offset)
                 return None();
-            local = *shifted;
-            time = date::modulo(time + zone, day);
         }
-        if (!Instant::from_parts(local.days, time - zone))
-            return None();
-        return Some(RelativeDate{local, Some(time - zone)});
+        return ZonedDateTime::from_local(local, zone);
     }
 };
 } // namespace vecjs::temporal

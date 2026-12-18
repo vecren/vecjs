@@ -7,6 +7,8 @@ import :core.temporal_iso;
 import :builtins.temporal_duration;
 import :builtins.temporal_date;
 import :builtins.temporal_time;
+import :builtins.temporal_zoned;
+import :builtins.temporal_reference;
 import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -35,6 +37,10 @@ auto convert(Context &context, Value input, Instant &out, Span span)
         out = *value;
         return normal(Value{});
     }
+    if (auto value = context.heap().zoned_date_time_value(input)) {
+        out = value->instant;
+        return normal(Value{});
+    }
     auto primitive = rstd_try(coercion::to_primitive(context, input, coercion::Hint::String, span));
     if (primitive.abrupt())
         return Ok(rstd::move(primitive));
@@ -50,6 +56,16 @@ auto convert(Context &context, Value input, Instant &out, Span span)
 template <class Context>
 auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value target, Span span)
     -> Result<Completion, Diagnostic> {
+    if (fn >= Fn::TemporalPlainYearMonth && fn <= Fn::PlainDateToPlainMonthDay)
+        return reference::invoke(context, fn, receiver, args, target, span);
+    if (fn == Fn::ZonedDateTimeToInstant) {
+        auto value = context.heap().zoned_date_time_value(receiver);
+        if (!value)
+            return Ok(context.type_error("incompatible Temporal.ZonedDateTime receiver"_str));
+        return create(context, value->instant);
+    }
+    if (fn >= Fn::TemporalZonedDateTime && fn <= Fn::NowZonedDateTimeISO)
+        return zoned::invoke(context, fn, receiver, args, target, span);
     if (fn >= Fn::PlainDateToPlainDateTime && fn <= Fn::PlainDateTimeToPlainDate)
         return plain_time::invoke(context, fn, receiver, args, target, span);
     if (fn >= Fn::TemporalPlainDate && fn <= Fn::PlainDateInLeapYear)
@@ -69,10 +85,7 @@ auto invoke(Context &context, Fn fn, Value receiver, slice<Value> args, Value ta
         return create(context, *value, target, span);
     }
     if (fn == Fn::NowInstant) {
-        auto now = rstd::time::SystemTime::now().as_unix_time();
-        auto seconds = now.seconds.to_primitive();
-        auto value = Instant::from_parts(seconds / 86400,
-                                         seconds % 86400 * second + now.nanoseconds.to_primitive());
+        auto value = zoned::current_instant();
         if (!value)
             return Ok(context.range_error("system time outside supported range"_str));
         return create(context, *value);
@@ -201,6 +214,8 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     duration::initialize(context, ns_id);
     plain_date::initialize(context, ns_id);
     plain_time::initialize(context, ns_id);
+    reference::initialize(context, ns_id);
+    zoned::initialize(context, ns_id, now_id);
     tag(ns_id, "Temporal"_str);
     tag(now_id, "Temporal.Now"_str);
     tag(proto, "Temporal.Instant"_str);

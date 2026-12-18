@@ -11,8 +11,9 @@ class IsoReader {
     slice<u16> text_;
     usize pos_{};
     Integer days_{}, time_{}, offset_{};
+    int year_{}, month_{}, day_{};
     bool has_offset_{}, subminute_{}, zone_{};
-    Option<Integer> zone_offset_;
+    Option<FixedZone> zone_id_;
     bool utc_{}, iso_{true};
     auto iso_name(usize start) const -> bool {
         constexpr char name[] = "iso8601";
@@ -60,6 +61,9 @@ class IsoReader {
         auto d = number(2);
         if (d < 1)
             return false;
+        year_ = y;
+        month_ = m;
+        day_ = d;
         days_ = static_cast<Integer>(date::make_day(y, m - 1, d));
         return days_ < static_cast<Integer>(date::make_day(y, m, 1));
     }
@@ -104,7 +108,7 @@ class IsoReader {
             Integer value{};
             if (!numeric_offset(value, true))
                 return false;
-            zone_offset_ = Some(value);
+            zone_id_ = Some(FixedZone{value, false});
             return true;
         }
         auto start = pos_;
@@ -118,7 +122,7 @@ class IsoReader {
         } while (take('/'));
         if (pos_ - start == usize(3) && (at(start) | 32) == 'u' &&
             (at(start + usize(1)) | 32) == 't' && (at(start + usize(2)) | 32) == 'c')
-            zone_offset_ = Some(Integer(0));
+            zone_id_ = Some(FixedZone{});
         return true;
     }
     auto annotations() -> bool {
@@ -181,27 +185,34 @@ class IsoReader {
         return annotations();
     }
 
-    auto short_date() -> bool {
-        bool prefix = peek() == '-' && at(pos_ + usize(1)) == '-';
-        if (prefix)
-            pos_ += usize(2);
-        int month = number(2);
-        take('-');
-        int d = number(2);
-        if (month >= 1 && month <= 12 && d >= 1 &&
-            unsigned(d) <= PlainDate::month_length(1972, month) &&
-            (peek() == '[' || pos_ == text_.len()))
-            return annotations();
-        if (prefix)
+    auto short_month_day() -> bool {
+        if (take('-') && !take('-'))
             return false;
-        pos_ = usize();
+        month_ = number(2);
+        take('-');
+        day_ = number(2);
+        year_ = 1972;
+        return month_ >= 1 && month_ <= 12 && day_ >= 1 &&
+               unsigned(day_) <= PlainDate::month_length(year_, month_) && annotations();
+    }
+    auto short_year_month() -> bool {
         bool negative = take('-');
         int y = number(negative || take('+') ? 6 : 4);
         if (y < 0 || (negative && y == 0))
             return false;
+        year_ = negative ? -y : y;
         take('-');
-        month = number(2);
-        return month >= 1 && month <= 12 && annotations();
+        month_ = number(2);
+        day_ = 1;
+        return month_ >= 1 && month_ <= 12 && annotations();
+    }
+    auto short_date() -> bool {
+        auto md = *this;
+        if (md.short_month_day()) {
+            *this = md;
+            return true;
+        }
+        return short_year_month();
     }
 
   public:
@@ -227,6 +238,21 @@ class IsoReader {
         }
         pos_ = usize();
         return short_date() && iso_;
+    }
+    auto reference(bool ym) -> Option<ReferenceDate> {
+        auto full = *this;
+        if (full.date_time(false)) {
+            if (full.utc_ || !full.iso_)
+                return None();
+            if (ym)
+                return ReferenceDate::year_month(full.year_, full.month_, 1);
+            return ReferenceDate::month_day(full.year_, full.month_, full.day_, false);
+        }
+        if (!(ym ? short_year_month() : short_month_day()) || !iso_)
+            return None();
+        if (ym)
+            return ReferenceDate::year_month(year_, month_, 1);
+        return ReferenceDate::month_day(year_, month_, day_, false);
     }
     auto plain_time() -> Option<PlainTime> {
         auto full = *this;
@@ -259,12 +285,29 @@ class IsoReader {
             return None();
         if (!relative || !zone_)
             return Some(RelativeDate{*date, None()});
-        if (!zone_offset_)
+        auto fields = zoned_fields(*date);
+        if (!fields)
             return None();
-        Option<Integer> offset;
+        auto result = fields->resolve(OffsetMode::Reject);
+        if (!result)
+            return None();
+        return Some(result->relative());
+    }
+    auto zoned_fields(PlainDate date) const -> Option<ZonedFields> {
+        if (!zone_id_)
+            return None();
+        ZonedFields result{{date, {time_}}, *zone_id_, None(), utc_};
         if (has_offset_)
-            offset = Some(offset_);
-        return RelativeDate::fixed(*date, time_, *zone_offset_, offset, utc_);
+            result.offset = Some(Integer(offset_));
+        return Some(result);
+    }
+    auto zoned() -> Option<ZonedFields> {
+        if (!date_time(false) || !iso_ || !zone_)
+            return None();
+        auto date = PlainDate::from_day(days_);
+        if (!date)
+            return None();
+        return zoned_fields(*date);
     }
     auto offset() -> Option<Integer> {
         if (!numeric_offset(offset_, false) || pos_ != text_.len())
@@ -276,23 +319,28 @@ class IsoReader {
             return None();
         return Instant::from_parts(days_, time_ - offset_);
     }
-    auto zone() -> Option<Integer> {
+    auto zone(bool id_only) -> Option<FixedZone> {
         if (zone_name() && pos_ == text_.len())
-            return zone_offset_;
+            return zone_id_;
         pos_ = usize();
-        zone_offset_ = None();
+        if (id_only)
+            return None();
+        zone_id_ = None();
         if (!date_time(false))
             return None();
         if (zone_)
-            return zone_offset_;
+            return zone_id_;
         if (!has_offset_ || subminute_)
             return None();
-        return Some(offset_);
+        return Some(FixedZone{offset_, utc_});
     }
 };
 } // namespace vecjs::temporal
 
 export namespace vecjs::temporal {
+inline auto parse_reference(const JsString &text, bool ym) -> Option<ReferenceDate> {
+    return IsoReader(text).reference(ym);
+}
 inline auto parse_time(const JsString &text) -> Option<PlainTime> {
     return IsoReader(text).plain_time();
 }
@@ -311,8 +359,24 @@ inline auto iso_calendar(const JsString &text, bool id_only) -> bool {
 inline auto parse_instant(const JsString &text) -> Option<Instant> {
     return IsoReader(text).instant();
 }
-inline auto parse_fixed_zone(const JsString &text) -> Option<Integer> {
-    return IsoReader(text).zone();
+inline auto parse_zone(const JsString &text, bool id_only = false) -> Option<FixedZone> {
+    return IsoReader(text).zone(id_only);
+}
+inline auto parse_zoned(const JsString &text) -> Option<ZonedFields> {
+    return IsoReader(text).zoned();
+}
+inline void append_offset(date::DateText &output, Integer offset) {
+    output.character(offset < 0 ? '-' : '+');
+    auto minutes = unsigned((offset < 0 ? -offset : offset) / minute);
+    output.digits(minutes / 60, 2);
+    output.character(':');
+    output.digits(minutes % 60, 2);
+}
+inline void append_zone(date::DateText &output, FixedZone zone) {
+    if (zone.utc)
+        output.append("UTC");
+    else
+        append_offset(output, zone.offset);
 }
 inline auto format(Instant value, int digits, Option<Integer> offset) -> JsString {
     date::DateText output;
@@ -320,11 +384,7 @@ inline auto format(Instant value, int digits, Option<Integer> offset) -> JsStrin
     date::append_iso(output, parts, digits != -2);
     append_fraction(output, value.fraction(), digits);
     if (offset) {
-        output.character(*offset < 0 ? '-' : '+');
-        auto minutes = unsigned((*offset < 0 ? -*offset : *offset) / minute);
-        output.digits(minutes / 60, 2);
-        output.character(':');
-        output.digits(minutes % 60, 2);
+        append_offset(output, *offset);
     } else {
         output.character('Z');
     }

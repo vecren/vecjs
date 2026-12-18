@@ -161,9 +161,16 @@ struct DateSpan {
                 if (!Instant::from_parts(next, *utc_time))
                     return None();
             }
-            auto rest = day_ns(end.days - anchor->days).add(JsBigInt::from_i64(remainder));
+            auto whole_days = day_ns(end.days - anchor->days);
+            auto rest = JsBigInt::from_i64(remainder);
+            // In a zone, half-even parity for time units starts after the whole local days.
+            bool split = utc_time && largest <= 3 && smallest > 3;
+            if (!split)
+                rest = whole_days.add(rest);
             auto rounded = rounded_total(rest, smallest == 3 ? day : increment, mode,
                                          smallest == 3 ? increment : 1);
+            if (split)
+                rounded = whole_days.add(rounded);
             if (largest <= 2) {
                 auto days = Integer(rounded.divide(JsBigInt::from_i64(day)).unwrap().to_double());
                 if (largest == 2) {
@@ -180,10 +187,7 @@ struct DateSpan {
             }
             result.balance(rounded, largest < 3 ? 3 : largest);
         }
-        if (largest == 0)
-            result.fields[0] = count / 12;
-        if (largest <= 1)
-            result.fields[1] = largest == 0 ? count % 12 : count;
+        result.balance_months(count, largest);
         return Some(result);
     }
 };

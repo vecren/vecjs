@@ -77,6 +77,12 @@ struct Duration {
             sum = sum.negate();
         return sum.compare(JsBigInt::from_u64(1ULL << 53).multiply(JsBigInt::from_i64(second))) < 0;
     }
+    void balance_months(Integer count, unsigned largest) {
+        if (largest == 0)
+            fields[0] = count / 12;
+        if (largest <= 1)
+            fields[1] = largest == 0 ? count % 12 : count;
+    }
     void balance(JsBigInt ns, unsigned first) {
         for (unsigned i = first; i < 10; ++i) {
             auto scale = JsBigInt::from_i64(scales[i]);

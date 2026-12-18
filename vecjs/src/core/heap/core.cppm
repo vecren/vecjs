@@ -321,6 +321,9 @@ class ObjectData {
               (Array, (ArrayElements elements;)), (Error), (Boolean, (bool value;)),
               (Number, (double value;)), (BigInt, (JsBigInt value;)), (Date, (double value;)),
               (PlainTime, (temporal::PlainTime value;)),
+              (ZonedDateTime, (temporal::ZonedDateTime value;)),
+              (PlainYearMonth, (temporal::ReferenceDate value;)),
+              (PlainMonthDay, (temporal::ReferenceDate value;)),
               (PlainDateTime, (temporal::PlainDateTime value;)),
               (PlainDate, (temporal::PlainDate value;)),
               (Instant, (temporal::Instant value;)),
@@ -4444,6 +4447,60 @@ class Heap {
             return None();
         return Some(temporal::PlainTime(data.as_PlainTime().value));
     }
+    auto make_zoned_date_time(temporal::ZonedDateTime value, ObjectId prototype) -> Result<Root, HeapError> {
+        auto result = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
+            ObjectData::ZonedDateTime(value);
+        return Ok(rstd::move(result));
+    }
+    auto zoned_date_time_value(const Value &value) const -> Option<temporal::ZonedDateTime> {
+        if (!value.is_Object())
+            return None();
+        auto object = storage_.get()->resolve(value.as_Object().id);
+        if (object.is_err())
+            return None();
+        const auto &data = object.unwrap()->data;
+        if (!data.is_ZonedDateTime())
+            return None();
+        return Some(temporal::ZonedDateTime(data.as_ZonedDateTime().value));
+    }
+
+    auto make_plain_year_month(temporal::ReferenceDate value, ObjectId prototype)
+        -> Result<Root, HeapError> {
+        auto result = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
+            ObjectData::PlainYearMonth(value);
+        return Ok(rstd::move(result));
+    }
+    auto plain_year_month_value(const Value &value) const -> Option<temporal::ReferenceDate> {
+        if (!value.is_Object())
+            return None();
+        auto object = storage_.get()->resolve(value.as_Object().id);
+        if (object.is_err())
+            return None();
+        const auto &data = object.unwrap()->data;
+        if (!data.is_PlainYearMonth())
+            return None();
+        return Some(temporal::ReferenceDate(data.as_PlainYearMonth().value));
+    }
+    auto make_plain_month_day(temporal::ReferenceDate value, ObjectId prototype)
+        -> Result<Root, HeapError> {
+        auto result = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
+            ObjectData::PlainMonthDay(value);
+        return Ok(rstd::move(result));
+    }
+    auto plain_month_day_value(const Value &value) const -> Option<temporal::ReferenceDate> {
+        if (!value.is_Object())
+            return None();
+        auto object = storage_.get()->resolve(value.as_Object().id);
+        if (object.is_err())
+            return None();
+        const auto &data = object.unwrap()->data;
+        if (!data.is_PlainMonthDay())
+            return None();
+        return Some(temporal::ReferenceDate(data.as_PlainMonthDay().value));
+    }
     auto make_plain_date_time(temporal::PlainDateTime value, ObjectId prototype) -> Result<Root, HeapError> {
         auto result = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(result.value().as_Object().id))->data =
@@ -5071,6 +5128,9 @@ class Heap {
         case ObjectData::Tag::ModuleNamespace:
         case ObjectData::Tag::Duration:
         case ObjectData::Tag::PlainTime:
+        case ObjectData::Tag::ZonedDateTime:
+        case ObjectData::Tag::PlainYearMonth:
+        case ObjectData::Tag::PlainMonthDay:
         case ObjectData::Tag::PlainDateTime:
         case ObjectData::Tag::PlainDate:
         case ObjectData::Tag::Instant:

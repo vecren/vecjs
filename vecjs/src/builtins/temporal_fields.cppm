@@ -25,7 +25,10 @@ auto integer(Context &context, Value input, double &result, Span span)
 template <class Context>
 auto calendar(Context &context, Value input, bool id_only) -> Result<Completion, Diagnostic> {
     if (!id_only &&
-        (context.heap().plain_date_value(input) || context.heap().plain_date_time_value(input)))
+        (context.heap().zoned_date_time_value(input) || context.heap().plain_date_value(input) ||
+         context.heap().plain_date_time_value(input) ||
+         context.heap().plain_year_month_value(input) ||
+         context.heap().plain_month_day_value(input)))
         return normal(Value{});
     if (!input.is_String())
         return Ok(context.type_error("expected a calendar string"_str));
@@ -66,37 +69,145 @@ inline auto month_code(const JsString &s) -> int {
     return u.len() == usize(4) ? 100 : int(10 * a + b);
 }
 
+template <class Context>
+auto time_zone(Context &context, Value value, FixedZone &out, bool id_only = false)
+    -> Result<Completion, Diagnostic> {
+    if (!id_only) {
+        if (auto current = context.heap().zoned_date_time_value(value)) {
+            out = current->zone;
+            return normal(Value{});
+        }
+    }
+    if (!value.is_String())
+        return Ok(context.type_error("expected a time zone identifier"_str));
+    auto zone = parse_zone(value.as_String().value, id_only);
+    if (!zone)
+        return Ok(context.range_error("invalid or unsupported time zone"_str));
+    out = *zone;
+    return normal(Value{});
+}
+
+template <class Context>
+auto disambiguation(Context &context, Value options, Span span) -> Result<Completion, Diagnostic> {
+    if (options.is_Undefined())
+        return normal(Value{});
+    if (!options.is_Object())
+        return Ok(context.type_error("expected options"_str));
+    auto field = rstd_try(context.get(options, text("disambiguation"_str), span));
+    if (field.abrupt() || field.value()->is_Undefined())
+        return Ok(rstd::move(field));
+    auto name = rstd_try(coercion::to_string(context, *field.value(), span));
+    if (name.abrupt())
+        return Ok(rstd::move(name));
+    auto &mode = name.value()->as_String().value;
+    if (mode != text("compatible"_str) && mode != text("earlier"_str) &&
+        mode != text("later"_str) && mode != text("reject"_str))
+        return Ok(context.range_error("invalid disambiguation"_str));
+    return normal(Value{});
+}
+
+template <class Context>
+auto zoned_options(Context &context, Value options, OffsetMode &mode, bool &constrain, Span span)
+    -> Result<Completion, Diagnostic> {
+    if (options.is_Undefined())
+        return normal(Value{});
+    auto dis = rstd_try(disambiguation(context, options, span));
+    if (dis.abrupt())
+        return Ok(rstd::move(dis));
+    auto field = rstd_try(context.get(options, text("offset"_str), span));
+    if (field.abrupt())
+        return Ok(rstd::move(field));
+    if (!field.value()->is_Undefined()) {
+        auto name = rstd_try(coercion::to_string(context, *field.value(), span));
+        if (name.abrupt())
+            return Ok(rstd::move(name));
+        auto &str = name.value()->as_String().value;
+        if (str == text("reject"_str))
+            mode = OffsetMode::Reject;
+        else if (str == text("use"_str))
+            mode = OffsetMode::Use;
+        else if (str == text("ignore"_str))
+            mode = OffsetMode::Ignore;
+        else if (str == text("prefer"_str))
+            mode = OffsetMode::Prefer;
+        else
+            return Ok(context.range_error("invalid offset option"_str));
+    }
+    return overflow(context, options, constrain, span);
+}
 enum class Use { From, With };
-enum class Target { Date, Time, DateTime, Relative };
+enum class Target { Date, Time, DateTime, Relative, Zoned, YearMonth, MonthDay };
 struct Prepared {
     PlainDateTime local;
     Option<Integer> utc_time;
+    Option<ZonedDateTime> zoned{};
 };
 template <class Context>
 auto prepare(Context &context, Value input, Value options, Prepared &out, Span span, Target target,
              Use use) -> Result<Completion, Diagnostic> {
     bool partial = use == Use::With, relative = target == Target::Relative, constrain = true;
-    bool dated = target != Target::Time, timed = target != Target::Date;
-    if (partial &&
-        (context.heap().plain_date_value(input) || context.heap().plain_time_value(input) ||
-         context.heap().plain_date_time_value(input)))
-        return Ok(context.type_error("expected partial temporal fields"_str));
-    if (auto value = context.heap().plain_date_time_value(input)) {
-        out.local = *value;
+    bool zoned = target == Target::Zoned;
+    OffsetMode mode = partial ? OffsetMode::Prefer : OffsetMode::Reject;
+    bool ym = target == Target::YearMonth, md = target == Target::MonthDay;
+    bool dated = target != Target::Time, timed = target != Target::Date && !ym && !md;
+    if (auto value = context.heap().zoned_date_time_value(input);
+        value && (partial || (!ym && !md))) {
+        if (partial)
+            return Ok(context.type_error("expected partial fields"_str));
+        out.local = value->local();
+        out.utc_time = value->relative().utc_time;
+        out.zoned = Some(*value);
+        if (zoned)
+            return zoned_options(context, options, mode, constrain, span);
         return overflow(context, options, constrain, span);
     }
-    if (dated) {
-        if (auto value = context.heap().plain_date_value(input)) {
-            out.local.date = *value;
+    if (partial &&
+        (context.heap().plain_date_value(input) || context.heap().plain_time_value(input) ||
+         context.heap().plain_date_time_value(input) ||
+         context.heap().plain_year_month_value(input) ||
+         context.heap().plain_month_day_value(input)))
+        return Ok(context.type_error("expected partial temporal fields"_str));
+    if (ym || md) {
+        if (auto value = ym ? context.heap().plain_year_month_value(input)
+                            : context.heap().plain_month_day_value(input)) {
+            out.local.date = value->value;
             return overflow(context, options, constrain, span);
         }
-    } else if (auto value = context.heap().plain_time_value(input)) {
-        out.local.time = *value;
-        return overflow(context, options, constrain, span);
+    } else if (!zoned) {
+        if (auto value = context.heap().plain_date_time_value(input)) {
+            out.local = *value;
+            return overflow(context, options, constrain, span);
+        }
+        if (dated) {
+            if (auto value = context.heap().plain_date_value(input)) {
+                out.local.date = *value;
+                return overflow(context, options, constrain, span);
+            }
+        } else if (auto value = context.heap().plain_time_value(input)) {
+            out.local.time = *value;
+            return overflow(context, options, constrain, span);
+        }
     }
     if (input.is_String() && !partial) {
         auto &str = input.as_String().value;
-        if (target == Target::Time) {
+        if (zoned) {
+            auto parsed = parse_zoned(str);
+            if (!parsed)
+                return Ok(context.range_error("invalid zoned ISO string"_str));
+            auto opt = rstd_try(zoned_options(context, options, mode, constrain, span));
+            if (opt.abrupt())
+                return Ok(rstd::move(opt));
+            out.zoned = parsed->resolve(mode);
+            if (!out.zoned)
+                return Ok(context.range_error("invalid zoned date-time"_str));
+            return normal(Value{});
+        }
+        if (ym || md) {
+            auto value = parse_reference(str, ym);
+            if (!value)
+                return Ok(context.range_error("invalid ISO date"_str));
+            out.local.date = value->value;
+        } else if (target == Target::Time) {
             auto time = parse_time(str);
             if (!time)
                 return Ok(context.range_error("invalid ISO time"_str));
@@ -144,7 +255,10 @@ auto prepare(Context &context, Value input, Value options, Prepared &out, Span s
     if (partial && timed)
         for (unsigned i = 0; i < 6; ++i)
             clock[i] = out.local.time.component(i);
-    Option<Integer> offset, zone;
+    Option<Integer> offset;
+    Option<FixedZone> zone;
+    if (zoned && partial)
+        zone = Some(out.zoned->zone);
     enum Kind { Day, Time, Month, Code, Offset, Zone, Year };
     struct Field {
         ref<str> name;
@@ -165,8 +279,8 @@ auto prepare(Context &context, Value input, Value options, Prepared &out, Span s
                                {"year"_str, Year}};
     for (const auto &item : order) {
         auto kind = item.kind;
-        if ((!dated && kind != Time) || (!timed && kind == Time) ||
-            (!relative && (kind == Offset || kind == Zone)))
+        if ((ym && kind == Day) || (!dated && kind != Time) || (!timed && kind == Time) ||
+            (!relative && !zoned && (kind == Offset || kind == Zone)) || (partial && kind == Zone))
             continue;
         auto v = rstd_try(context.get(input, text(item.name), span));
         if (v.abrupt())
@@ -191,11 +305,11 @@ auto prepare(Context &context, Value input, Value options, Prepared &out, Span s
                     return Ok(context.range_error("invalid UTC offset"_str));
             }
         } else if (kind == Zone) {
-            if (!field.is_String())
-                return Ok(context.type_error("expected a time zone"_str));
-            zone = parse_fixed_zone(field.as_String().value);
-            if (!zone)
-                return Ok(context.range_error("invalid or unsupported time zone"_str));
+            FixedZone parsed;
+            auto check = rstd_try(time_zone(context, field, parsed));
+            if (check.abrupt())
+                return Ok(rstd::move(check));
+            zone = Some(parsed);
         } else {
             double n{};
             auto read = rstd_try(integer(context, field, n, span));
@@ -217,10 +331,12 @@ auto prepare(Context &context, Value input, Value options, Prepared &out, Span s
             }
         }
     }
+    if (zoned && !zone)
+        return Ok(context.type_error("missing time zone"_str));
     if (!dated && !has_time)
         return Ok(context.type_error("expected a time field"_str));
     if (partial && dated) {
-        if (!has_time && !has_year && !day && !month && code < 0)
+        if (!offset && !has_time && !has_year && !day && !month && code < 0)
             return Ok(context.type_error("expected partial date fields"_str));
         auto p = out.local.date.parts();
         if (!has_year)
@@ -230,7 +346,8 @@ auto prepare(Context &context, Value input, Value options, Prepared &out, Span s
         if (!month && code < 0)
             month = p.month + 1;
     }
-    auto opt = rstd_try(overflow(context, options, constrain, span));
+    auto opt = rstd_try(zoned ? zoned_options(context, options, mode, constrain, span)
+                              : overflow(context, options, constrain, span));
     if (opt.abrupt())
         return Ok(rstd::move(opt));
     if (timed) {
@@ -241,6 +358,12 @@ auto prepare(Context &context, Value input, Value options, Prepared &out, Span s
         if (!dated)
             return normal(Value{});
     }
+    if (ym)
+        day = 1;
+    if (md && !has_year) {
+        year = 1972;
+        has_year = true;
+    }
     if ((!partial && !has_year) || !day || (!month && code < 0))
         return Ok(context.type_error("missing date field"_str));
     if (code >= 0) {
@@ -248,16 +371,28 @@ auto prepare(Context &context, Value input, Value options, Prepared &out, Span s
             return Ok(context.range_error("invalid ISO month code"_str));
         month = code;
     }
+    if (ym || md) {
+        auto result = ym ? ReferenceDate::year_month(year, month, day, constrain)
+                         : ReferenceDate::month_day(year, month, day, constrain);
+        if (!result)
+            return Ok(context.range_error("invalid reference date"_str));
+        out.local.date = result->value;
+        return normal(Value{});
+    }
     auto value = PlainDate::from_fields(year, month, day, constrain);
     if (!value)
         return Ok(context.range_error("date outside supported range"_str));
     if (zone) {
-        auto resolved = RelativeDate::fixed(*value, out.local.time.ns, *zone, offset);
+        if (partial && !offset)
+            offset = Some(zone->offset);
+        ZonedFields input_fields{{*value, out.local.time}, *zone, offset};
+        auto resolved = input_fields.resolve(mode);
         if (!resolved)
             return Ok(context.range_error(
                 "time zone offset mismatch or date outside supported range"_str));
-        out.local.date = resolved->date;
-        out.utc_time = resolved->utc_time;
+        out.zoned = resolved;
+        out.local = resolved->local();
+        out.utc_time = resolved->relative().utc_time;
     } else
         out.local.date = *value;
     return normal(Value{});

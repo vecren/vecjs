@@ -62,6 +62,9 @@ class RealmRecord {
     Root date_prototype_;
     Root duration_prototype_;
     Root plain_time_prototype_;
+    Root zoned_date_time_prototype_;
+    Root plain_year_month_prototype_;
+    Root plain_month_day_prototype_;
     Root plain_date_time_prototype_;
     Root plain_date_prototype_;
     Root instant_prototype_;
@@ -252,6 +255,12 @@ class RealmRecord {
             return id(duration_prototype_);
         case builtins::PrototypeIntrinsic::TemporalPlainTime:
             return id(plain_time_prototype_);
+        case builtins::PrototypeIntrinsic::TemporalZonedDateTime:
+            return id(zoned_date_time_prototype_);
+        case builtins::PrototypeIntrinsic::TemporalPlainYearMonth:
+            return id(plain_year_month_prototype_);
+        case builtins::PrototypeIntrinsic::TemporalPlainMonthDay:
+            return id(plain_month_day_prototype_);
         case builtins::PrototypeIntrinsic::TemporalPlainDateTime:
             return id(plain_date_time_prototype_);
         case builtins::PrototypeIntrinsic::TemporalPlainDate:
@@ -352,6 +361,9 @@ class RealmRecord {
             id(date_prototype_),
             id(duration_prototype_),
             id(plain_time_prototype_),
+            id(zoned_date_time_prototype_),
+            id(plain_year_month_prototype_),
+            id(plain_month_day_prototype_),
             id(plain_date_time_prototype_),
             id(plain_date_prototype_),
             id(instant_prototype_),
@@ -622,6 +634,9 @@ class RealmRecord {
           date_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           duration_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           plain_time_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          zoned_date_time_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          plain_year_month_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          plain_month_day_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           plain_date_time_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           plain_date_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           instant_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),

@@ -24,6 +24,9 @@ enum class PrototypeIntrinsic {
     Date,
     TemporalDuration,
     TemporalPlainTime,
+    TemporalZonedDateTime,
+    TemporalPlainYearMonth,
+    TemporalPlainMonthDay,
     TemporalPlainDateTime,
     TemporalPlainDate,
     TemporalInstant,
@@ -76,6 +79,9 @@ struct Intrinsics {
     ObjectId date_prototype;
     ObjectId duration_prototype;
     ObjectId plain_time_prototype;
+    ObjectId zoned_date_time_prototype;
+    ObjectId plain_year_month_prototype;
+    ObjectId plain_month_day_prototype;
     ObjectId plain_date_time_prototype;
     ObjectId plain_date_prototype;
     ObjectId instant_prototype;
