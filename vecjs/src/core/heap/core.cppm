@@ -1111,6 +1111,7 @@ struct Object {
 
 struct ObjectSlot {
     rstd::uint64_t generation{1};
+    usize realm;
     Option<Object> object;
     bool marked{};
 
@@ -1567,6 +1568,7 @@ struct EnvironmentBindingLookup {
 
 class Heap {
     Rc<HeapStorage> storage_{make_rc<HeapStorage>()};
+    usize allocation_realm_{};
     CallableStorage callables_;
     DeclarativeRecord::BindingBuffers binding_buffers_;
     JsString length_key_{JsString::from_utf8("length"_str)};
@@ -1701,6 +1703,7 @@ class Heap {
         auto index = storage.next_object;
         auto &slot = storage.objects.vacant(index);
         slot.object.insert(rstd::move(init));
+        slot.realm = allocation_realm_;
         storage.next_object = index + usize(1);
         storage.account_allocation(usize(sizeof(ObjectSlot)));
         return Ok(ObjectId{storage.id, index, slot.generation});
@@ -2049,6 +2052,11 @@ class Heap {
                 return Ok(rstd::move(target));
             },
             [](HeapError error) -> Result<CallTarget, HeapError> { return Err(error); });
+    }
+    // Unlike GetFunctionRealm the object's own realm survives proxy revocation.
+    auto object_realm(ObjectId id) const -> Result<RealmId, HeapError> {
+        auto index = rstd_try(storage_->object_index(id));
+        return Ok(RealmId{storage_->id, storage_->objects[index].realm});
     }
     auto function_realm(ObjectId id, RealmId current) const -> Result<RealmId, HeapError> {
         if (current.heap != storage_->id)

@@ -434,6 +434,15 @@ class Runtime {
             caller_script_ = &*script;
         return previous;
     }
+    void activate_context(RootedExecutionContext &context) {
+        context_ = &context;
+        if (context.realm())
+            heap_.allocation_realm_ = context.realm()->slot;
+    }
+    void set_current_realm(RealmId identity) {
+        context_->set_realm(identity).unwrap();
+        heap_.allocation_realm_ = identity.slot;
+    }
     struct ContextGuard {
         Runtime *runtime;
         RootedExecutionContext *previous;
@@ -444,27 +453,27 @@ class Runtime {
             : runtime(&rt), previous(rt.context_),
               caller(rt.suspend_script(previous->active_script())),
               current(next.is_some() ? rstd::move(*next) : previous->duplicate()) {
-            rt.context_ = &current;
+            rt.activate_context(current);
         }
         ContextGuard(Runtime &rt, const bytecode::Execution &state)
             : runtime(&rt), previous(rt.context_),
               caller(rt.suspend_script(previous->active_script())),
               current(rt.heap_, state.context(), state.active_lexical()) {
-            rt.context_ = &current;
+            rt.activate_context(current);
         }
         ContextGuard(ContextGuard &&other)
             : runtime(other.runtime), previous(other.previous), caller(other.caller),
               current(rstd::move(other.current)) {
             if (runtime) {
                 rstd_assert(runtime->context_ == &other.current);
-                runtime->context_ = &current;
+                runtime->activate_context(current);
                 other.runtime = nullptr;
             }
         }
         void restore_context() {
             if (runtime) {
                 rstd_assert(runtime->context_ == &current);
-                runtime->context_ = previous;
+                runtime->activate_context(*previous);
                 runtime->caller_script_ = caller;
                 runtime = nullptr;
             }
@@ -480,12 +489,12 @@ class Runtime {
         NativeContextGuard(Runtime &rt, RealmId realm)
             : runtime(rt), previous_realm(rt.realm_id()), script(rt.context_->take_active_script()),
               caller(rt.suspend_script(script)) {
-            runtime.context_->set_realm(realm).unwrap();
+            runtime.set_current_realm(realm);
         }
         NativeContextGuard(const NativeContextGuard &) = delete;
         ~NativeContextGuard() {
             runtime.caller_script_ = caller;
-            runtime.context_->set_realm(previous_realm).unwrap();
+            runtime.set_current_realm(previous_realm);
             runtime.context_->set_active_script(rstd::move(script)).unwrap();
         }
     };
@@ -493,7 +502,7 @@ class Runtime {
         if (!owns_realm(identity))
             return Err(Diagnostic{DiagnosticKind::HostError, span,
                                   "function Realm does not belong to this Runtime"_str});
-        context_->set_realm(identity).unwrap();
+        set_current_realm(identity);
         return Ok(rstd::empty{});
     }
     auto enter_function_realm(ObjectId function, Span span) -> Result<rstd::empty, Diagnostic> {
@@ -2053,7 +2062,7 @@ class Runtime {
     }
     void activate_module(EnvironmentId environment, RealmId identity) {
         rstd_assert(owns_realm(identity));
-        context_->set_realm(identity).unwrap();
+        set_current_realm(identity);
         context_->set_lexical(heap_.root(environment).unwrap()).unwrap();
         context_->set_variable(Some(heap_.root(environment).unwrap())).unwrap();
         context_->set_private_environment(PrivateEnvironment{});
@@ -3023,7 +3032,7 @@ class Runtime {
                                    rstd::move(receiver), rstd::move(new_target), transfer,
                                    derived_environment);
         ContextGuard restore(*this);
-        context_->set_realm(caller_realm).unwrap();
+        set_current_realm(caller_realm);
         if (call_target.is_NotCallable())
             return Ok(type_error("value is not callable"_str));
         if (call_target.is_Proxy()) {
@@ -3140,7 +3149,7 @@ class Runtime {
         const bool direct_frame = next.is_some();
         ContextGuard restore(*this, rstd::move(next));
         if (!direct_frame) {
-            context_->set_realm(target_realm).unwrap();
+            set_current_realm(target_realm);
             context_->set_active_script(None<ScriptOrModule>()).unwrap();
         }
         if (class_constructor && new_target.is_Undefined())
@@ -5854,7 +5863,7 @@ class Runtime {
         if (!owns_realm(identity))
             return Err(HeapError::ForeignRealm);
         ContextGuard restore(*this);
-        context_->set_realm(identity).unwrap();
+        set_current_realm(identity);
         return make_host_function(name, length, rstd::forward<F>(callback), rstd::move(captures));
     }
 
@@ -5888,7 +5897,7 @@ class Runtime {
                         Diagnostic{DiagnosticKind::HostError,
                                    {},
                                    "finalization Realm does not belong to this Runtime"_str});
-                context_->set_realm(identity).unwrap();
+                set_current_realm(identity);
                 context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap())
                     .unwrap();
                 context_->set_variable(None()).unwrap();
@@ -6037,7 +6046,7 @@ class Runtime {
                     return Err(Diagnostic{DiagnosticKind::HostError,
                                           {},
                                           "job Realm does not belong to this Runtime"_str});
-                context_->set_realm(identity).unwrap();
+                set_current_realm(identity);
                 context_->set_lexical(heap_.root(realm().environment().lexical()).unwrap())
                     .unwrap();
                 context_->set_variable(None()).unwrap();
@@ -6151,6 +6160,7 @@ class Runtime {
     }
     auto create_realm() -> RealmId {
         auto slot = realms_.len();
+        heap_.allocation_realm_ = slot;
         realms_.push(RealmStorage::make(heap_, slot));
         auto identity = realms_[slot].as_ptr().as_raw_ptr()->identity();
         ContextGuard restore(*this, Some(global_context(identity)));
@@ -6173,7 +6183,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "Realm does not belong to this Runtime"_str});
         ContextGuard restore(*this);
-        context_->set_realm(identity).unwrap();
+        set_current_realm(identity);
         return run(script, options);
     }
     auto run_source_in_realm(RealmId identity, Source source, RunOptions options = {})
@@ -6188,7 +6198,7 @@ class Runtime {
         if (error.kind != DiagnosticKind::SyntaxError)
             return Err(rstd::move(error));
         ContextGuard restore(*this);
-        context_->set_realm(identity).unwrap();
+        set_current_realm(identity);
         auto result = binding_error({BindingFailureKind::SyntaxError, JsString{}, error.message});
         return Ok(Execution(heap_.root(*result.value()).unwrap(), rstd::move(result)));
     }
@@ -6198,7 +6208,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "Realm does not belong to this Runtime"_str});
         ContextGuard restore(*this);
-        context_->set_realm(identity).unwrap();
+        set_current_realm(identity);
         return instantiate_module(script);
     }
     auto link_module_graph(RealmId identity, const ModuleGraph &graph, ModuleId root)
@@ -6207,7 +6217,7 @@ class Runtime {
             return Err(Diagnostic{
                 DiagnosticKind::HostError, {}, "Realm does not belong to this Runtime"_str});
         ContextGuard restore(*this);
-        context_->set_realm(identity).unwrap();
+        set_current_realm(identity);
         return link_module_graph(graph, root);
     }
     auto is_foreign_intrinsic_array(Value function) const -> Result<bool, HeapError> {
@@ -6411,7 +6421,7 @@ class Runtime {
         ContextGuard linking(*this);
         if (linked.storage_->realm.is_none())
             linked.storage_.get()->realm = Some(realm().identity());
-        context_->set_realm(*linked.storage_->realm).unwrap();
+        set_current_realm(*linked.storage_->realm);
         Vec<ModuleId> added;
         Vec<ModuleId> pending;
         pending.push(ModuleId(root));
@@ -6995,7 +7005,7 @@ class Runtime {
             return Ok(Execution(heap_.root(promise).unwrap(), Completion::normal(promise)));
         }
         ContextGuard evaluation(*this);
-        context_->set_realm(graph.records()[index].instance.realm_id()).unwrap();
+        set_current_realm(graph.records()[index].instance.realm_id());
         initialize_limits(options);
         OperationContext context{*this};
         auto created = rstd_try(
