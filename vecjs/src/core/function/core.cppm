@@ -588,6 +588,7 @@ enum class NativeFunction {
     MathTan,
     MathTanh,
     MathRandom,
+    MathSumPrecise,
     ErrorToString,
     Boolean,
     Number,

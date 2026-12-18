@@ -30,7 +30,8 @@ static auto decimal_integer(rstd::int64_t value) -> JsString {
     return JsString::from_slice(text);
 }
 
-static auto scaled_binary64(double value) -> JsBigInt {
+static auto scaled_binary64(double value, unsigned fractional_bits = 1075) -> JsBigInt {
+    rstd_assert(fractional_bits >= 1074);
     auto bits = f64(value).to_bits().to_primitive();
     auto encoded_exponent = unsigned((bits >> 52) & 0x7ff);
     auto significand = bits & 0x000fffffffffffffull;
@@ -40,7 +41,7 @@ static auto scaled_binary64(double value) -> JsBigInt {
         exponent = int(encoded_exponent) - 1075;
     }
     return JsBigInt::from_u64(significand)
-        .shift_left(JsBigInt::from_u64(unsigned(exponent + 1075)))
+        .shift_left(JsBigInt::from_u64(unsigned(exponent + int(fractional_bits))))
         .unwrap();
 }
 
@@ -141,6 +142,40 @@ export namespace vecjs::number {
 
 constexpr auto nan() -> double { return f64::NAN_.to_primitive(); }
 constexpr auto infinity() -> double { return f64::INFINITY_.to_primitive(); }
+
+class PreciseSum {
+    // Finite inputs are integers in units of 2^-1074. Round only after cancellation.
+    static constexpr unsigned fractional_bits = 1074;
+    JsBigInt sum_;
+    bool negative_zero_ = true;
+    bool positive_infinity_{};
+    bool negative_infinity_{};
+    bool nan_{};
+
+  public:
+    auto add(double value) -> void {
+        const auto number = f64(value);
+        if (number.is_nan()) {
+            nan_ = true;
+        } else if (number.is_infinite()) {
+            negative_infinity_ |= number.is_sign_negative();
+            positive_infinity_ |= !number.is_sign_negative();
+        } else if (!nan_ && !positive_infinity_ && !negative_infinity_) {
+            negative_zero_ &= value == 0 && number.is_sign_negative();
+            if (value != 0) {
+                auto magnitude = scaled_binary64(value, fractional_bits);
+                sum_ = value < 0 ? sum_.subtract(magnitude) : sum_.add(magnitude);
+            }
+        }
+    }
+    auto result() const -> double {
+        if (nan_ || (positive_infinity_ && negative_infinity_))
+            return nan();
+        if (positive_infinity_ || negative_infinity_)
+            return negative_infinity_ ? -infinity() : infinity();
+        return negative_zero_ ? -0.0 : sum_.to_double_scaled(fractional_bits);
+    }
+};
 
 auto ldexp(f64 value, i32 exponent) -> f64 {
     return f64(__builtin_ldexp(value.to_primitive(), exponent.to_primitive()));

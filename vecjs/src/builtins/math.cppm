@@ -3,6 +3,7 @@ module;
 
 export module vecjs:builtins.math;
 import :builtins.common;
+import :core.array.iterator.core;
 import :core.value.number;
 import rstd;
 using namespace rstd::prelude;
@@ -78,6 +79,7 @@ const MathMethod methods[] = {
     {NativeFunction::MathTan, "tan"_str, NumericBuiltin(unary_math<&f64::tan>)},
     {NativeFunction::MathTanh, "tanh"_str, NumericBuiltin(unary_math<&f64::tanh>)},
     {NativeFunction::MathRandom, "random"_str, 0},
+    {NativeFunction::MathSumPrecise, "sumPrecise"_str, 1},
 };
 } // namespace vecjs::builtins::math
 
@@ -116,7 +118,7 @@ class BinaryExpression {
 };
 
 inline auto handles(NativeFunction function) -> bool {
-    return function >= NativeFunction::MathAbs && function <= NativeFunction::MathRandom;
+    return function >= NativeFunction::MathAbs && function <= NativeFunction::MathSumPrecise;
 }
 inline auto numeric_builtin(NativeFunction function) -> Option<NumericBuiltin> {
     for (const auto &entry : methods)
@@ -161,6 +163,29 @@ auto invoke(Context &context, NativeFunction function, slice<Value> args, Span s
     -> Result<Completion, Diagnostic> {
     if (function == NativeFunction::MathRandom)
         return normal(Value::Number(context.random()));
+    if (function == NativeFunction::MathSumPrecise) {
+        auto acquired = rstd_try(iteration::get(context, argument(args, 0), span));
+        if (acquired.is_Abrupt())
+            return Ok(rstd::move(acquired.as_Abrupt().completion));
+        auto record = rstd::move(acquired.as_Iterator().record);
+        number::PreciseSum sum;
+        rstd::uint64_t count = 0;
+        for (;;) {
+            rstd_try(context.tick(span));
+            auto next = rstd_try(iteration::step_value(context, record, span));
+            if (next.abrupt())
+                return Ok(rstd::move(next));
+            if (next.value().is_none())
+                return normal(Value::Number(sum.result()));
+            if (++count == (rstd::uint64_t(1) << 53))
+                return iteration::close(context, record,
+                                        context.range_error("too many summands"_str), span);
+            if (!next.value()->is_Number())
+                return iteration::close(context, record,
+                                        context.type_error("expected a Number"_str), span);
+            sum.add(next.value()->as_Number().value);
+        }
+    }
     if (function == NativeFunction::MathMin || function == NativeFunction::MathMax) {
         bool minimum = function == NativeFunction::MathMin;
         auto result = minimum ? f64::INFINITY_ : f64::NEG_INFINITY;

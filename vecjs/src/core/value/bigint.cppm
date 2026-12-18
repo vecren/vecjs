@@ -362,11 +362,14 @@ class JsBigInt {
         modulus[bits / usize(32)] = rstd::uint32_t(1) << (bits.to_primitive() % 32);
         return Some(truncated->subtract(JsBigInt(rstd::move(modulus), false)));
     }
-    auto to_double() const -> double {
+    auto to_double() const -> double { return to_double_scaled(0); }
+    auto to_double_scaled(unsigned fractional_bits) const -> double {
+        // The least significant bit must be representable as a binary64 subnormal.
+        rstd_assert(fractional_bits <= 1074);
         if (is_zero())
             return 0;
         auto length = bit_length();
-        if (length > usize(1024))
+        if (length > usize(1024 + fractional_bits))
             return (negative_ ? f64::NEG_INFINITY : f64::INFINITY_).to_primitive();
         rstd::uint64_t significand = 0;
         auto retained = length < usize(53) ? length : usize(53);
@@ -374,23 +377,28 @@ class JsBigInt {
             --index;
             significand = (significand << 1) | bit_at(index);
         }
-        if (length <= usize(53))
-            return negative_ ? -static_cast<double>(significand) : static_cast<double>(significand);
-        auto discarded = length - usize(53);
-        bool sticky = false;
-        for (usize index{}; index < discarded - usize(1); ++index)
-            sticky |= bit_at(index);
-        if (bit_at(discarded - usize(1)) && (sticky || (significand & 1)))
-            ++significand;
-        auto exponent = length - usize(1);
-        if (significand == (rstd::uint64_t(1) << 53)) {
-            significand >>= 1;
-            ++exponent;
+        auto sign = rstd::uint64_t(negative_) << 63;
+        auto exponent = int(length.to_primitive()) - 1 - int(fractional_bits);
+        if (exponent < -1022)
+            return f64::from_bits(u64(sign | (significand << (1074 - fractional_bits))))
+                .to_primitive();
+        if (length <= usize(53)) {
+            significand <<= 53 - length.to_primitive();
+        } else {
+            auto discarded = length - usize(53);
+            bool sticky = false;
+            for (usize index{}; index < discarded - usize(1); ++index)
+                sticky |= bit_at(index);
+            if (bit_at(discarded - usize(1)) && (sticky || (significand & 1)))
+                ++significand;
+            if (significand == (rstd::uint64_t(1) << 53)) {
+                significand >>= 1;
+                ++exponent;
+            }
         }
-        if (exponent >= usize(1024))
+        if (exponent >= 1024)
             return (negative_ ? f64::NEG_INFINITY : f64::INFINITY_).to_primitive();
-        auto bits = (rstd::uint64_t(negative_) << 63) |
-                    (rstd::uint64_t(exponent.to_primitive() + 1023) << 52) |
+        auto bits = sign | (rstd::uint64_t(exponent + 1023) << 52) |
                     (significand & 0xfffffffffffffull);
         return f64::from_bits(u64(bits)).to_primitive();
     }
