@@ -130,8 +130,7 @@ auto fill(Context &context, Value view, slice<Root> values, Span span)
     -> Result<Completion, Diagnostic> {
     for (usize i{}; i < values.len(); ++i) {
         rstd_try(context.tick(span));
-        auto written = rstd_try(context.set(view, number::to_string(double(i.to_primitive())),
-                                            values[i].value(), span));
+        auto written = rstd_try(context.set_typed_array_element(view, i, values[i].value(), span));
         if (written.abrupt())
             return Ok(rstd::move(written));
     }
@@ -191,8 +190,8 @@ auto from_object(Context &context, Type type, Value source, ObjectId prototype, 
         if (value.abrupt())
             return Ok(rstd::move(value));
         auto item = heap.root(*value.value()).unwrap();
-        auto written = rstd_try(context.set(
-            view.value(), number::to_string(double(i.to_primitive())), item.value(), span));
+        auto written =
+            rstd_try(context.set_typed_array_element(view.value(), i, item.value(), span));
         if (written.abrupt())
             return Ok(rstd::move(written));
     }
@@ -352,8 +351,8 @@ auto fill_elements(Context &context, Value receiver, TypedArrayBounds bounds, sl
         end_index = available;
     for (double index = start_index; index < end_index; ++index) {
         rstd_try(context.tick(span));
-        auto written =
-            rstd_try(context.set(receiver, number::to_string(index), numeric.value(), span));
+        auto written = rstd_try(
+            context.set_typed_array_element(receiver, usize(index), numeric.value(), span));
         if (written.abrupt())
             return Ok(rstd::move(written));
     }
@@ -601,8 +600,62 @@ auto to_reversed(Context &context, Value receiver, usize length, Span span)
     return normal(target.value());
 }
 template <class Context>
-auto sort_elements(Context &context, Value receiver, usize length, Value comparator, bool copied,
-                   Span span) -> Result<Completion, Diagnostic> {
+auto sort_numeric(Context &context, const TypedArrayBounds &source, Value target, Span span)
+    -> Result<Completion, Diagnostic> {
+    auto &heap = context.heap();
+    const auto output = heap.typed_array_bounds(target.as_Object().id).unwrap().unwrap();
+    const auto width = binary_numeric::size(source.type);
+    // Snapshot the original range before sorting, including for growable shared buffers.
+    Vec<rstd::uint64_t> items;
+    if (items.try_reserve_exact(source.length).is_err())
+        return Ok(context.range_error("TypedArray sort allocation failed"_str));
+    for (usize i{}; i < source.length; ++i) {
+        rstd_try(context.tick(span));
+        auto offset = source.byte_offset + i * usize(width);
+        items.push(
+            heap.read_array_buffer_bits(source.buffer, offset, width, true).unwrap().unwrap());
+    }
+    if (source.length > usize(1)) {
+        Vec<rstd::uint64_t> other;
+        if (other.try_reserve_exact(source.length).is_err())
+            return Ok(context.range_error("TypedArray sort allocation failed"_str));
+        other.resize(source.length, rstd::uint64_t(0));
+        for (unsigned pass = 0; pass < width; ++pass) {
+            auto digit = [&](rstd::uint64_t bits) {
+                return (binary_numeric::sort_key(source.type, bits) >> (8 * pass)) & 255;
+            };
+            usize positions[256]{};
+            for (auto bits : items) {
+                rstd_try(context.tick(span));
+                ++positions[digit(bits)];
+            }
+            usize cursor{};
+            for (auto &count : positions) {
+                auto next = cursor + count;
+                count = cursor;
+                cursor = next;
+            }
+            for (auto bits : items) {
+                rstd_try(context.tick(span));
+                other[positions[digit(bits)]++] = bits;
+            }
+            auto previous = rstd::move(items);
+            items = rstd::move(other);
+            other = rstd::move(previous);
+        }
+    }
+    for (usize i{}; i < source.length; ++i) {
+        rstd_try(context.tick(span));
+        auto offset = output.byte_offset + i * usize(width);
+        if (!heap.write_array_buffer_bits(output.buffer, offset, width, true, items[i]).unwrap())
+            return Ok(context.type_error("TypedArray is not writable"_str));
+    }
+    return normal(target);
+}
+template <class Context>
+auto sort_elements(Context &context, Value receiver, TypedArrayBounds bounds, Value comparator,
+                   bool copied, Span span) -> Result<Completion, Diagnostic> {
+    auto length = bounds.length;
     auto &heap = context.heap();
     auto source = heap.root(receiver).unwrap();
     auto function = heap.root(comparator).unwrap();
@@ -613,6 +666,8 @@ auto sort_elements(Context &context, Value receiver, usize length, Value compara
             return Ok(rstd::move(made));
         target = heap.root(*made.value()).unwrap();
     }
+    if (comparator.is_Undefined())
+        return sort_numeric(context, bounds, target.value(), span);
     auto sorted = rstd_try(array_sort::indexed_properties(
         context, source.value(), double(length.to_primitive()), function.value(),
         array_sort::Holes::ReadThrough, array_sort::Comparison::TypedArray, span));
@@ -621,8 +676,8 @@ auto sort_elements(Context &context, Value receiver, usize length, Value compara
     usize index{};
     for (const auto &item : sorted.as_Values().items) {
         rstd_try(context.tick(span));
-        auto written = rstd_try(context.set(
-            target.value(), number::to_string(double(index.to_primitive())), item.value(), span));
+        auto written =
+            rstd_try(context.set_typed_array_element(target.value(), index, item.value(), span));
         if (written.abrupt())
             return Ok(rstd::move(written));
         ++index;
@@ -1031,7 +1086,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
             return with_element(context, object.value(), bounds, args, span);
         if (function == NativeFunction::TypedArraySort ||
             function == NativeFunction::TypedArrayToSorted)
-            return sort_elements(context, object.value(), bounds.length, argument(args, 0),
+            return sort_elements(context, object.value(), bounds, argument(args, 0),
                                  function == NativeFunction::TypedArrayToSorted, span);
         auto callback = heap.root(argument(args, 0)).unwrap();
         auto this_arg = heap.root(argument(args, 1)).unwrap();

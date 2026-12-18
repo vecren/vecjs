@@ -126,6 +126,10 @@ auto step(Context &context, Record &record, Span span) -> Result<Completion, Dia
 }
 template <class Context>
 auto step_value(Context &context, Record &record, Span span) -> Result<Completion, Diagnostic> {
+    if constexpr (requires { context.try_step_array_values(record); }) {
+        if (auto value = context.try_step_array_values(record); value.is_some())
+            return Ok(Completion::normal(rstd::move(*value)));
+    }
     auto result = rstd_try(step(context, record, span));
     if (result.abrupt() || result.value().is_none())
         return Ok(rstd::move(result));

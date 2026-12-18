@@ -29,27 +29,54 @@ struct PrivateElement {
 class ClassFieldName {
     RSTD_ENUM(ClassFieldName, (Public, (PropertyKey key;)), (Private, (PrivateName name;)))
 };
+struct Decorator {
+    Value function, receiver;
+};
+struct Decoration {
+    Value value, setter;
+    Vec<Value> initializers;
+    Vec<Value> extra;
+    template <class V> void trace(V &visit) const {
+        visit(value);
+        visit(setter);
+        for (const auto &fn : initializers)
+            visit(fn);
+        for (const auto &fn : extra)
+            visit(fn);
+    }
+};
 struct ClassFieldDefinition {
     ClassFieldName name;
     Option<Value> initializer;
+    Vec<Value> transforms;
+    Vec<Value> extra;
     template <class V> void trace(V &value) const {
         if (name.is_Public())
             value(name.as_Public().key.value());
         if (initializer.is_some())
             value(*initializer);
+        for (const auto &fn : transforms)
+            value(fn);
+        for (const auto &fn : extra)
+            value(fn);
     }
 };
 class ClassInstanceElements {
     struct Data {
         Vec<ClassFieldDefinition> fields;
         Vec<PrivateElement> methods;
+        Vec<Value> early;
     };
     Rc<Data> data_;
 
   public:
-    ClassInstanceElements(Vec<ClassFieldDefinition> fields, Vec<PrivateElement> methods)
-        : data_(make_rc<Data>(Data{rstd::move(fields), rstd::move(methods)})) {}
+    ClassInstanceElements(Vec<ClassFieldDefinition> fields, Vec<PrivateElement> methods,
+                          Vec<Value> early = {})
+        : data_(make_rc<Data>(Data{rstd::move(fields), rstd::move(methods), rstd::move(early)})) {}
+    auto initializers() const -> slice<Value> { return data_->early.as_slice(); }
     template <class V> void trace(V &value) const {
+        for (const auto &fn : data_->early)
+            value(fn);
         for (const auto &field : data_->fields)
             field.trace(value);
         for (const auto &method : data_->methods)

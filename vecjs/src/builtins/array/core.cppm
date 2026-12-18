@@ -67,6 +67,9 @@ auto species_create(Context &context, Value original, double length, Span span)
 template <class Context>
 auto element(Context &context, Value target, double index, Value value, Span span)
     -> Result<Completion, Diagnostic> {
+    if (context.heap().try_store_array_element(target.as_Object().id, index, value,
+                                               ~rstd::uint64_t(0)))
+        return normal(target);
     auto retained = context.heap().root(value).unwrap();
     PropertyDescriptor desc;
     desc.value = Some(retained.value());

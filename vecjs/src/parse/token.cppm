@@ -67,6 +67,7 @@ enum class Punctuator {
     NullishAssign,
     Arrow,
     OptionalChain,
+    At,
 };
 
 class TokenData {

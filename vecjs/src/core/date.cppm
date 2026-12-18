@@ -355,21 +355,32 @@ inline auto parse_iso(const JsString &input) -> double {
         return f64::NAN_.to_primitive();
     auto year = rstd::int64_t(negative ? -rstd::int64_t(digits) : rstd::int64_t(digits));
     unsigned month = 1, day = 1, hour = 0, minute = 0, second = 0, millisecond = 0;
+    bool short_field = false;
+    auto field = [&](unsigned &value) {
+        if (!cursor.digits(1, value))
+            return false;
+        unsigned tail{};
+        if (cursor.digits(1, tail))
+            value = value * 10 + tail;
+        else
+            short_field = true;
+        return true;
+    };
     if (cursor.take('-')) {
-        if (!cursor.digits(2, month) || month < 1 || month > 12)
+        if (!field(month) || month < 1 || month > 12)
             return f64::NAN_.to_primitive();
         if (cursor.take('-')) {
-            if (!cursor.digits(2, day) || day < 1 || day > 31)
+            if (!field(day) || day < 1 || day > 31)
                 return f64::NAN_.to_primitive();
         }
     }
     rstd::int64_t offset_minutes = 0;
-    if (cursor.take('T')) {
-        if (!cursor.digits(2, hour) || !cursor.take(':') || !cursor.digits(2, minute) ||
-            hour > 24 || minute > 59)
+    const bool legacy = cursor.take(' ');
+    if (legacy || cursor.take('T')) {
+        if (!field(hour) || !cursor.take(':') || !field(minute) || hour > 24 || minute > 59)
             return f64::NAN_.to_primitive();
         if (cursor.take(':')) {
-            if (!cursor.digits(2, second) || second > 59)
+            if (!field(second) || second > 59)
                 return f64::NAN_.to_primitive();
             if (cursor.take('.')) {
                 if (!cursor.digits(3, millisecond))
@@ -383,14 +394,18 @@ inline auto parse_iso(const JsString &input) -> double {
             bool behind = !ahead && cursor.take('-');
             if (ahead || behind) {
                 unsigned offset_hour = 0, offset_minute = 0;
-                if (!cursor.digits(2, offset_hour) || !cursor.take(':') ||
-                    !cursor.digits(2, offset_minute) || offset_hour > 23 || offset_minute > 59)
+                if (!cursor.digits(2, offset_hour) || offset_hour > 23)
                     return f64::NAN_.to_primitive();
+                if (!legacy || !cursor.at_end()) {
+                    if ((!cursor.take(':') && !legacy) || !cursor.digits(2, offset_minute) ||
+                        offset_minute > 59)
+                        return f64::NAN_.to_primitive();
+                }
                 offset_minutes = rstd::int64_t(offset_hour * 60 + offset_minute) * (ahead ? 1 : -1);
             }
         }
     }
-    if (!cursor.at_end())
+    if (!cursor.at_end() || (short_field && !legacy))
         return f64::NAN_.to_primitive();
     return parsed_time(year, month, day, hour, minute, second, millisecond, offset_minutes);
 }

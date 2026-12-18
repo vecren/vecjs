@@ -2252,7 +2252,7 @@ class Heap {
         }
     }
     auto initialize_instance_elements(ObjectId id, Vec<ClassFieldDefinition> fields,
-                                      Vec<PrivateElement> methods = {})
+                                      Vec<PrivateElement> methods = {}, Vec<Value> early = {})
         -> Result<rstd::empty, HeapError> {
         auto object = rstd_try(storage_.get()->resolve(id));
         const auto *function = object->function();
@@ -2261,9 +2261,19 @@ class Heap {
             return Err(HeapError::NotCallable);
         if (object->instance_elements.is_some())
             return Err(HeapError::FieldsAlreadyInitialized);
-        for (const auto &field : fields)
+        for (const auto &fn : early)
+            if (!rstd_try(is_callable(fn)))
+                return Err(HeapError::NotCallable);
+        for (const auto &field : fields) {
             if (field.initializer.is_some() && !rstd_try(is_callable(*field.initializer)))
                 return Err(HeapError::NotCallable);
+            for (const auto &fn : field.transforms)
+                if (!rstd_try(is_callable(fn)))
+                    return Err(HeapError::NotCallable);
+            for (const auto &fn : field.extra)
+                if (!rstd_try(is_callable(fn)))
+                    return Err(HeapError::NotCallable);
+        }
         for (usize i{}; i < methods.len(); ++i) {
             if (methods[i].data.is_Field())
                 return Err(HeapError::NotCallable);
@@ -2273,7 +2283,7 @@ class Heap {
                     return Err(HeapError::DuplicatePrivateElement);
         }
         object->instance_elements =
-            Some(ClassInstanceElements(rstd::move(fields), rstd::move(methods)));
+            Some(ClassInstanceElements(rstd::move(fields), rstd::move(methods), rstd::move(early)));
         return Ok(rstd::empty{});
     }
     auto instance_elements(ObjectId id) const -> Result<Option<ClassInstanceElements>, HeapError> {
@@ -4526,6 +4536,33 @@ class Heap {
                                 rstd::move(input), global, unicode}});
         return Ok(rstd::move(root));
     }
+    auto try_step_array_values(const Value &receiver, const Value &next, RealmId realm)
+        -> Option<Value> {
+        if (!receiver.is_Object() || !next.is_Object())
+            return None();
+        auto method = storage_->resolve(next.as_Object().id);
+        auto object = storage_.get()->resolve(receiver.as_Object().id);
+        if (method.is_err() || object.is_err() || !object.unwrap()->data.is_Iterator())
+            return None();
+        const auto *fn = method.unwrap()->function();
+        if (!fn || !fn->is_Native() ||
+            fn->as_Native().function != NativeFunction::ArrayIteratorNext)
+            return None();
+        auto created_in = fn->creation_realm();
+        if (created_in.is_some() && *created_in != realm)
+            return None();
+        auto &iterator = object.unwrap()->data.as_Iterator().value;
+        auto &state = iterator.snapshot;
+        if (iterator.status != NativeIteratorStatus::Suspended ||
+            state.kind != NativeIteratorKind::ArrayValues || !state.source.is_Object())
+            return None();
+        auto *item =
+            borrow_dense_array_element(state.source.as_Object().id, double(state.position));
+        if (!item)
+            return None();
+        ++state.position;
+        return Some(Value(*item));
+    }
     auto resume_iterator(ObjectId id, bool string_iterator)
         -> Result<Option<NativeIteratorSnapshot>, HeapError> {
         auto &data = rstd_try(storage_.get()->resolve(id))->data;
@@ -5175,22 +5212,34 @@ class Heap {
                                        : None<TypedArraySnapshot>());
     }
     auto typed_array_bounds(ObjectId id) const -> Result<Option<TypedArrayBounds>, HeapError> {
-        auto view = rstd_try(typed_array_snapshot(id));
-        if (view.is_none())
+        const auto &data = rstd_try(storage_->resolve(id))->data;
+        if (!data.is_TypedArray())
             return Ok(None<TypedArrayBounds>());
-        auto source = rstd_try(buffer_snapshot(view->buffer));
-        if (source.is_none())
+        const auto &view = data.as_TypedArray().value;
+        const auto &source = rstd_try(storage_->resolve(view.buffer))->data;
+        auto result = TypedArrayBounds{view.buffer, view.type, view.byte_offset, usize(), true};
+        usize length{};
+        if (source.is_SharedArrayBuffer()) {
+            // Shared buffers never shrink. A fixed view stays valid after construction.
+            if (view.length.is_some())
+                return Ok(Some(TypedArrayBounds{view.buffer, view.type, view.byte_offset,
+                                                *view.length, false}));
+            length = source.as_SharedArrayBuffer().value.snapshot().byte_length;
+        } else if (source.is_ArrayBuffer()) {
+            const auto &buffer = source.as_ArrayBuffer().value;
+            if (buffer.detached())
+                return Ok(Some(result));
+            length = buffer.byte_length();
+        } else
             return Err(HeapError::InvalidTypedArray);
-        auto invalid = TypedArrayBounds{view->buffer, view->type, view->byte_offset, usize(), true};
-        if (source->detached || view->byte_offset > source->byte_length)
-            return Ok(Some(invalid));
-        auto available = source->byte_length - view->byte_offset;
-        auto width = binary_numeric::size(view->type);
-        if (view->length.is_some() && *view->length > available / usize(width))
-            return Ok(Some(invalid));
-        return Ok(Some(TypedArrayBounds{
-            view->buffer, view->type, view->byte_offset,
-            view->length.is_some() ? *view->length : available / usize(width), false}));
+        if (view.byte_offset > length)
+            return Ok(Some(result));
+        auto available = (length - view.byte_offset) / usize(binary_numeric::size(view.type));
+        if (view.length.is_some() && *view.length > available)
+            return Ok(Some(result));
+        result.length = view.length.is_some() ? *view.length : available;
+        result.out_of_bounds = false;
+        return Ok(Some(result));
     }
     auto typed_array_numeric_index(ObjectId id, const PropertyKey &key) const
         -> Result<Option<double>, HeapError> {
@@ -5235,25 +5284,34 @@ class Heap {
         }
         return Ok(Some(rstd::move(result)));
     }
+
+  private:
+    static auto integer_index(double numeric) -> Option<usize> {
+        if (!(numeric >= 0 && numeric < double(usize::MAX.to_primitive())) ||
+            f64(numeric).is_sign_negative() || f64(numeric).trunc().to_primitive() != numeric)
+            return None();
+        return Some(usize(static_cast<rstd::size_t>(numeric)));
+    }
+
+  public:
     auto typed_array_integer_index(ObjectId id, double numeric) const
         -> Result<Option<usize>, HeapError> {
         auto bounds = rstd_try(typed_array_bounds(id));
         if (bounds.is_none())
             return Err(HeapError::InvalidTypedArray);
-        if (bounds->out_of_bounds || !f64(numeric).is_finite() || numeric < 0 ||
-            f64(numeric).is_sign_negative() || f64(numeric).trunc().to_primitive() != numeric ||
-            numeric >= double(bounds->length.to_primitive()))
+        auto index = integer_index(numeric);
+        if (bounds->out_of_bounds || index.is_none() || *index >= bounds->length)
             return Ok(None<usize>());
-        return Ok(Some(usize(static_cast<rstd::size_t>(numeric))));
+        return Ok(rstd::move(index));
     }
     auto read_typed_array_index(ObjectId id, double numeric) const
         -> Result<Option<Value>, HeapError> {
-        auto index = rstd_try(typed_array_integer_index(id, numeric));
+        auto index = integer_index(numeric);
         return index.is_some() ? read_typed_array_element(id, *index) : Ok(None<Value>());
     }
     auto write_typed_array_index(ObjectId id, double numeric, const Value &value)
         -> Result<bool, HeapError> {
-        auto index = rstd_try(typed_array_integer_index(id, numeric));
+        auto index = integer_index(numeric);
         return index.is_some() ? write_typed_array_element(id, *index, value) : Ok(false);
     }
     auto read_typed_array_element(ObjectId id, usize index) const

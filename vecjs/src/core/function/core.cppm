@@ -205,6 +205,8 @@ enum class NativeFunction {
     GeneratorReturn,
     GeneratorThrow,
     ThrowTypeError,
+    LegacyCaller,
+    LegacyArguments,
     AbstractModuleSource,
     ModuleSourceTag,
     Call,

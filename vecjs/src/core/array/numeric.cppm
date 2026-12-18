@@ -139,6 +139,29 @@ inline auto encode(ElementType type, const Value &value) -> rstd::uint64_t {
     }
     rstd::unreachable();
 }
+inline auto sort_key(ElementType type, rstd::uint64_t bits) -> rstd::uint64_t {
+    const auto sign = rstd::uint64_t(1) << (size(type) * 8 - 1);
+    switch (type) {
+    case ElementType::Int8:
+    case ElementType::Int16:
+    case ElementType::Int32:
+    case ElementType::BigInt64:
+        return bits ^ sign;
+    case ElementType::Float16:
+    case ElementType::Float32:
+    case ElementType::Float64: {
+        // Collapse all NaN keys but keep their payloads and order in the source list.
+        const auto infinity = type == ElementType::Float16   ? 0x7c00ull
+                              : type == ElementType::Float32 ? 0x7f800000ull
+                                                             : 0x7ff0000000000000ull;
+        if ((bits & ~sign) > infinity)
+            return ~rstd::uint64_t(0);
+        return bits & sign ? ~bits : bits ^ sign;
+    }
+    default:
+        return bits;
+    }
+}
 inline auto decode(ElementType type, rstd::uint64_t bits) -> Value {
     switch (type) {
     case ElementType::Int8:

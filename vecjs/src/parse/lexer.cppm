@@ -104,7 +104,8 @@ class Lexer {
                 continue;
             }
             bool hashbang = cursor_.position() == usize() && peek() == '#' && peek(1) == '!';
-            const bool html = !module_ &&
+            const bool html =
+                !module_ &&
                 ((peek() == '<' && peek(1) == '!' && peek(2) == '-' && peek(3) == '-') ||
                  ((first || newline) && peek() == '-' && peek(1) == '-' && peek(2) == '>'));
             if ((peek() == '/' && peek(1) == '/') || hashbang || html) {
@@ -627,6 +628,7 @@ struct PunctuatorTable {
         {"["_str, Punctuator::LeftBracket},
         {"]"_str, Punctuator::RightBracket},
         {"."_str, Punctuator::Dot},
+        {"@"_str, Punctuator::At},
         {";"_str, Punctuator::Semicolon},
         {","_str, Punctuator::Comma},
         {"<"_str, Punctuator::Less},

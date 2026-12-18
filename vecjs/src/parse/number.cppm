@@ -88,7 +88,7 @@ auto numeric_literal(const JsString &input) -> NumericLiteral {
     }
     return {begin, end, 10};
 }
-auto from_string(const JsString &input) -> double {
+static auto parse_number_string(const JsString &input) -> double {
     auto [begin, end, radix] = numeric_literal(input);
     if (begin == end)
         return radix == 10 ? 0 : nan();
@@ -107,6 +107,19 @@ auto from_string(const JsString &input) -> double {
     if (decimal_prefix(input, begin) != end)
         return nan();
     return decimal_value(decimal_text(input, begin, end));
+}
+auto from_string(const JsString &input) -> double {
+    // Keep one expensive conversion per thread without pinning arbitrarily large strings.
+    if (input.length() <= usize(15) || input.length() > usize(256))
+        return parse_number_string(input);
+    struct Conversion {
+        JsString text;
+        double value{};
+    };
+    static thread_local Conversion last;
+    if (last.text != input)
+        last = Conversion{input, parse_number_string(input)};
+    return last.value;
 }
 auto mathematical_value(const JsString &input) -> String {
     auto [begin, end, radix] = numeric_literal(input);

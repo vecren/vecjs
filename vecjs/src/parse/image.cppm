@@ -12,7 +12,7 @@ namespace vecjs::script_image {
 constexpr unsigned magic = 0x43534a56; // VJSC
 constexpr unsigned version = 1;
 // Bump when table layouts, tags, scope numbering or execution semantics change.
-constexpr unsigned semantics = 3;
+constexpr unsigned semantics = 4;
 
 template <class T> struct Fields;
 template <auto... Pointer> struct Members {
@@ -119,11 +119,13 @@ VECJS_SCRIPT_FIELDS(FunctionInfo, &T::span, &T::name, &T::parameters, &T::scope,
                     &T::body_expression_begin, &T::body_expression_end, &T::block_binding)
 VECJS_SCRIPT_FIELDS(ClassElementName::Public_payload, &T::expression)
 VECJS_SCRIPT_FIELDS(ClassElementName::Private_payload, &T::name)
-VECJS_SCRIPT_FIELDS(ClassElement::Method_payload, &T::key, &T::function, &T::static_)
-VECJS_SCRIPT_FIELDS(ClassElement::Field_payload, &T::key, &T::initializer, &T::static_)
+VECJS_SCRIPT_FIELDS(ClassElement::Method_payload, &T::key, &T::function, &T::static_,
+                    &T::decorators)
+VECJS_SCRIPT_FIELDS(ClassElement::Field_payload, &T::key, &T::initializer, &T::static_,
+                    &T::accessor, &T::decorators)
 VECJS_SCRIPT_FIELDS(ClassElement::StaticBlock_payload, &T::function)
 VECJS_SCRIPT_FIELDS(ClassInfo, &T::span, &T::name, &T::heritage, &T::constructor, &T::elements,
-                    &T::private_names)
+                    &T::private_names, &T::decorators)
 #undef VECJS_SCRIPT_FIELDS
 
 template <class T> struct Container;
@@ -143,7 +145,7 @@ constexpr auto last(BlockBinding) { return BlockBinding::Script; }
 constexpr auto last(FunctionKind) { return FunctionKind::StaticBlock; }
 constexpr auto last(ObjectEntryKind) { return ObjectEntryKind::CoverInitialized; }
 constexpr auto last(RelationalOperator) { return RelationalOperator::InstanceOf; }
-constexpr auto last(Punctuator) { return Punctuator::OptionalChain; }
+constexpr auto last(Punctuator) { return Punctuator::At; }
 
 struct Sizes {
     usize expressions, patterns, statements, scopes, functions, classes, requests;

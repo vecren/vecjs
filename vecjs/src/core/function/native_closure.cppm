@@ -2,6 +2,7 @@ module;
 #include <rstd/enum.hpp>
 export module vecjs:core.function.native_closure;
 export import :core.promise;
+export import :execution.interpreter.elements;
 export import :core.array.iterator.record;
 import rstd;
 using rstd::rc::Rc;
@@ -38,8 +39,15 @@ struct ArrayFromAsyncState {
     }
     template <class Visit, class Env> void trace(Visit &visit, Env &) const { trace(visit); }
 };
+struct DecoratorInitializers {
+    Vec<Value> items;
+    bool closed{};
+};
+enum class ClassAccess { Has, Get, Set, Getter, Setter };
 class NativeClosure {
     RSTD_ENUM(NativeClosure, (ProxyRevoke, (Rc<ProxyRevocation> state;)),
+              (AddInitializer, (Rc<DecoratorInitializers> state;)),
+              (ClassMember, (ClassFieldName key; ClassAccess operation;)),
               (DisposeResume, (Value stack; PromiseCapability cap; bool reject;)), (DisposeIgnore),
               (ShadowCall, (Value target;)), (ShadowImport, (JsString name; bool reject;)),
               (ArrayFromAsync, (Rc<ArrayFromAsyncState> state; bool reject;)),
@@ -82,7 +90,13 @@ class NativeClosure {
         }
     }
     template <class Visit> void trace(Visit &visit) const {
-        if (is_ProxyRevoke())
+        if (is_ClassMember()) {
+            if (as_ClassMember().key.is_Public())
+                visit(as_ClassMember().key.as_Public().key.value());
+        } else if (is_AddInitializer()) {
+            for (const auto &fn : as_AddInitializer().state->items)
+                visit(fn);
+        } else if (is_ProxyRevoke())
             visit(as_ProxyRevoke().state->proxy);
         else if (is_ShadowCall())
             visit(as_ShadowCall().target);

@@ -308,9 +308,20 @@ class ClassElementName {
     RSTD_ENUM(ClassElementName, (Public, (ExpressionId expression;)), (Private, (JsString name;)))
 };
 class ClassElement {
-    RSTD_ENUM(ClassElement, (Method, (ClassElementName key; FunctionId function; bool static_;)),
-              (Field, (ClassElementName key; Option<FunctionId> initializer; bool static_;)),
+    RSTD_ENUM(ClassElement,
+              (Method, (ClassElementName key; FunctionId function; bool static_;
+                        Vec<ExpressionId> decorators;)),
+              (Field, (ClassElementName key; Option<FunctionId> initializer; bool static_;
+                       bool accessor; Vec<ExpressionId> decorators;)),
               (StaticBlock, (FunctionId function;)))
+  public:
+    auto decorators() const -> slice<ExpressionId> {
+        if (is_Method())
+            return as_Method().decorators.as_slice();
+        if (is_Field())
+            return as_Field().decorators.as_slice();
+        return {};
+    }
 };
 struct ClassInfo {
     Span span;
@@ -319,6 +330,7 @@ struct ClassInfo {
     FunctionId constructor;
     Vec<ClassElement> elements;
     Vec<JsString> private_names;
+    Vec<ExpressionId> decorators;
 };
 
 class Script {

@@ -82,12 +82,17 @@ inline auto escaped_source(const JsString &source) -> JsString {
         return text("(?:)"_str);
     Vec<u16> result;
     unsigned backslashes{};
+    bool in_class = false;
     for (auto unit : source.units()) {
         unsigned cp = unit.to_primitive();
-        if (cp == '/' && !(backslashes & 1))
+        bool escaped = (backslashes & 1) != 0;
+        if (!escaped && (cp == '[' || cp == ']'))
+            in_class = cp == '[';
+        if (cp == '/' && !escaped && !in_class)
             result.push(u16('\\'));
         if (cp == '\n' || cp == '\r' || cp == 0x2028 || cp == 0x2029) {
-            result.push(u16('\\'));
+            if (!escaped)
+                result.push(u16('\\'));
             if (cp == '\n' || cp == '\r')
                 result.push(u16(cp == '\n' ? 'n' : 'r'));
             else {

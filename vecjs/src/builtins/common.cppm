@@ -275,22 +275,22 @@ auto get_substitution(Context &context, const JsString &matched, const JsString 
                       usize position, slice<Option<JsString>> captures, Value named_captures,
                       const JsString &replacement, Span span) -> Result<Completion, Diagnostic> {
     auto named_root = context.heap().root(named_captures).unwrap();
-    Vec<u16> output;
-    auto append = [&](const JsString &part) {
-        for (auto unit : part.units())
-            output.push(u16(unit.to_primitive()));
-    };
+    Vec<JsString> parts;
+    usize literal{};
+    auto append = [&](JsString part) { parts.push(rstd::move(part)); };
     auto units = replacement.units();
     for (usize index{}; index < units.len(); ++index) {
         unsigned current = units[index].to_primitive();
-        if (current != '$' || index + usize(1) == units.len()) {
-            output.push(u16(units[index].to_primitive()));
+        if (current != '$' || index + usize(1) == units.len())
             continue;
-        }
+        if (index != literal)
+            append(replacement.substring(literal, index));
+        literal = index;
         unsigned next = units[index + usize(1)].to_primitive();
         if (next == '$') {
-            output.push(u16('$'));
+            ++literal;
             ++index;
+            continue;
         } else if (next == '&') {
             append(matched);
             ++index;
@@ -323,16 +323,14 @@ auto get_substitution(Context &context, const JsString &matched, const JsString 
                     append(*capture);
                 index += usize(digits);
             } else {
-                output.push(u16('$'));
+                continue;
             }
         } else if (next == '<' && !named_root.value().is_Undefined()) {
             auto end = index + usize(2);
             while (end < units.len() && units[end].to_primitive() != '>')
                 ++end;
-            if (end == units.len()) {
-                output.push(u16('$'));
+            if (end == units.len())
                 continue;
-            }
             auto name = replacement.substring(index + usize(2), end);
             auto capture = rstd_try(context.get(named_root.value(), name, span));
             if (capture.abrupt())
@@ -346,9 +344,24 @@ auto get_substitution(Context &context, const JsString &matched, const JsString 
             }
             index = end;
         } else {
-            output.push(u16('$'));
+            continue;
         }
+        literal = index + usize(1);
     }
+    if (literal < units.len())
+        append(replacement.substring(literal, units.len()));
+    // Resolve each observable capture once, then allocate the final UTF-16 buffer once.
+    usize length{};
+    for (const auto &part : parts) {
+        if (part.length() > usize::MAX - length)
+            return Ok(context.range_error("invalid string length"_str));
+        length += part.length();
+    }
+    Vec<u16> output;
+    if (output.try_reserve_exact(length).is_err())
+        return Ok(context.range_error("invalid string length"_str));
+    for (const auto &part : parts)
+        output.extend_from_slice(part.units());
     return normal(Value::String(JsString::from_units(rstd::move(output))));
 }
 } // namespace vecjs::builtins

@@ -1811,9 +1811,9 @@ class Frame {
                         pc_ += usize(offset);
                         break;
                     }
-                } else if (const auto *value = context.borrow_array_element(object, index);
-                           value && context.try_charge_instructions(offset, 1)) {
-                    output() = *value;
+                } else if (context.try_load_array_element(object, index, offset, [&](auto &&value) {
+                               output() = rstd::forward<decltype(value)>(value);
+                           })) {
                     ++stack_top_;
                     if (access.op == Op::LoadPropertyForCall)
                         push(*base);

@@ -966,11 +966,13 @@ auto verify(const Source &source, slice<Instruction> instructions, slice<Value> 
         auto reach = [&](usize target) -> Result<rstd::empty, Diagnostic> {
             if (target >= instructions.len())
                 return Err(invalid(source, instruction.span, "bytecode falls through"_str));
-            if (!catches.is_empty() && catches[target])
-                return Err(
-                    invalid(source, instruction.span, "normal edge enters bytecode handler"_str));
             const auto *from_cleanup = table.cleanup(pc);
             const auto *to_cleanup = table.cleanup(target);
+            // A loop at the start of a finally body may jump back within that same cleanup.
+            if (!catches.is_empty() && catches[target] &&
+                !(to_cleanup && to_cleanup->target == target && to_cleanup->in_finally(pc)))
+                return Err(
+                    invalid(source, instruction.span, "normal edge enters bytecode handler"_str));
             if (instruction.op == Op::Leave) {
                 if (to_cleanup && !to_cleanup->in_finally(pc))
                     return Err(

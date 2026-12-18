@@ -46,6 +46,8 @@ class RealmRecord {
     Root object_prototype_;
     Root function_prototype_;
     Root throw_type_error_;
+    Root legacy_caller_;
+    Root legacy_arguments_;
     Option<Root> abstract_module_source_;
     Option<Root> module_source_prototype_;
     Root array_prototype_;
@@ -144,6 +146,8 @@ class RealmRecord {
   public:
     auto object_prototype() const -> const Root & { return object_prototype_; }
     auto function_prototype() const -> const Root & { return function_prototype_; }
+    auto legacy_caller() const -> const Root & { return legacy_caller_; }
+    auto legacy_arguments() const -> const Root & { return legacy_arguments_; }
     auto throw_type_error() const -> const Root & { return throw_type_error_; }
     auto array_prototype() const -> const Root & { return array_prototype_; }
     auto array_constructor() const -> const Root & { return array_constructor_; }
@@ -705,6 +709,8 @@ class RealmRecord {
                                                   NativeClosure::Empty(), Some(identity())),
                                  Some(id(function_prototype_)))
                   .unwrap()),
+          legacy_caller_(make_builtin(NativeFunction::LegacyCaller, "get caller"_str, 0)),
+          legacy_arguments_(make_builtin(NativeFunction::LegacyArguments, "get arguments"_str, 0)),
           array_prototype_(heap_.make_array(0, Some(id(object_prototype_))).unwrap()),
           array_constructor_(make_builtin(NativeFunction::Array, "Array"_str, 1)),
           array_buffer_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),

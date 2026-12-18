@@ -202,7 +202,8 @@ class Parser {
         while (script_.expression(id).data.is_Parenthesized())
             id = script_.expression(id).data.as_Parenthesized().inner;
         const auto &data = script_.expression(id).data;
-        if (data.is_Member() && !script_.expression(data.as_Member().key).data.is_InvalidAssignment())
+        if (data.is_Member() &&
+            !script_.expression(data.as_Member().key).data.is_InvalidAssignment())
             return Ok(ExpressionId(original));
         if (data.is_SuperProperty() || data.is_PrivateMember())
             return Ok(ExpressionId(original));
@@ -1020,6 +1021,44 @@ class Parser {
         return Ok(
             add(begin, ExpressionData::Template(rstd::move(parts), rstd::move(substitutions))));
     }
+    auto dotted_member(usize begin, ExpressionId value) -> Result<ExpressionId, Diagnostic> {
+        rstd_try(advance(LexicalGoal::Div));
+        if (current_.data.is_PrivateIdentifier()) {
+            auto name = rstd_try(private_reference());
+            return Ok(add(begin, ExpressionData::PrivateMember(value, rstd::move(name))));
+        }
+        if (!current_.data.is_Identifier())
+            return Err(error("expected property name"_str));
+        auto key_begin = current_.span.begin;
+        auto key = Value::String(current_.data.as_Identifier().value);
+        rstd_try(advance(LexicalGoal::Div));
+        auto key_id = add(key_begin, ExpressionData::Literal(rstd::move(key)));
+        return Ok(add(begin, ExpressionData::Member(value, key_id)));
+    }
+    auto decorator_list() -> Result<Vec<ExpressionId>, Diagnostic> {
+        Vec<ExpressionId> result;
+        while (is(Punctuator::At)) {
+            rstd_try(advance(LexicalGoal::RegExp));
+            if (is(Punctuator::LeftParen)) {
+                result.push(rstd_try(parenthesized(false)));
+                continue;
+            }
+            if (!current_.data.is_Identifier())
+                return Err(error("expected decorator name"_str));
+            auto begin = current_.span.begin;
+            auto value = rstd_try(primary(false));
+            if (!script_.expression(value).data.is_Identifier())
+                return Err(error("invalid decorator name"_str));
+            while (is(Punctuator::Dot))
+                value = rstd_try(dotted_member(begin, value));
+            if (is(Punctuator::LeftParen)) {
+                auto args = rstd_try(arguments());
+                value = add(begin, ExpressionData::Call(value, rstd::move(args)));
+            }
+            result.push(ExpressionId(value));
+        }
+        return Ok(rstd::move(result));
+    }
     auto postfix(bool allow_calls = true, bool allow_arrow = false)
         -> Result<ExpressionId, Diagnostic> {
         auto value = rstd_try(primary(allow_arrow));
@@ -1078,19 +1117,7 @@ class Parser {
                 continue;
             }
             if (is(Punctuator::Dot)) {
-                rstd_try(advance(LexicalGoal::Div));
-                if (current_.data.is_PrivateIdentifier()) {
-                    auto name = rstd_try(private_reference());
-                    value = add(begin, ExpressionData::PrivateMember(value, rstd::move(name)));
-                    continue;
-                }
-                if (!current_.data.is_Identifier())
-                    return Err(error("expected property name"_str));
-                auto key_begin = current_.span.begin;
-                auto key = Value::String(current_.data.as_Identifier().value);
-                rstd_try(advance(LexicalGoal::Div));
-                auto key_id = add(key_begin, ExpressionData::Literal(rstd::move(key)));
-                value = add(begin, ExpressionData::Member(value, key_id));
+                value = rstd_try(dotted_member(begin, value));
             } else if (is(Punctuator::LeftBracket)) {
                 rstd_try(advance(LexicalGoal::RegExp));
                 auto key = rstd_try(expression_with_in(1));
@@ -1185,6 +1212,11 @@ class Parser {
             literal = Some(JsString(data.as_Literal().value.as_String().value));
         return Ok(ParsedClassName{ClassElementName::Public(name.expression), rstd::move(literal)});
     }
+    static auto starts_element_name(const TokenData &next, bool private_names) -> bool {
+        return (private_names && next.is_PrivateIdentifier()) || next.is_Identifier() ||
+               next.is_Number() || next.is_String() || next.is_BigInt() ||
+               (next.is_Punctuator() && next.as_Punctuator().value == Punctuator::LeftBracket);
+    }
     auto method_prefix(bool private_names = false) -> Result<FunctionKind, Diagnostic> {
         FunctionKind method_kind = FunctionKind::Method;
         if (is(Punctuator::Star)) {
@@ -1193,11 +1225,7 @@ class Parser {
         }
         if (keyword("get"_str) || keyword("set"_str) || keyword("async"_str)) {
             auto *next = rstd_try(peek_token());
-            bool name_follows = (private_names && next->data.is_PrivateIdentifier()) ||
-                                next->data.is_Identifier() || next->data.is_Number() ||
-                                next->data.is_String() || next->data.is_BigInt() ||
-                                (next->data.is_Punctuator() &&
-                                 next->data.as_Punctuator().value == Punctuator::LeftBracket);
+            bool name_follows = starts_element_name(next->data, private_names);
             if (keyword("async"_str)) {
                 if (!next->line_before &&
                     (name_follows || (next->data.is_Punctuator() &&
@@ -1342,9 +1370,12 @@ class Parser {
         if (depth_ >= options_.max_depth)
             return Err(error("parser nesting limit exceeded"_str, DiagnosticKind::ResourceLimit));
         DepthGuard depth(depth_);
+        auto begin = current_.span.begin;
+        auto decorators = rstd_try(decorator_list());
+        if (!keyword("class"_str))
+            return Err(error("expected class after decorators"_str));
         InGuard strict_guard(strict_, true);
         InGuard in_guard(allow_in_, true);
-        auto begin = current_.span.begin;
         rstd_try(advance(LexicalGoal::Div));
         Option<JsString> name;
         if (current_.data.is_Identifier() && !keyword("extends"_str))
@@ -1375,6 +1406,7 @@ class Parser {
                 rstd_try(advance(LexicalGoal::Div));
                 continue;
             }
+            auto annotations = rstd_try(decorator_list());
             auto method_begin = current_.span.begin;
             bool static_ = false;
             if (keyword("static"_str)) {
@@ -1388,13 +1420,24 @@ class Parser {
                     static_ = true;
                     rstd_try(advance(LexicalGoal::Div));
                     if (is(Punctuator::LeftBrace)) {
+                        if (!annotations.is_empty())
+                            return Err(error("cannot decorate a static block"_str));
                         elements.push(ClassElement::StaticBlock(rstd_try(class_initializer(true))));
                         continue;
                     }
                     method_begin = current_.span.begin;
                 }
             }
-            auto kind = rstd_try(method_prefix(true));
+            bool accessor = false;
+            if (keyword("accessor"_str)) {
+                auto *next = rstd_try(peek_token());
+                accessor = !next->line_before && starts_element_name(next->data, true);
+                if (accessor)
+                    rstd_try(advance(LexicalGoal::Div));
+            }
+            auto kind = FunctionKind::Method;
+            if (!accessor)
+                kind = rstd_try(method_prefix(true));
             auto key = rstd_try(class_element_name());
             const auto &literal_name = key.literal;
             bool is_constructor = !static_ && literal_name.is_some() &&
@@ -1417,9 +1460,12 @@ class Parser {
                     rstd_try(advance(LexicalGoal::Div));
                 else if (!is(Punctuator::RightBrace) && !current_.line_before)
                     return Err(error("expected class field terminator"_str));
-                elements.push(ClassElement::Field(rstd::move(key.name), initializer, static_));
+                elements.push(ClassElement::Field(rstd::move(key.name), initializer, static_,
+                                                  accessor, rstd::move(annotations)));
                 continue;
             }
+            if (accessor || (is_constructor && !annotations.is_empty()))
+                return Err(error("invalid class element modifier"_str));
             if (is_constructor) {
                 if (kind != FunctionKind::Method || constructor.is_some())
                     return Err(error("invalid or duplicate class constructor"_str));
@@ -1436,7 +1482,8 @@ class Parser {
             if (is_constructor)
                 constructor = Some(FunctionId(function));
             else
-                elements.push(ClassElement::Method(rstd::move(key.name), function, static_));
+                elements.push(ClassElement::Method(rstd::move(key.name), function, static_,
+                                                   rstd::move(annotations)));
         }
         rstd_try(advance(declaration ? LexicalGoal::RegExp : LexicalGoal::Div));
         auto span = Span{begin, previous_end_};
@@ -1454,8 +1501,8 @@ class Parser {
         private_scope_ = outer_private_scope;
         auto id = ClassId{script_.data_->classes.len()};
         script_.data_.get()->classes.push(ClassInfo{span, rstd::move(name), heritage, *constructor,
-                                                    rstd::move(elements),
-                                                    rstd::move(private_names)});
+                                                    rstd::move(elements), rstd::move(private_names),
+                                                    rstd::move(decorators)});
         return Ok(id);
     }
     auto jsx_factory(usize begin) -> Result<ExpressionId, Diagnostic> {
@@ -1698,7 +1745,7 @@ class Parser {
             return object_literal();
         if (is(Punctuator::LeftBracket))
             return array_literal();
-        if (keyword("class"_str))
+        if (keyword("class"_str) || is(Punctuator::At))
             return Ok(add(begin, ExpressionData::Class(rstd_try(class_definition(false)))));
         if (keyword("super"_str)) {
             if (!super_property_allowed_ && !super_call_allowed_)
@@ -2149,8 +2196,8 @@ class Parser {
                     pattern = Some(rstd_try(pattern_from(left, false)));
                 else
                     left = rstd_try(assignment_target(left, op != Punctuator::AndAssign &&
-                                                               op != Punctuator::OrAssign &&
-                                                               op != Punctuator::NullishAssign));
+                                                                op != Punctuator::OrAssign &&
+                                                                op != Punctuator::NullishAssign));
             }
             auto operator_span = current_.span;
             rstd_try(advance(LexicalGoal::RegExp));
@@ -2746,7 +2793,7 @@ class Parser {
             scope_ = outer;
             return Ok(add_statement(begin, StatementData::Block(block_scope, rstd::move(body))));
         }
-        if (keyword("class"_str)) {
+        if (keyword("class"_str) || is(Punctuator::At)) {
             if (!allow_lexical)
                 return Err(error("class declaration requires a statement list"_str));
             auto definition = rstd_try(class_definition(true));
@@ -2857,9 +2904,11 @@ class Parser {
                         if (of || strict_ || declaration.kind != DeclarationKind::Var ||
                             !script_.binding_identifier(item.pattern))
                             return Err(error("invalid iteration initializer"_str));
-                        const auto target = script_.pattern(item.pattern).data.as_Target().expression;
-                        prefix = Some(add(item.span.begin, ExpressionData::Assignment(
-                            Punctuator::Assign, target, *item.initializer)));
+                        const auto target =
+                            script_.pattern(item.pattern).data.as_Target().expression;
+                        prefix = Some(add(item.span.begin,
+                                          ExpressionData::Assignment(Punctuator::Assign, target,
+                                                                     *item.initializer)));
                     }
                     binding = Some(ForBinding::Declaration(declaration.kind, item.pattern));
                 } else {
@@ -2868,7 +2917,8 @@ class Parser {
                     if (of && (starts_let ||
                                (!asynchronous && starts_async && expression.is_Identifier())))
                         return Err(error("invalid for-of assignment head"_str));
-                    binding = Some(ForBinding::Assignment(rstd_try(pattern_from(target, false, true))));
+                    binding =
+                        Some(ForBinding::Assignment(rstd_try(pattern_from(target, false, true))));
                 }
                 rstd_try(advance(LexicalGoal::RegExp));
                 auto object = rstd_try(expression_with_in(of ? 2 : 1));
@@ -3059,7 +3109,8 @@ class Parser {
                 next->data.as_Punctuator().value == Punctuator::Colon) {
                 auto name = rstd_try(binding_name(false, false));
                 rstd_try(expect(Punctuator::Colon, LexicalGoal::RegExp));
-                auto body = rstd_try(statement(false, !strict_ && (allow_lexical || labelled_function)));
+                auto body =
+                    rstd_try(statement(false, !strict_ && (allow_lexical || labelled_function)));
                 return Ok(add_statement(begin, StatementData::Label(rstd::move(name), body)));
             }
         }
@@ -3317,8 +3368,8 @@ class Parser {
     Parser(Source source, ParseOptions options, EvalParseContext context = {},
            bool module_goal = false)
         : script_(rstd::move(source)), lexer_(script_.data_.get()->source, module_goal),
-          options_(options),
-          strict_(context.strict || module_goal), new_target_allowed_(context.new_target_allowed),
+          options_(options), strict_(context.strict || module_goal),
+          new_target_allowed_(context.new_target_allowed),
           super_property_allowed_(context.super_property_allowed),
           super_call_allowed_(context.super_call_allowed),
           arguments_allowed_(context.arguments_allowed) {

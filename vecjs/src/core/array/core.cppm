@@ -119,13 +119,13 @@ class Sorted {
 template <class Context>
 auto compare(Context &context, Value x, Value y, Value comparator, Comparison mode, Span span)
     -> Result<Completion, Diagnostic> {
-    auto left = context.heap().root(x).unwrap();
-    auto right = context.heap().root(y).unwrap();
-    auto function = context.heap().root(comparator).unwrap();
     if (mode == Comparison::Array && (x.is_Undefined() || y.is_Undefined()))
         return Ok(
             Completion::normal(Value::Number(x.is_Undefined() ? (y.is_Undefined() ? 0 : 1) : -1)));
     if (!comparator.is_Undefined()) {
+        auto left = context.heap().root(x).unwrap();
+        auto right = context.heap().root(y).unwrap();
+        auto function = context.heap().root(comparator).unwrap();
         Vec<Value> args;
         args.push(Value(x));
         args.push(Value(y));
@@ -155,6 +155,8 @@ auto compare(Context &context, Value x, Value y, Value comparator, Comparison mo
             return Ok(Completion::normal(Value::Number(f64(a).is_sign_negative() ? -1 : 1)));
         return Ok(Completion::normal(Value::Number(0)));
     }
+    auto left = context.heap().root(x).unwrap();
+    auto right = context.heap().root(y).unwrap();
     auto a = rstd_try(coercion::to_string(context, x, span));
     if (a.abrupt())
         return Ok(rstd::move(a));
@@ -178,6 +180,14 @@ auto indexed_properties(Context &context, Value object, double length, Value com
     Vec<Root> items;
     for (double index = 0; index < length; ++index) {
         rstd_try(context.tick(span));
+        if (mode == Comparison::TypedArray) {
+            rstd_try(context.tick(span));
+            auto value = context.heap()
+                             .read_typed_array_element(object.as_Object().id, usize(index))
+                             .unwrap();
+            items.push(context.heap().root(value.unwrap()).unwrap());
+            continue;
+        }
         auto key = number::to_string(index);
         if (holes == Holes::Skip) {
             auto present = rstd_try(context.has(object, key, span));
@@ -211,7 +221,7 @@ auto indexed_properties(Context &context, Value object, double length, Value com
                     take_left = order.value()->as_Number().value <= 0;
                 }
                 auto index = take_left ? left++ : right++;
-                merged.push(Root(items[usize(index)]));
+                merged.push(rstd::move(items[usize(index)]));
             }
             base = end;
         }

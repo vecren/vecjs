@@ -21,6 +21,9 @@ class ClassStaticElement {
 };
 class ClassExecution {
     enum class Position {
+        Start,
+        ClassDecorator,
+        MemberDecorator,
         Enter,
         HeritageAfter,
         HeritageCheck,
@@ -30,14 +33,24 @@ class ClassExecution {
         KeyAfter,
         KeyConvert,
         Member,
+        Fields,
         Install,
+        Decorate,
+        StaticEarly,
+        ClassInitializers,
         StaticMethods,
         StaticElements
+    };
+    struct MemberPlan {
+        Option<ClassFieldName> name;
+        Option<PrivateName> backing;
+        Vec<Decorator> decorators;
+        Decoration target;
     };
     struct Frame {
         ClassRequest request;
         EnvironmentId outer;
-        Position position{Position::Enter};
+        Position position{Position::Start};
         Option<EnvironmentId> environment;
         Option<PrivateEnvironment> private_environment;
         Value prototype_parent;
@@ -46,7 +59,11 @@ class ClassExecution {
         Value constructor;
         Value heritage;
         Value key;
-        Option<ClassFieldName> name;
+        Vec<Decorator> decorators;
+        Decoration decorated;
+        Vec<MemberPlan> members;
+        Vec<Value> instance_early, static_early;
+        unsigned group{};
         Vec<ClassFieldDefinition> fields;
         Vec<PrivateElement> instance_methods;
         Vec<PrivateElement> static_methods;
@@ -77,7 +94,8 @@ class ClassExecution {
     auto span() const -> Span {
         const auto &info = frame_->request.script.class_info(frame_->request.definition);
         if (frame_->position == Position::KeyAfter || frame_->position == Position::KeyConvert ||
-            frame_->position == Position::Member) {
+            (frame_->position == Position::Member && frame_->index < info.elements.len() &&
+             !info.elements[frame_->index].is_StaticBlock())) {
             const auto &element = info.elements[frame_->index];
             const auto &key =
                 element.is_Method() ? element.as_Method().key : element.as_Field().key;
@@ -96,6 +114,28 @@ class ClassExecution {
             return Ok(rstd::empty{});
         }
         switch (frame.position) {
+        case Position::Start:
+            if (frame.decorators.len() < info.decorators.len())
+                evaluate(context, info.decorators[frame.decorators.len()], Position::ClassDecorator,
+                         ExpressionMode::Operand);
+            else
+                frame.position = Position::Enter;
+            break;
+        case Position::ClassDecorator:
+        case Position::MemberDecorator: {
+            bool on_class = frame.position == Position::ClassDecorator;
+            auto receiver = context.decorator_receiver(frame.operand);
+            auto result = rstd_try(context.get(frame.operand, location));
+            if (result.abrupt()) {
+                finish(rstd::move(result));
+                break;
+            }
+            auto &list = on_class ? frame.decorators : frame.members[frame.index].decorators;
+            list.push(Decorator{*result.value(), rstd::move(receiver)});
+            frame.operand = OperandResult::Value(Value{});
+            frame.position = on_class ? Position::Start : Position::Element;
+            break;
+        }
         case Position::Enter: {
             context.enter_class(info.name);
             frame.environment = Some(context.lexical());
@@ -152,29 +192,36 @@ class ClassExecution {
                                                frame.constructor_parent, frame.request.name);
             frame.position = Position::Element;
             break;
-        case Position::Element:
+        case Position::Element: {
             if (frame.index == info.elements.len()) {
                 frame.index = usize();
-                frame.position = Position::Install;
-            } else {
-                const auto &element = info.elements[frame.index];
-                if (element.is_StaticBlock()) {
-                    auto block = context.make_class_initializer(
-                        script, element.as_StaticBlock().function, frame.constructor, None());
-                    frame.static_elements.push(ClassStaticElement::Block(block));
-                    ++frame.index;
-                } else {
-                    const auto &key =
-                        element.is_Method() ? element.as_Method().key : element.as_Field().key;
-                    if (key.is_Private()) {
-                        frame.name = Some(ClassFieldName::Private(
-                            frame.private_environment->resolve(key.as_Private().name).unwrap()));
-                        frame.position = Position::Member;
-                    } else
-                        evaluate(context, key.as_Public().expression, Position::KeyAfter);
-                }
+                frame.position = Position::Member;
+                break;
             }
+            const auto &element = info.elements[frame.index];
+            if (frame.members.len() == frame.index)
+                frame.members.push(MemberPlan{});
+            auto &plan = frame.members[frame.index];
+            auto list = element.decorators();
+            if (plan.decorators.len() < list.len()) {
+                evaluate(context, list[plan.decorators.len()], Position::MemberDecorator,
+                         ExpressionMode::Operand);
+                break;
+            }
+            if (element.is_StaticBlock()) {
+                ++frame.index;
+                break;
+            }
+            const auto &key =
+                element.is_Method() ? element.as_Method().key : element.as_Field().key;
+            if (key.is_Private()) {
+                plan.name = Some(ClassFieldName::Private(
+                    frame.private_environment->resolve(key.as_Private().name).unwrap()));
+                ++frame.index;
+            } else
+                evaluate(context, key.as_Public().expression, Position::KeyAfter);
             break;
+        }
         case Position::KeyAfter:
             frame.key = frame.operand.as_Value().value;
             frame.operand = OperandResult::Value(Value{});
@@ -185,69 +232,133 @@ class ClassExecution {
             if (key.abrupt())
                 finish(rstd::move(key));
             else {
-                frame.name = Some(ClassFieldName::Public(PropertyKey::from_value(*key.value())));
-                frame.position = Position::Member;
+                frame.members[frame.index++].name =
+                    Some(ClassFieldName::Public(PropertyKey::from_value(*key.value())));
+                frame.key = Value{};
+                frame.position = Position::Element;
             }
             break;
         }
         case Position::Member: {
-            const auto &element = info.elements[frame.index];
-            bool is_static =
-                element.is_Method() ? element.as_Method().static_ : element.as_Field().static_;
-            auto home = is_static ? frame.constructor : frame.prototype;
-            auto function_name = frame.name->is_Private()
-                                     ? frame.name->as_Private().name.description()
-                                     : frame.name->as_Public().key.function_name();
+            if (frame.index == info.elements.len()) {
+                frame.index = usize();
+                if (++frame.group == 4)
+                    frame.position = Position::Fields;
+                break;
+            }
+            auto index = frame.index++;
+            const auto &element = info.elements[index];
+            const bool is_static =
+                element.is_StaticBlock() ||
+                (element.is_Method() ? element.as_Method().static_ : element.as_Field().static_);
+            const bool is_accessor = element.is_Field() && element.as_Field().accessor;
+            // Evaluate keys once in source order, then apply method decorators before fields.
+            if (frame.group != (element.is_Method() || is_accessor ? 0u : 2u) + !is_static)
+                break;
+            if (element.is_StaticBlock())
+                break;
+            auto &plan = frame.members[index];
+            auto &name = *plan.name;
+            const auto home = is_static ? frame.constructor : frame.prototype;
+            auto function_name = name.is_Private() ? name.as_Private().name.description()
+                                                   : name.as_Public().key.function_name();
+            auto &target = plan.target;
+            auto kind = "field"_str;
             if (element.is_Method()) {
                 auto function = element.as_Method().function;
-                if (frame.name->is_Public()) {
-                    auto defined = context.define_class_method(script, function, home,
-                                                               frame.name->as_Public().key);
-                    if (defined.abrupt()) {
-                        finish(rstd::move(defined));
+                auto method = script.function(function).kind;
+                kind = method == FunctionKind::Getter   ? "getter"_str
+                       : method == FunctionKind::Setter ? "setter"_str
+                                                        : "method"_str;
+                target.value =
+                    context.make_class_method(script, function, home, JsString(function_name));
+            } else if (is_accessor) {
+                kind = "accessor"_str;
+                plan.backing = Some(PrivateName::create(JsString(function_name)));
+                target.value = context.make_class_accessor(*plan.backing, function_name, false);
+                target.setter = context.make_class_accessor(*plan.backing, function_name, true);
+            }
+            if (!plan.decorators.is_empty()) {
+                auto key =
+                    name.is_Private() ? Value::String(function_name) : name.as_Public().key.value();
+                auto result = rstd_try(context.decorate(plan.decorators.as_slice(), kind, key,
+                                                        is_static, plan.name, target, location));
+                if (result.abrupt()) {
+                    finish(rstd::move(result));
+                    break;
+                }
+            }
+            if (element.is_Method() || is_accessor) {
+                auto data = kind == "method"_str ? PrivateElementData::Method(target.value)
+                            : kind == "setter"_str
+                                ? PrivateElementData::Accessor(Value{}, target.value)
+                                : PrivateElementData::Accessor(target.value, target.setter);
+                if (name.is_Public()) {
+                    auto result = context.define_class_member(home, name.as_Public().key, data);
+                    if (result.abrupt()) {
+                        finish(rstd::move(result));
                         break;
                     }
                 } else {
-                    auto method = context.make_class_method(script, function, home,
-                                                            rstd::move(function_name));
-                    auto kind = script.function(function).kind;
-                    auto data = kind == FunctionKind::Getter
-                                    ? PrivateElementData::Accessor(method, Value{})
-                                : kind == FunctionKind::Setter
-                                    ? PrivateElementData::Accessor(Value{}, method)
-                                    : PrivateElementData::Method(method);
                     auto &methods = is_static ? frame.static_methods : frame.instance_methods;
                     bool paired = false;
-                    for (auto &previous : methods)
-                        if (previous.name == frame.name->as_Private().name) {
-                            rstd_assert(data.is_Accessor() && previous.data.is_Accessor());
-                            if (kind == FunctionKind::Getter)
-                                previous.data.as_Accessor().getter = method;
-                            else
-                                previous.data.as_Accessor().setter = method;
-                            paired = true;
-                            break;
-                        }
+                    for (auto &previous : methods) {
+                        if (previous.name != name.as_Private().name)
+                            continue;
+                        rstd_assert(data.is_Accessor() && previous.data.is_Accessor());
+                        if (kind == "getter"_str)
+                            previous.data.as_Accessor().getter = target.value;
+                        else
+                            previous.data.as_Accessor().setter = target.value;
+                        paired = true;
+                        break;
+                    }
                     if (!paired)
-                        methods.push(
-                            PrivateElement{frame.name->as_Private().name, rstd::move(data)});
+                        methods.push(PrivateElement{name.as_Private().name, rstd::move(data)});
                 }
-            } else {
-                Option<Value> initializer;
-                if (element.as_Field().initializer.is_some())
-                    initializer =
-                        Some(context.make_class_initializer(script, *element.as_Field().initializer,
-                                                            home, Some(rstd::move(function_name))));
-                auto field = ClassFieldDefinition{rstd::move(*frame.name), rstd::move(initializer)};
-                if (is_static)
-                    frame.static_elements.push(ClassStaticElement::Field(rstd::move(field)));
-                else
-                    frame.fields.push(rstd::move(field));
             }
-            frame.name = None();
-            frame.key = Value{};
-            ++frame.index;
-            frame.position = Position::Element;
+            if (element.is_Method()) {
+                auto &initializers = is_static ? frame.static_early : frame.instance_early;
+                for (auto &fn : target.extra)
+                    initializers.push(rstd::move(fn));
+            }
+            break;
+        }
+        case Position::Fields: {
+            if (frame.index == info.elements.len()) {
+                frame.index = usize();
+                frame.position = Position::Install;
+                break;
+            }
+            auto index = frame.index++;
+            const auto &element = info.elements[index];
+            if (element.is_StaticBlock()) {
+                auto block = context.make_class_initializer(
+                    script, element.as_StaticBlock().function, frame.constructor, None());
+                frame.static_elements.push(ClassStaticElement::Block(block));
+            } else if (element.is_Field()) {
+                auto &plan = frame.members[index];
+                const auto &field = element.as_Field();
+                Option<Value> initializer;
+                if (field.initializer) {
+                    auto function_name = plan.name->is_Private()
+                                             ? plan.name->as_Private().name.description()
+                                             : plan.name->as_Public().key.function_name();
+                    initializer = Some(context.make_class_initializer(
+                        script, *field.initializer,
+                        field.static_ ? frame.constructor : frame.prototype,
+                        Some(rstd::move(function_name))));
+                }
+                auto storage = plan.backing ? ClassFieldName::Private(*plan.backing)
+                                            : ClassFieldName(*plan.name);
+                ClassFieldDefinition item{rstd::move(storage), rstd::move(initializer),
+                                          rstd::move(plan.target.initializers),
+                                          rstd::move(plan.target.extra)};
+                if (field.static_)
+                    frame.static_elements.push(ClassStaticElement::Field(rstd::move(item)));
+                else
+                    frame.fields.push(rstd::move(item));
+            }
             break;
         }
         case Position::Install:
@@ -255,13 +366,14 @@ class ClassExecution {
             if (info.name.is_some())
                 context.initialize_class_binding(*frame.environment, *info.name, frame.constructor);
             context.install_class_elements(frame.constructor, rstd::move(frame.fields),
-                                           rstd::move(frame.instance_methods));
+                                           rstd::move(frame.instance_methods),
+                                           rstd::move(frame.instance_early));
             frame.position = Position::StaticMethods;
             break;
         case Position::StaticMethods:
             if (frame.index == frame.static_methods.len()) {
                 frame.index = usize();
-                frame.position = Position::StaticElements;
+                frame.position = Position::Decorate;
             } else {
                 auto result = context.install_class_private(frame.constructor,
                                                             frame.static_methods[frame.index++]);
@@ -269,9 +381,44 @@ class ClassExecution {
                     finish(rstd::move(result));
             }
             break;
+        case Position::Decorate: {
+            frame.decorated.value = frame.constructor;
+            if (!frame.decorators.is_empty()) {
+                auto name = info.name            ? Value::String(*info.name)
+                            : frame.request.name ? Value::String(*frame.request.name)
+                                                 : Value{};
+                auto result =
+                    rstd_try(context.decorate(frame.decorators.as_slice(), "class"_str, name, false,
+                                              None<ClassFieldName>(), frame.decorated, location));
+                if (result.abrupt()) {
+                    finish(rstd::move(result));
+                    break;
+                }
+            }
+            frame.position = Position::StaticEarly;
+            break;
+        }
+        case Position::StaticEarly: {
+            auto result = rstd_try(context.class_initializers(frame.static_early.as_slice(),
+                                                              frame.constructor, location));
+            if (result.abrupt())
+                finish(rstd::move(result));
+            else
+                frame.position = Position::StaticElements;
+            break;
+        }
+        case Position::ClassInitializers: {
+            auto result = rstd_try(context.class_initializers(frame.decorated.extra.as_slice(),
+                                                              frame.decorated.value, location));
+            if (result.abrupt())
+                finish(rstd::move(result));
+            else
+                finish(Completion::normal(frame.decorated.value));
+            break;
+        }
         case Position::StaticElements:
             if (frame.index == frame.static_elements.len())
-                finish(Completion::normal(frame.constructor));
+                frame.position = Position::ClassInitializers;
             else {
                 auto result = rstd_try(context.initialize_class_static(
                     frame.constructor, frame.static_elements[frame.index++], location));
@@ -353,8 +500,24 @@ class ClassExecution {
         value(frame.constructor);
         value(frame.heritage);
         value(frame.key);
-        if (frame.name.is_some() && frame.name->is_Public())
-            value(frame.name->as_Public().key.value());
+        auto decorators = [&](const auto &items) {
+            for (const auto &item : items) {
+                value(item.function);
+                value(item.receiver);
+            }
+        };
+        decorators(frame.decorators);
+        frame.decorated.trace(value);
+        for (const auto &member : frame.members) {
+            if (member.name && member.name->is_Public())
+                value(member.name->as_Public().key.value());
+            decorators(member.decorators);
+            member.target.trace(value);
+        }
+        for (const auto &fn : frame.static_early)
+            value(fn);
+        for (const auto &fn : frame.instance_early)
+            value(fn);
         frame.operand.trace(value, environment);
         if (frame.expression.is_some())
             frame.expression->trace(value, environment);
