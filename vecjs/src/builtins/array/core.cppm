@@ -904,10 +904,12 @@ inline auto handles(NativeFunction function) -> bool {
     return function == NativeFunction::ArrayJoin || function == NativeFunction::ArrayToLocaleString;
 }
 template <class Context>
-auto join_elements(Context &context, Value receiver, double count, Value separator_value,
-                   bool locale, Span span) -> Result<Completion, Diagnostic> {
+auto join_elements(Context &context, Value receiver, double count, slice<Value> args, bool locale,
+                   Span span) -> Result<Completion, Diagnostic> {
     auto source = context.heap().root(receiver).unwrap();
-    auto separator_root = context.heap().root(separator_value).unwrap();
+    auto separator_root = context.heap().root(argument(args, 0)).unwrap();
+    auto options = context.heap().root(argument(args, 1)).unwrap();
+    const Value locale_args[] = {separator_root.value(), options.value()};
     JsString separator = text(","_str);
     if (!locale && !separator_root.value().is_Undefined()) {
         auto read = rstd_try(coercion::to_string(context, separator_root.value(), span));
@@ -931,7 +933,8 @@ auto join_elements(Context &context, Value receiver, double count, Value separat
             if (method.abrupt())
                 return Ok(rstd::move(method));
             auto callable = context.heap().root(*method.value()).unwrap();
-            auto called = rstd_try(context.call(callable.value(), element.value(), {}, span));
+            auto called = rstd_try(context.call(callable.value(), element.value(),
+                                                slice<Value>::from_array(locale_args), span));
             if (called.abrupt())
                 return Ok(rstd::move(called));
             element = context.heap().root(*called.value()).unwrap();
@@ -957,8 +960,8 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
     auto length = rstd_try(coercion::length_of_array_like(context, source.value(), span));
     if (length.abrupt())
         return Ok(rstd::move(length));
-    return join_elements(context, source.value(), length.value()->as_Number().value,
-                         argument(args, 0), function == NativeFunction::ArrayToLocaleString, span);
+    return join_elements(context, source.value(), length.value()->as_Number().value, args,
+                         function == NativeFunction::ArrayToLocaleString, span);
 }
 template <class Context> void initialize(Context &context, ObjectId prototype) {
     method(context, prototype, NativeFunction::ArrayJoin, "join"_str, 1);

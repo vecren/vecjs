@@ -423,6 +423,17 @@ struct PluralRulesState {
     ref<str> compact{"short"_str};
 };
 
+struct SegmenterState {
+    JsString locale;
+    ref<str> granularity;
+};
+struct SegmentList {
+    Value segmenter;
+    JsString input;
+    Vec<usize> boundaries;
+    Vec<bool> word_like;
+};
+
 class ObjectData {
     RSTD_ENUM(ObjectData, (Proxy, (ProxySnapshot value;)), (RawJson),
               (RegExp, (Rc<regexp::Program> value; bool legacy;)), (ModuleSource, (JsString name;)),
@@ -432,6 +443,9 @@ class ObjectData {
               (IntlPluralRules, (Box<PluralRulesState> state;)),
               (IntlDisplayNames, (Box<DisplayNamesState> state;)),
               (IntlDurationFormat, (Box<liintl::DurationFormat> state;)),
+              (IntlSegmenter, (Box<SegmenterState> state;)),
+              (IntlSegments, (Rc<SegmentList> list;)),
+              (IntlSegmentIterator, (Rc<SegmentList> list; usize cursor;)),
               (IntlListFormat, (Box<liintl::ListFormat> state;)),
               (IntlRelativeTimeFormat, (Box<liintl::RelativeTimeFormat> state;)),
               (Host, (HostBrand brand; rstd::uint64_t identity; Vec<Value> references;)),
@@ -1102,6 +1116,10 @@ struct Object {
             value(data.as_IntlCollator().state->bound);
         if (data.is_DateTimeFormat())
             value(data.as_DateTimeFormat().state->bound);
+        if (data.is_IntlSegments())
+            value(data.as_IntlSegments().list->segmenter);
+        if (data.is_IntlSegmentIterator())
+            value(data.as_IntlSegmentIterator().list->segmenter);
         if (data.is_NumberFormat())
             value(data.as_NumberFormat().state->bound);
         if (data.is_Disposable())
@@ -1186,6 +1204,10 @@ struct Object {
             mark_value(data.as_IntlCollator().state->bound);
         if (data.is_DateTimeFormat())
             mark_value(data.as_DateTimeFormat().state->bound);
+        if (data.is_IntlSegments())
+            mark_value(data.as_IntlSegments().list->segmenter);
+        if (data.is_IntlSegmentIterator())
+            mark_value(data.as_IntlSegmentIterator().list->segmenter);
         if (data.is_NumberFormat())
             mark_value(data.as_NumberFormat().state->bound);
         if (data.is_Disposable())
@@ -4852,6 +4874,51 @@ class Heap {
         return data.is_IntlRelativeTimeFormat() ? &*data.as_IntlRelativeTimeFormat().state
                                                 : nullptr;
     }
+    auto make_segmenter(ObjectId prototype, SegmenterState state) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlSegmenter(allocate_payload(rstd::move(state)));
+        return Ok(rstd::move(root));
+    }
+    auto segmenter(const Value &value) const -> const SegmenterState * {
+        if (!value.is_Object())
+            return nullptr;
+        const auto &data = storage_->resolve(value.as_Object().id).unwrap()->data;
+        return data.is_IntlSegmenter() ? &*data.as_IntlSegmenter().state : nullptr;
+    }
+    auto make_segments(ObjectId prototype, SegmentList list) -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlSegments(make_rc<SegmentList>(rstd::move(list)));
+        return Ok(rstd::move(root));
+    }
+    auto segments(const Value &value) const -> Option<Rc<SegmentList>> {
+        if (!value.is_Object())
+            return None();
+        const auto &data = storage_->resolve(value.as_Object().id).unwrap()->data;
+        if (!data.is_IntlSegments())
+            return None();
+        return Some(Rc<SegmentList>(data.as_IntlSegments().list));
+    }
+    auto make_segment_iterator(ObjectId prototype, Rc<SegmentList> list)
+        -> Result<Root, HeapError> {
+        auto root = rstd_try(make_object(Some(prototype)));
+        rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
+            ObjectData::IntlSegmentIterator(rstd::move(list), usize());
+        return Ok(rstd::move(root));
+    }
+    auto next_segment(const Value &value, usize &index) -> Option<Rc<SegmentList>> {
+        if (!value.is_Object())
+            return None();
+        auto &data = storage_.get()->resolve(value.as_Object().id).unwrap()->data;
+        if (!data.is_IntlSegmentIterator())
+            return None();
+        auto &it = data.as_IntlSegmentIterator();
+        index = it.cursor;
+        if (index + usize(1) < it.list->boundaries.len())
+            ++it.cursor;
+        return Some(Rc<SegmentList>(it.list));
+    }
     auto make_list_format(ObjectId prototype, liintl::ListFormat state) -> Result<Root, HeapError> {
         auto root = rstd_try(make_object(Some(prototype)));
         rstd_try(storage_.get()->resolve(root.value().as_Object().id))->data =
@@ -5546,6 +5613,9 @@ class Heap {
         case ObjectData::Tag::IntlPluralRules:
         case ObjectData::Tag::IntlDisplayNames:
         case ObjectData::Tag::IntlDurationFormat:
+        case ObjectData::Tag::IntlSegmenter:
+        case ObjectData::Tag::IntlSegments:
+        case ObjectData::Tag::IntlSegmentIterator:
         case ObjectData::Tag::IntlListFormat:
         case ObjectData::Tag::IntlRelativeTimeFormat:
         case ObjectData::Tag::NumberFormat:

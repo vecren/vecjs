@@ -47,6 +47,7 @@ import :builtins.intl_plural;
 import :builtins.intl_display;
 import :builtins.intl_duration;
 import :builtins.intl_list;
+import :builtins.intl_segmenter;
 import :builtins.intl_relative;
 import :core.value.number;
 import :core.unicode.query;
@@ -421,6 +422,9 @@ auto invoke(Context &context, NativeFunction function, Value callee, Value recei
     if (function >= NativeFunction::IntlDurationFormat &&
         function <= NativeFunction::DurationFormatToParts)
         return intl_duration::invoke(context, function, receiver, args, new_target, span);
+    if (function >= NativeFunction::IntlSegmenter &&
+        function <= NativeFunction::SegmentIteratorNext)
+        return intl_segmenter::invoke(context, function, receiver, args, new_target, span);
     if (function >= NativeFunction::IntlListFormat && function <= NativeFunction::ListFormatToParts)
         return intl_list::invoke(context, function, receiver, args, new_target, span);
     if (function >= NativeFunction::IntlRelativeTimeFormat &&
@@ -981,6 +985,7 @@ template <class Context> void initialize(Context &context, ObjectId global) {
     intl_display::initialize(context, intl_ns.value().as_Object().id);
     intl_duration::initialize(context, intl_ns.value().as_Object().id);
     intl_list::initialize(context, intl_ns.value().as_Object().id);
+    intl_segmenter::initialize(context, intl_ns.value().as_Object().id);
     intl_relative::initialize(context, intl_ns.value().as_Object().id);
     intl_collator::initialize(context, intl_ns.value().as_Object().id);
     intl_date::initialize(context, intl_ns.value().as_Object().id);

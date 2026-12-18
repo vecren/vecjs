@@ -27,7 +27,12 @@ struct ModuleLoadFailure {
 };
 
 class FileModuleLoader : private detail::ModulePaths {
+  public:
+    enum class ImportMode { Detect, ModuleOnly };
+
+  private:
     friend class ImportHostState;
+    ImportMode import_mode_{ImportMode::Detect};
     using Role = detail::CommonJsRole;
     struct File {
         JsString path;
@@ -120,7 +125,7 @@ class FileModuleLoader : private detail::ModulePaths {
         if (inputs_ && role != Role::Runtime)
             inputs_->track(ref<Path>(path.to_utf8_lossy().as_str()));
         detail::CommonJsUnit cjs;
-        if (!json) {
+        if (!json && import_mode_ == ImportMode::Detect) {
             Option<Diagnostic> failure;
             auto prepared = cjs_.prepare(path, role, main, &failure);
             if (!prepared) {
@@ -281,6 +286,9 @@ class FileModuleLoader : private detail::ModulePaths {
 
   public:
     FileModuleLoader() : FileModuleLoader(JsString{}) {}
+    FileModuleLoader(JsString root, ImportMode mode) : FileModuleLoader(rstd::move(root)) {
+        import_mode_ = mode;
+    }
     // inputs is borrowed until detach_inputs() or destruction.
     explicit FileModuleLoader(JsString root, ref<str> jsx_runtime = ""_str,
                               BuildInputs *inputs = nullptr)

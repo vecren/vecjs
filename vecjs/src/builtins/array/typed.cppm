@@ -1077,7 +1077,7 @@ auto invoke(Context &context, NativeFunction function, Value receiver, slice<Val
         }
         if (function == NativeFunction::TypedArrayJoin ||
             function == NativeFunction::TypedArrayToLocaleString)
-            return array_string::join_elements(context, object.value(), length, argument(args, 0),
+            return array_string::join_elements(context, object.value(), length, args,
                                                function == NativeFunction::TypedArrayToLocaleString,
                                                span);
         if (function == NativeFunction::TypedArrayToReversed)

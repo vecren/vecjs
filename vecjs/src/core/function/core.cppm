@@ -429,6 +429,13 @@ enum class NativeFunction {
     DurationFormatResolvedOptions,
     DurationFormatFormat,
     DurationFormatToParts,
+    IntlSegmenter,
+    SegmenterSupportedLocalesOf,
+    SegmenterResolvedOptions,
+    SegmenterSegment,
+    SegmentsContaining,
+    SegmentsIterator,
+    SegmentIteratorNext,
     IntlListFormat,
     ListFormatSupportedLocalesOf,
     ListFormatResolvedOptions,
@@ -1133,6 +1140,7 @@ inline auto native_constructor(NativeFunction function) -> bool {
     case NativeFunction::IntlPluralRules:
     case NativeFunction::IntlDisplayNames:
     case NativeFunction::IntlDurationFormat:
+    case NativeFunction::IntlSegmenter:
     case NativeFunction::IntlListFormat:
     case NativeFunction::IntlRelativeTimeFormat:
         return true;

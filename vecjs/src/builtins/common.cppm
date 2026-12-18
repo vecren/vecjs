@@ -59,6 +59,7 @@ enum class PrototypeIntrinsic {
     IntlPluralRules,
     IntlDisplayNames,
     IntlDurationFormat,
+    IntlSegmenter,
     IntlListFormat,
     IntlRelativeTimeFormat,
     Int8Array,
@@ -135,6 +136,9 @@ struct Intrinsics {
     ObjectId plural_rules_prototype;
     ObjectId display_names_prototype;
     ObjectId duration_format_prototype;
+    ObjectId segmenter_prototype;
+    ObjectId segments_prototype;
+    ObjectId segment_iterator_prototype;
     ObjectId list_format_prototype;
     ObjectId relative_time_format_prototype;
 };

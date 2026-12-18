@@ -132,6 +132,9 @@ class RealmRecord {
     Root plural_rules_prototype_;
     Root display_names_prototype_;
     Root duration_format_prototype_;
+    Root segmenter_prototype_;
+    Root segments_prototype_;
+    Root segment_iterator_prototype_;
     Root list_format_prototype_;
     Root relative_time_format_prototype_;
     struct TemplateObject {
@@ -346,6 +349,8 @@ class RealmRecord {
             return id(display_names_prototype_);
         case builtins::PrototypeIntrinsic::IntlDurationFormat:
             return id(duration_format_prototype_);
+        case builtins::PrototypeIntrinsic::IntlSegmenter:
+            return id(segmenter_prototype_);
         case builtins::PrototypeIntrinsic::IntlListFormat:
             return id(list_format_prototype_);
         case builtins::PrototypeIntrinsic::IntlRelativeTimeFormat:
@@ -454,6 +459,9 @@ class RealmRecord {
                 id(plural_rules_prototype_),
                 id(display_names_prototype_),
                 id(duration_format_prototype_),
+                id(segmenter_prototype_),
+                id(segments_prototype_),
+                id(segment_iterator_prototype_),
                 id(list_format_prototype_),
                 id(relative_time_format_prototype_)};
     }
@@ -788,6 +796,9 @@ class RealmRecord {
           plural_rules_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           display_names_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           duration_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          segmenter_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          segments_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
+          segment_iterator_prototype_(heap_.make_object(Some(id(iterator_prototype_))).unwrap()),
           list_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()),
           relative_time_format_prototype_(heap_.make_object(Some(id(object_prototype_))).unwrap()) {
         for (unsigned i = 0; i < 12; ++i) {
