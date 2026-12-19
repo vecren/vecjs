@@ -29,10 +29,10 @@ enum class WellKnownSymbol {
     Count
 };
 inline auto symbol_name(WellKnownSymbol symbol) -> ref<str> {
-    const ref<str> names[] = {"asyncIterator"_str, "hasInstance"_str, "isConcatSpreadable"_str,
-                              "iterator"_str,      "match"_str,       "matchAll"_str,
-                              "replace"_str,       "search"_str,      "species"_str,
-                              "split"_str,         "toPrimitive"_str, "toStringTag"_str,
+    const ref<str> names[] = {"asyncIterator"_str, "hasInstance"_str,  "isConcatSpreadable"_str,
+                              "iterator"_str,      "match"_str,        "matchAll"_str,
+                              "replace"_str,       "search"_str,       "species"_str,
+                              "split"_str,         "toPrimitive"_str,  "toStringTag"_str,
                               "unscopables"_str,   "asyncDispose"_str, "dispose"_str};
     rstd_assert(symbol < WellKnownSymbol::Count);
     return names[static_cast<unsigned>(symbol)];

@@ -764,6 +764,7 @@ class GlobalEnvironment {
         create_lexical(lexical(), scope);
         return Ok(rstd::empty{});
     }
+
   private:
     void instantiate_global_var(const JsString &name, bool deletable) {
         if (heap_.own_property(object_id(), name).unwrap().is_none())

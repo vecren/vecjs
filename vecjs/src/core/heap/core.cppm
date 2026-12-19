@@ -4795,6 +4795,7 @@ class Heap {
             return None();
         return Some(temporal::Instant(data.as_Instant().value));
     }
+
   private:
     auto allocate_date(double value, Option<ObjectId> prototype) -> Result<ObjectId, HeapError> {
         return allocate_initialized(Object::DateInitializer{rstd::move(prototype), value});

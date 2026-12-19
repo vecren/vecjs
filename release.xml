@@ -1,3 +1,17 @@
+<release version="0.1.3" date="2026-12-19">
+  <description>
+    <ul>
+      <li>Use vecjs transform for individual JS, TS, JSX and TSX files and vecjs build to bundle modules into a .vjs package. Resolve Plug'n'Play dependencies and include CommonJS modules.</li>
+      <li>Support tree shaking, minification and source maps. Use vecjs build --watch to rebuild packages or vecjs watch to reload a running module graph.</li>
+      <li>Embed .vjs packages with FileModuleLoader::load_package. Use --precompile for portable bytecode caches or --snapshot for a binary package with script metadata and bytecode.</li>
+      <li>Use --no-bytecode-fallback to report unsupported bytecode execution instead of switching to the interpreter.</li>
+      <li>Add Temporal date, time, duration and time zone APIs. Support Intl formatting, collation and text segmentation with liintl and liunicode.</li>
+      <li>Add iterator helpers, explicit resource management, class decorators, auto-accessors and ShadowRealm. Extend regular expression and legacy script support.</li>
+      <li>Give hosts control over realm entry, traced object references, asynchronous imports and execution limits.</li>
+      <li>Use Lito 0.8.22 or later for vecjs-host. The vecjs binary works both as an installable CLI and as a build tool.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.2" date="2026-12-16">
   <description>
     <ul>

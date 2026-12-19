@@ -32,7 +32,7 @@ jobs:
             vecjs
             vecjs-host
           publish-interval-seconds: 20
-          lito-version: v0.8.18
+          lito-version: v0.8.22
 
   release:
     name: Release

@@ -38,8 +38,8 @@ inline auto escape(const JsString &input) -> JsString {
     Vec<u16> out;
     for (auto unit : input.units()) {
         unsigned c = unit.to_primitive();
-        if (rstd::try_from<u8>(c).ok().is_some_and(is_alnum) ||
-            c == '@' || c == '*' || c == '_' || c == '+' || c == '-' || c == '.' || c == '/')
+        if (rstd::try_from<u8>(c).ok().is_some_and(is_alnum) || c == '@' || c == '*' || c == '_' ||
+            c == '+' || c == '-' || c == '.' || c == '/')
             out.push(u16(c));
         else if (c <= 255)
             append_octet(out, c);

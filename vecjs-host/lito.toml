@@ -3,7 +3,7 @@ name = "vecjs-host"
 version.workspace = true
 license.workspace = true
 authors.workspace = true
-lito-version = "0.8.18"
+lito-version = "0.8.22"
 
 [lib]
 name = "vecjs-host"

@@ -2880,17 +2880,19 @@ class Runtime {
                 return operation(context);
             };
             if (receiver.is_Object() &&
-                (function == NativeFunction::DateGetTime || function == NativeFunction::DateValueOf ||
+                (function == NativeFunction::DateGetTime ||
+                 function == NativeFunction::DateValueOf ||
                  function == NativeFunction::DateGetTimezoneOffset ||
                  (function == NativeFunction::DateSetTime && !arguments.is_empty() &&
                   arguments[usize()].is_Number()))) {
                 auto id = receiver.as_Object().id;
                 if (auto stored = runtime.heap_.date_value(id).unwrap()) {
                     return enter([&](PrimitiveNativeContext &) {
-                        auto result = function == NativeFunction::DateSetTime
-                                          ? builtins::date::set_time(runtime.heap_, id,
-                                                                     arguments[usize()].as_Number().value)
-                                          : builtins::date::timestamp_result(function, *stored);
+                        auto result =
+                            function == NativeFunction::DateSetTime
+                                ? builtins::date::set_time(runtime.heap_, id,
+                                                           arguments[usize()].as_Number().value)
+                                : builtins::date::timestamp_result(function, *stored);
                         callee.replace_Number(result);
                         return Ok(false);
                     });
@@ -3758,9 +3760,9 @@ class Runtime {
         if (!options_.allow_bytecode_fallback) {
             auto span = function ? script.function(*function).span : Span{};
             Diagnostic error{DiagnosticKind::UnsupportedFeature, span,
-                             function ? "bytecode fallback disabled for function"_str
-                                      : script.is_module() ? "bytecode fallback disabled for module"_str
-                                                           : "bytecode fallback disabled for script"_str};
+                             function             ? "bytecode fallback disabled for function"_str
+                             : script.is_module() ? "bytecode fallback disabled for module"_str
+                                                  : "bytecode fallback disabled for script"_str};
             error.set_source(script.source());
             return Err(rstd::move(error));
         }
@@ -5207,11 +5209,11 @@ class Runtime {
         if (arguments.len() == usize(1) && arguments[usize()].is_Number() &&
             depth_ + 1 < options_.max_depth && !call_stack_full()) {
             // The intrinsic Date constructor has a non-writable, non-configurable prototype.
-            if (heap_.try_linked_native(callee, [&](NativeFunction function, const auto &owner,
-                                                    const auto &) {
-                    return function == NativeFunction::Date &&
-                           (owner.is_none() || *owner == realm_id()) && try_charge_steps(3);
-                })) {
+            if (heap_.try_linked_native(
+                    callee, [&](NativeFunction function, const auto &owner, const auto &) {
+                        return function == NativeFunction::Date &&
+                               (owner.is_none() || *owner == realm_id()) && try_charge_steps(3);
+                    })) {
                 auto time = date::time_clip(arguments[usize()].as_Number().value);
                 auto prototype = id(realm().date_prototype());
                 callee.replace_Object(heap_.allocate_date(time, Some(prototype)).unwrap());

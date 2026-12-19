@@ -398,8 +398,8 @@ class JsBigInt {
         }
         if (exponent >= 1024)
             return (negative_ ? f64::NEG_INFINITY : f64::INFINITY_).to_primitive();
-        auto bits = sign | (rstd::uint64_t(exponent + 1023) << 52) |
-                    (significand & 0xfffffffffffffull);
+        auto bits =
+            sign | (rstd::uint64_t(exponent + 1023) << 52) | (significand & 0xfffffffffffffull);
         return f64::from_bits(u64(bits)).to_primitive();
     }
     auto shift_left(const JsBigInt &count) const -> Option<JsBigInt> {
